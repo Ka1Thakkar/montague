@@ -28,6 +28,15 @@ Montague supplies the editor, the tools, and the taste.
 
 Early scaffold.
 
+## Research basis and references
+
+Planned local transcription, captions, and transcript editing will use
+[whisper.cpp](https://github.com/ggml-org/whisper.cpp), a C/C++ implementation
+of OpenAI's Whisper model described in Radford et al.,
+[Robust Speech Recognition via Large-Scale Weak Supervision (2022)](https://arxiv.org/abs/2212.04356).
+This integration is not implemented yet. Montague plans to use Whisper through
+that dependency, rather than implement the paper itself.
+
 ## Development
 
 Prerequisites: [Rust](https://rustup.rs), Node 22+, and FFmpeg, plus the
