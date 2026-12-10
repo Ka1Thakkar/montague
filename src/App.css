@@ -130,3 +130,12 @@ button:disabled {
   flex: 1;
   accent-color: var(--accent);
 }
+
+.volume {
+  width: 90px;
+  accent-color: var(--accent);
+}
+
+.mute {
+  min-width: 64px;
+}

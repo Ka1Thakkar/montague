@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter};
 
-use super::audio::{Audio, AudioDecoder};
+use super::audio::{Audio, AudioDecoder, Volume};
 use super::decode;
 use super::frames::FrameSource;
 use super::{FrameSlot, RenderMsg, VideoFrame};
@@ -147,7 +147,7 @@ impl<R: tauri::Runtime> Player<R> {
                         self.audio.load(audio.map(|(d, _)| d), 0.0);
                         self.source = Some(source);
                         let _ = self.app.emit("preview://loaded", info);
-                        self.seek_to(0.0);
+                        self.seek_to(0.0, false);
                     }
                     Err(e) => {
                         // Keep the current clip and playback state intact if
@@ -160,7 +160,7 @@ impl<R: tauri::Runtime> Player<R> {
                 if self.source.is_some() && !self.playing {
                     self.playing = true;
                     self.anchor = (Instant::now(), self.shown.unwrap_or(0.0));
-                    self.audio.set_playing(true);
+                    self.audio.play_from(self.shown.unwrap_or(0.0));
                     self.report_position();
                 }
             }
@@ -181,12 +181,14 @@ impl<R: tauri::Runtime> Player<R> {
                     t = *next;
                     self.backlog.pop_front();
                 }
-                self.seek_to(t);
+                // Paused seeks play a scrub snippet; during playback,
+                // audio just continues from the new position.
+                self.seek_to(t, !self.playing);
             }
         }
     }
 
-    fn seek_to(&mut self, t: f64) {
+    fn seek_to(&mut self, t: f64, scrub: bool) {
         let Some(source) = self.source.as_mut() else { return };
         // Already showing the frame for `t` (e.g. a repeated scrub event).
         let frame = source.frame_duration();
@@ -212,7 +214,11 @@ impl<R: tauri::Runtime> Player<R> {
         self.show(seek.frame, true);
         self.anchor = (Instant::now(), pts);
         // Audio picks up from the frame on screen, so they start together.
-        self.audio.seek(pts);
+        if scrub {
+            self.audio.scrub(pts);
+        } else {
+            self.audio.seek(pts);
+        }
     }
 
     fn run(mut self, rx: Receiver<PlayerCmd>) {
@@ -288,6 +294,7 @@ pub fn run(
     render: Sender<RenderMsg>,
     slot: Arc<FrameSlot>,
     generation: Arc<AtomicU64>,
+    volume: Arc<Volume>,
     app: AppHandle,
 ) {
     if let Err(e) = decode::init() {
@@ -300,7 +307,7 @@ pub fn run(
         slot,
         generation,
         source: None,
-        audio: Audio::start(),
+        audio: Audio::start(volume),
         playing: false,
         anchor: (Instant::now(), 0.0),
         pending: None,

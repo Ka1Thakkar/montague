@@ -30,13 +30,13 @@ Milestone 0 preview spike: macOS video preview using FFmpeg decoding and a
 native wgpu surface beneath the Tauri webview. Frames stay in Rust; the UI
 receives playback state and timing statistics. Includes open/drop, play/pause,
 scrubbing, and frame stepping. Audio plays through the default output device
-and drives playback timing; recently decoded frames are cached so stepping and
+and drives playback timing, with short audio snippets while scrubbing and a
+volume control; recently decoded frames are cached so stepping and
 scrubbing backward stay fast on long-GOP footage.
 
 This is not yet an editor. Timeline editing, export, agent integration, and
 transcription are not implemented, and preview on other operating systems is
-not implemented yet. Audio is not heard while scrubbing, and there is no
-volume control yet. Random seeks into long-GOP 4K footage are still slow;
+not implemented yet. Random seeks into long-GOP 4K footage are still slow;
 proxies are future work.
 
 ## Research basis and references

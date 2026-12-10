@@ -27,6 +27,21 @@ type SeekTiming = {
 
 const VIDEO_EXTENSIONS = ["mp4", "mov", "m4v", "mkv", "webm", "avi", "mxf"];
 
+type AudioPrefs = { volume: number; muted: boolean };
+const AUDIO_PREFS_KEY = "montague.audio";
+
+function loadAudioPrefs(): AudioPrefs {
+  try {
+    const saved = JSON.parse(localStorage.getItem(AUDIO_PREFS_KEY) ?? "null");
+    if (saved && typeof saved.volume === "number" && typeof saved.muted === "boolean") {
+      return { volume: Math.min(1, Math.max(0, saved.volume)), muted: saved.muted };
+    }
+  } catch {
+    // Storage unavailable or corrupt: fall back to defaults.
+  }
+  return { volume: 1, muted: false };
+}
+
 function formatTime(t: number, fps = 30) {
   const total = Math.max(0, t);
   const m = Math.floor(total / 60);
@@ -42,6 +57,25 @@ function App() {
   const [stats, setStats] = useState<Stats | null>(null);
   const [seek, setSeek] = useState<SeekTiming | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [audio, setAudio] = useState<AudioPrefs>(loadAudioPrefs);
+
+  // The backend only knows one number: mute is volume 0.
+  useEffect(() => {
+    invoke("preview_set_volume", { volume: audio.muted ? 0 : audio.volume }).catch((e) =>
+      setError(String(e)),
+    );
+    try {
+      localStorage.setItem(AUDIO_PREFS_KEY, JSON.stringify(audio));
+    } catch {
+      // Not remembered across launches; still applied.
+    }
+  }, [audio]);
+
+  // Unmuting from a volume of 0 would stay silent, so restore full volume.
+  const toggleMute = useCallback(
+    () => setAudio((a) => (a.volume === 0 ? { volume: 1, muted: false } : { ...a, muted: !a.muted })),
+    [],
+  );
 
   // Keep the native preview view glued to the transparent hole in the page.
   useLayoutEffect(() => {
@@ -111,11 +145,16 @@ function App() {
 
   // Keyboard shortcuts read the latest state through a ref, so the listener is
   // attached once instead of on every position update.
-  const latest = useRef({ media, position, togglePlay, seekTo });
-  latest.current = { media, position, togglePlay, seekTo };
+  const latest = useRef({ media, position, togglePlay, seekTo, toggleMute });
+  latest.current = { media, position, togglePlay, seekTo, toggleMute };
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const { media, position, togglePlay, seekTo } = latest.current;
+      const { media, position, togglePlay, seekTo, toggleMute } = latest.current;
+      if (e.code === "KeyM" && !(e.target instanceof HTMLInputElement && e.target.type === "text")) {
+        // Holding M would otherwise flip mute on every key repeat.
+        if (!e.repeat) toggleMute();
+        return;
+      }
       if (!media || e.target instanceof HTMLInputElement) return;
       // Step from the exact frame start so repeated presses never skip.
       const frame = 1 / media.fps;
@@ -166,7 +205,9 @@ function App() {
         {!media && (
           <div className="empty">
             <p>Drop a video here, or open one.</p>
-            <p className="hint">Space play/pause · ←/→ step a frame · Shift+←/→ one second</p>
+            <p className="hint">
+              Space play/pause · ←/→ step a frame · Shift+←/→ one second · M mute
+            </p>
           </div>
         )}
         {error && <div className="error">{error}</div>}
@@ -188,6 +229,19 @@ function App() {
           onChange={(e) => seekTo(Number(e.currentTarget.value))}
         />
         <span className="mono time">{formatTime(media?.duration ?? 0, media?.fps)}</span>
+        <button className="mute" onClick={toggleMute} title="Mute (M)">
+          {audio.muted || audio.volume === 0 ? "Unmute" : "Mute"}
+        </button>
+        <input
+          className="volume"
+          type="range"
+          min={0}
+          max={1}
+          step={0.01}
+          aria-label="Volume"
+          value={audio.muted ? 0 : audio.volume}
+          onChange={(e) => setAudio({ volume: Number(e.currentTarget.value), muted: false })}
+        />
       </footer>
     </div>
   );

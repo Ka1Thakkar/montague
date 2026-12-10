@@ -3,12 +3,15 @@
 //! While it plays, the position the device has reached is the playback clock
 //! that video frames are timed against.
 //!
+//! While paused, each seek plays a short snippet from the new position
+//! (scrub audio), so scrubbing and frame stepping are audible.
+//!
 //! [`AudioDecoder`] and [`Shared`] don't touch a device, so they are tested
 //! headless; [`Audio`] owns the device stream on a thread of its own.
 
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -21,6 +24,47 @@ use super::decode::Error;
 
 /// Decoded audio kept queued ahead of the device.
 const QUEUE_SECS: f64 = 0.5;
+
+/// While paused, only enough is queued for a scrub snippet.
+const SCRUB_QUEUE_SECS: f64 = 0.15;
+
+/// Length of the snippet a seek plays while paused: long enough to hear a
+/// word fragment, short enough that a fast drag stays responsive.
+const SCRUB_SECS: f64 = 0.08;
+
+/// Snippet fades, so starting and cutting it off doesn't click.
+const SCRUB_FADE_IN_SECS: f64 = 0.004;
+const SCRUB_FADE_OUT_SECS: f64 = 0.02;
+
+/// A cut-off signal fades to silence over this long instead of stepping.
+const RELEASE_SECS: f64 = 0.005;
+
+/// Volume changes ramp over this long instead of jumping (which clicks).
+const VOLUME_RAMP_SECS: f64 = 0.02;
+
+/// Output volume, 0.0 to 1.0, shared lock-free with the device callback.
+pub struct Volume(AtomicU32);
+
+impl Volume {
+    pub fn new(volume: f32) -> Self {
+        Self(AtomicU32::new(volume.clamp(0.0, 1.0).to_bits()))
+    }
+
+    pub fn get(&self) -> f32 {
+        f32::from_bits(self.0.load(Ordering::Relaxed))
+    }
+
+    pub fn set(&self, volume: f32) {
+        let volume = if volume.is_finite() { volume.clamp(0.0, 1.0) } else { 0.0 };
+        self.0.store(volume.to_bits(), Ordering::Relaxed);
+    }
+}
+
+impl Default for Volume {
+    fn default() -> Self {
+        Self::new(1.0)
+    }
+}
 
 /// Silence for a late-starting track is handed out in pieces this long, so
 /// a long gap doesn't overfill the queue.
@@ -248,12 +292,29 @@ pub struct Shared {
     /// position that no longer applies.
     generation: u64,
     heard: Option<Heard>,
+    /// Frames of scrub snippet still to play while paused, of `scrub_len`.
+    scrub_left: usize,
+    scrub_len: usize,
+    /// Gain currently applied, ramping toward the requested volume.
+    gain: f32,
+    /// The last frame written to the device, per channel.
+    last_out: Vec<f32>,
+    /// When the signal is cut (new scrub, seek, pause, underrun, end of
+    /// track), the output fades from `release_from` to zero over
+    /// `release_len` frames instead of stepping to silence, which clicks.
+    release_from: Vec<f32>,
+    release_left: usize,
+    release_len: usize,
+    /// The last frame written during playback carried signal, so running
+    /// dry now is a cut that needs a release.
+    sounding: bool,
     rate: f64,
     channels: usize,
 }
 
 impl Shared {
     pub fn new(rate: u32, channels: u16) -> Self {
+        let channels = usize::from(channels).max(1);
         Self {
             queue: VecDeque::new(),
             front: 0.0,
@@ -261,45 +322,137 @@ impl Shared {
             ended: true,
             generation: 0,
             heard: None,
+            scrub_left: 0,
+            scrub_len: 0,
+            gain: 1.0,
+            last_out: vec![0.0; channels],
+            release_from: vec![0.0; channels],
+            release_left: 0,
+            release_len: ((RELEASE_SECS * f64::from(rate)) as usize).max(1),
+            sounding: false,
             rate: f64::from(rate),
-            channels: usize::from(channels),
+            channels,
         }
     }
 
     /// Restarts at `t` with an empty queue.
     fn reset(&mut self, t: f64, ended: bool) -> u64 {
+        self.release();
         self.queue.clear();
         self.front = t;
         self.ended = ended;
         self.heard = None;
+        self.scrub_left = 0;
         self.generation += 1;
         self.generation
     }
 
     fn set_playing(&mut self, playing: bool) {
+        self.release();
         self.playing = playing;
         self.heard = None;
+        self.scrub_left = 0;
     }
 
-    /// Device callback body: fills `out` from the queue. `heard_at` is when
-    /// the first sample written will reach the listener.
-    pub fn fill(&mut self, out: &mut [f32], heard_at: Instant) {
+    /// Restarts at `t` and plays a short snippet from there while paused.
+    fn scrub(&mut self, t: f64) -> u64 {
+        let generation = self.reset(t, false);
+        self.scrub_len = (SCRUB_SECS * self.rate) as usize;
+        self.scrub_left = self.scrub_len;
+        generation
+    }
+
+    /// The signal stops here: fade out from whatever was last written.
+    fn release(&mut self) {
+        self.sounding = false;
+        if self.last_out.iter().any(|&x| x != 0.0) {
+            self.release_from.copy_from_slice(&self.last_out);
+            self.release_left = self.release_len;
+        }
+    }
+
+    /// Adds the fading tail of a cut signal to one output frame, and
+    /// remembers the frame for the next release.
+    fn finish_frame(&mut self, frame: &mut [f32]) {
+        if self.release_left > 0 {
+            let k = self.release_left as f32 / self.release_len as f32;
+            for (o, r) in frame.iter_mut().zip(&self.release_from) {
+                *o += r * k;
+            }
+            self.release_left -= 1;
+        }
+        self.last_out.copy_from_slice(frame);
+    }
+
+    /// Device callback body: fills `out` from the queue at `volume`.
+    /// `heard_at` is when the first sample written will reach the listener.
+    pub fn fill(&mut self, out: &mut [f32], heard_at: Instant, volume: f32) {
         if !self.playing {
-            out.fill(0.0);
+            self.fill_scrub(out, volume);
             return;
         }
-        let frames = out.len() / self.channels;
-        let taken = frames.min(self.queue.len() / self.channels);
-        for (o, s) in out.iter_mut().zip(self.queue.drain(..taken * self.channels)) {
-            *o = s;
+        let ch = self.channels;
+        let frames = out.len() / ch;
+        let step = (1.0 / (VOLUME_RAMP_SECS * self.rate)) as f32;
+        if self.heard.is_none() {
+            // Just started: begin at the requested volume, no ramp.
+            self.gain = volume;
         }
-        out[taken * self.channels..].fill(0.0);
+        let mut taken = 0;
+        for frame in out.chunks_exact_mut(ch) {
+            if self.queue.len() >= ch {
+                self.gain = ramp(self.gain, volume, step);
+                for (o, s) in frame.iter_mut().zip(self.queue.drain(..ch)) {
+                    *o = s * self.gain;
+                }
+                taken += 1;
+                self.sounding = true;
+            } else {
+                if self.sounding {
+                    // Ran dry (underrun or end of track): fade out from the
+                    // last sample.
+                    self.release();
+                    self.sounding = false;
+                }
+                frame.fill(0.0);
+            }
+            self.finish_frame(frame);
+        }
+        out[frames * ch..].fill(0.0);
         // An underrun stalls the clock so video waits for audio, except at
         // the end of the track, where silence counts as playing on.
         let advanced = if self.ended { frames } else { taken };
         let time = self.front;
         self.front += advanced as f64 / self.rate;
         self.heard = Some(Heard { at: heard_at, time, until: self.front });
+    }
+
+    /// Paused: plays what is queued of the scrub snippet, faded at both
+    /// ends, then silence. The clock doesn't move.
+    fn fill_scrub(&mut self, out: &mut [f32], volume: f32) {
+        self.gain = volume;
+        let ch = self.channels;
+        let fade_in = (SCRUB_FADE_IN_SECS * self.rate).max(1.0) as f32;
+        let fade_out = (SCRUB_FADE_OUT_SECS * self.rate).max(1.0) as f32;
+        let frames = out.len() / ch;
+        for frame in out.chunks_exact_mut(ch) {
+            frame.fill(0.0);
+            let played = self.scrub_len - self.scrub_left;
+            if self.scrub_left > 0 && self.queue.len() >= ch {
+                let envelope = (played as f32 / fade_in).min(self.scrub_left as f32 / fade_out).min(1.0);
+                for (o, s) in frame.iter_mut().zip(self.queue.drain(..ch)) {
+                    *o = s * envelope * volume;
+                }
+                self.scrub_left -= 1;
+            } else if self.scrub_left > 0 && played > 0 {
+                // Ran dry part way (end of track, or decoding fell behind):
+                // end the snippet with a fade rather than a cut.
+                self.scrub_left = 0;
+                self.release();
+            }
+            self.finish_frame(frame);
+        }
+        out[frames * ch..].fill(0.0);
     }
 
     /// Media time being heard at `now`.
@@ -318,6 +471,22 @@ impl Shared {
     fn queued_secs(&self) -> f64 {
         self.queue.len() as f64 / self.channels as f64 / self.rate
     }
+
+    /// How much the feeder should keep queued.
+    fn queue_target_secs(&self) -> f64 {
+        if self.playing {
+            QUEUE_SECS
+        } else if self.scrub_left > 0 {
+            SCRUB_QUEUE_SECS
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Moves `from` toward `to` by at most `step`.
+fn ramp(from: f32, to: f32, step: f32) -> f32 {
+    if (to - from).abs() <= step { to } else { from + step.copysign(to - from) }
 }
 
 enum FeedCmd {
@@ -334,24 +503,27 @@ pub struct Audio {
     active: bool,
     /// Set by the stream's error callback (e.g. the device was unplugged).
     failed: Arc<AtomicBool>,
+    /// The queue was moved by a scrub since playback last stopped, so it no
+    /// longer starts at the frame on screen.
+    scrubbed: bool,
 }
 
 impl Audio {
     /// No device: video runs on the wall clock.
     pub fn disabled() -> Self {
-        Self { shared: None, feed: None, format: None, active: false, failed: Arc::default() }
+        Self { shared: None, feed: None, format: None, active: false, failed: Arc::default(), scrubbed: false }
     }
 
     /// Opens the default output device and starts the feeder thread. Falls
     /// back to [`Audio::disabled`] if there is no usable device.
-    pub fn start() -> Self {
+    pub fn start(volume: Arc<Volume>) -> Self {
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (feed_tx, feed_rx) = mpsc::channel();
         let failed = Arc::new(AtomicBool::new(false));
         let failed_cb = failed.clone();
         let spawned = std::thread::Builder::new()
             .name("preview-audio".into())
-            .spawn(move || feeder(ready_tx, feed_rx, failed_cb));
+            .spawn(move || feeder(ready_tx, feed_rx, failed_cb, volume));
         if let Err(e) = spawned {
             eprintln!("[audio] could not start: {e}");
             return Self::disabled();
@@ -363,6 +535,7 @@ impl Audio {
                 format: Some((rate, channels)),
                 active: false,
                 failed,
+                scrubbed: false,
             },
             Ok(Err(e)) => {
                 eprintln!("[audio] no output, playing silently: {e}");
@@ -404,13 +577,36 @@ impl Audio {
         }
     }
 
-    pub fn seek(&self, t: f64) {
+    pub fn seek(&mut self, t: f64) {
         if !self.active {
             return;
         }
+        self.scrubbed = false;
         if let (Some(generation), Some(feed)) = (self.reset(t, false), &self.feed) {
             let _ = feed.send(FeedCmd::Seek(t, generation));
         }
+    }
+
+    /// Moves to `t` while paused and plays a short snippet from there.
+    pub fn scrub(&mut self, t: f64) {
+        if !self.active {
+            return;
+        }
+        let Some(shared) = &self.shared else { return };
+        let generation = shared.lock().unwrap().scrub(t);
+        self.scrubbed = true;
+        if let Some(feed) = &self.feed {
+            let _ = feed.send(FeedCmd::Seek(t, generation));
+        }
+    }
+
+    /// Starts playing from the frame at `t` on screen.
+    pub fn play_from(&mut self, t: f64) {
+        // A scrub snippet consumed audio past `t`: start again from `t`.
+        if self.scrubbed {
+            self.seek(t);
+        }
+        self.set_playing(true);
     }
 
     pub fn set_playing(&self, playing: bool) {
@@ -433,7 +629,7 @@ type Ready = Result<(Arc<Mutex<Shared>>, u32, u16), String>;
 
 /// Owns the device stream (it can't move between threads on every platform)
 /// and keeps the queue topped up.
-fn feeder(ready: mpsc::SyncSender<Ready>, rx: Receiver<FeedCmd>, failed: Arc<AtomicBool>) {
+fn feeder(ready: mpsc::SyncSender<Ready>, rx: Receiver<FeedCmd>, failed: Arc<AtomicBool>, volume: Arc<Volume>) {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
     let opened = (|| {
@@ -451,7 +647,7 @@ fn feeder(ready: mpsc::SyncSender<Ready>, rx: Receiver<FeedCmd>, failed: Arc<Ato
                     // Never block the audio thread: on contention, a moment
                     // of silence beats a glitch.
                     match callback_shared.try_lock() {
-                        Ok(mut s) => s.fill(out, heard_at),
+                        Ok(mut s) => s.fill(out, heard_at, volume.get()),
                         Err(_) => out.fill(0.0),
                     }
                 },
@@ -479,7 +675,7 @@ fn feeder(ready: mpsc::SyncSender<Ready>, rx: Receiver<FeedCmd>, failed: Arc<Ato
     loop {
         let wanted = {
             let s = shared.lock().unwrap();
-            decoder.is_some() && s.generation == generation && !s.ended && s.queued_secs() < QUEUE_SECS
+            decoder.is_some() && s.generation == generation && !s.ended && s.queued_secs() < s.queue_target_secs()
         };
         let cmd = if wanted {
             rx.try_recv().ok()
@@ -550,7 +746,7 @@ mod tests {
         s.push(&[0.5; 2 * 300]);
         let t0 = Instant::now();
         let mut out = [1.0; 2 * 100];
-        s.fill(&mut out, t0);
+        s.fill(&mut out, t0, 1.0);
         assert!(out.iter().all(|&x| x == 0.5));
         assert!((s.clock(t0) - 5.0).abs() < 1e-9);
         assert!((s.clock(t0 + Duration::from_millis(50)) - 5.05).abs() < 1e-9);
@@ -564,11 +760,14 @@ mod tests {
         s.push(&[0.5; 2 * 50]);
         let t0 = Instant::now();
         let mut out = [1.0; 2 * 100];
-        s.fill(&mut out, t0);
-        assert!(out[100..].iter().all(|&x| x == 0.0), "missing samples are silence");
+        s.fill(&mut out, t0, 1.0);
+        // Stereo at 1 kHz: frame 50 is out[100..102]. The 5 ms release fades
+        // out over 5 frames, then silence.
+        assert!(out[100] > 0.0 && out[108] < out[100], "fades instead of cutting");
+        assert!(out[110..].iter().all(|&x| x == 0.0), "then silence");
         assert!((s.front - 5.05).abs() < 1e-9, "only delivered audio advances the clock");
         s.ended = true;
-        s.fill(&mut out, t0);
+        s.fill(&mut out, t0, 1.0);
         assert!((s.front - 5.15).abs() < 1e-9, "after the end, silence keeps time");
     }
 
@@ -578,10 +777,94 @@ mod tests {
         s.push(&[0.5; 2 * 50]);
         s.set_playing(false);
         let mut out = [1.0; 2 * 10];
-        s.fill(&mut out, Instant::now());
+        s.fill(&mut out, Instant::now(), 1.0);
         assert!(out.iter().all(|&x| x == 0.0));
         assert_eq!(s.queue.len(), 100);
         assert!((s.clock(Instant::now()) - 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_paused_seek_plays_a_short_faded_snippet() {
+        let mut s = Shared::new(1000, 1);
+        s.scrub(2.0);
+        s.push(&[1.0; 500]);
+        let mut out = [0.5; 200];
+        s.fill(&mut out, Instant::now(), 1.0);
+        let len = (SCRUB_SECS * 1000.0) as usize;
+        assert!(out[0] < 0.5, "fades in");
+        assert!((out[len / 2] - 1.0).abs() < 1e-6, "full level mid-snippet");
+        assert!(out[len - 1] < 0.1, "fades out");
+        assert!(out[len..].iter().all(|&x| x == 0.0), "then silence");
+        assert_eq!(s.queue.len(), 500 - len);
+        assert!((s.clock(Instant::now()) - 2.0).abs() < 1e-9, "scrubbing doesn't move the clock");
+        // Nothing more is scrubbed after pausing.
+        s.set_playing(false);
+        s.fill(&mut out, Instant::now(), 1.0);
+        assert!(out.iter().all(|&x| x.abs() < 0.01));
+    }
+
+    #[test]
+    fn a_new_scrub_fades_out_the_snippet_it_interrupts() {
+        let mut s = Shared::new(1000, 1);
+        s.scrub(1.0);
+        s.push(&[1.0; 200]);
+        let mut out = [0.0; 40];
+        s.fill(&mut out, Instant::now(), 1.0);
+        assert!((out[39] - 1.0).abs() < 1e-6, "mid-snippet at full level");
+        // Interrupted at full level; the new snippet's audio isn't decoded yet.
+        s.scrub(2.0);
+        s.fill(&mut out, Instant::now(), 1.0);
+        assert!(out[0] > 0.5, "no step to silence");
+        assert!(out.windows(2).all(|w| w[1] <= w[0]), "decays smoothly");
+        assert!(out[10..].iter().all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn a_snippet_cut_short_by_the_end_of_the_track_fades_out() {
+        let mut s = Shared::new(1000, 1);
+        s.scrub(1.0);
+        // Only 30 ms of audio left, less than a snippet.
+        s.push(&[1.0; 30]);
+        s.ended = true;
+        let mut out = [0.0; 60];
+        s.fill(&mut out, Instant::now(), 1.0);
+        assert!((out[29] - 1.0).abs() < 1e-6);
+        assert!(out[30] > 0.5 && out[34] < out[30], "fades after the last sample");
+        assert!(out[40..].iter().all(|&x| x == 0.0));
+        assert_eq!(s.scrub_left, 0);
+    }
+
+    #[test]
+    fn a_snippet_waits_for_decoded_audio() {
+        let mut s = Shared::new(1000, 1);
+        s.scrub(0.0);
+        let mut out = [0.5; 20];
+        s.fill(&mut out, Instant::now(), 1.0);
+        assert!(out.iter().all(|&x| x == 0.0));
+        assert_eq!(s.scrub_left, (SCRUB_SECS * 1000.0) as usize, "nothing played yet");
+    }
+
+    #[test]
+    fn volume_ramps_instead_of_jumping() {
+        let mut s = shared();
+        s.push(&[1.0; 2 * 100]);
+        let mut out = [0.0; 2 * 50];
+        s.fill(&mut out, Instant::now(), 1.0);
+        assert!(out.iter().all(|&x| (x - 1.0).abs() < 1e-6));
+        // Muting at 1 kHz with a 20 ms ramp: down over 20 frames.
+        s.fill(&mut out, Instant::now(), 0.0);
+        assert!(out[0] > 0.9 && out[0] < 1.0);
+        assert!(out[2 * 10] > 0.0 && out[2 * 10] < 1.0);
+        assert!(out[2 * 30..].iter().all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn volume_is_clamped() {
+        let v = Volume::new(0.5);
+        v.set(3.0);
+        assert_eq!(v.get(), 1.0);
+        v.set(f32::NAN);
+        assert_eq!(v.get(), 0.0);
     }
 
     #[test]

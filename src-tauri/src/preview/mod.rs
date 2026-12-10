@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex};
 
 use tauri::{AppHandle, Manager, State};
 
+use audio::Volume;
 use player::PlayerCmd;
 
 pub struct Plane {
@@ -72,6 +73,9 @@ pub struct Preview {
     render: Mutex<Sender<RenderMsg>>,
     /// Bumped on every player command so an in-flight seek can give way.
     generation: Arc<AtomicU64>,
+    /// Read by the audio callback directly, so changing it never interrupts
+    /// the player (or cancels a seek).
+    volume: Arc<Volume>,
 }
 
 impl Preview {
@@ -89,17 +93,19 @@ pub fn setup(app: &AppHandle) -> Result<(), String> {
 
     let slot = Arc::new(FrameSlot::default());
     let generation = Arc::new(AtomicU64::new(0));
+    let volume = Arc::new(Volume::default());
 
     let player_app = app.clone();
     let player_render = render_tx.clone();
     let player_slot = slot.clone();
     let player_generation = generation.clone();
+    let player_volume = volume.clone();
     std::thread::Builder::new()
         .name("preview-player".into())
-        .spawn(move || player::run(player_rx, player_render, player_slot, player_generation, player_app))
+        .spawn(move || player::run(player_rx, player_render, player_slot, player_generation, player_volume, player_app))
         .map_err(|e| e.to_string())?;
 
-    app.manage(Preview { player: Mutex::new(player_tx), render: Mutex::new(render_tx), generation });
+    app.manage(Preview { player: Mutex::new(player_tx), render: Mutex::new(render_tx), generation, volume });
 
     #[cfg(target_os = "macos")]
     {
@@ -180,6 +186,12 @@ pub fn preview_play(preview: State<'_, Preview>) -> Result<(), String> {
 #[tauri::command]
 pub fn preview_pause(preview: State<'_, Preview>) -> Result<(), String> {
     preview.player(PlayerCmd::Pause)
+}
+
+/// Output volume from 0.0 to 1.0. Mute is volume 0.
+#[tauri::command]
+pub fn preview_set_volume(preview: State<'_, Preview>, volume: f32) {
+    preview.volume.set(volume);
 }
 
 #[tauri::command]

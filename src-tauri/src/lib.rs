@@ -15,6 +15,7 @@ pub fn run() {
             preview::preview_play,
             preview::preview_pause,
             preview::preview_seek,
+            preview::preview_set_volume,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
