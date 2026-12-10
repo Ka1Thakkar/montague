@@ -1,0 +1,184 @@
+//! Milestone 0 preview spike: decode with FFmpeg, draw with wgpu into a native
+//! view layered beneath the transparent webview.
+//!
+//! Threads:
+//! - main: owns the `NSView` (AppKit is main-thread-only).
+//! - player: demux, decode, playback clock. Sends frames to the renderer.
+//! - render: owns the wgpu device and surface; draws the latest frame.
+
+pub mod decode;
+mod player;
+mod renderer;
+
+#[cfg(target_os = "macos")]
+mod macos;
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+
+use tauri::{AppHandle, Manager, State};
+
+use player::PlayerCmd;
+
+pub struct Plane {
+    pub data: Vec<u8>,
+    pub stride: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// A decoded planar YUV 4:2:0 frame.
+pub struct VideoFrame {
+    pub planes: [Plane; 3],
+    /// Presentation time in seconds.
+    pub pts: f64,
+    /// Width / height as displayed (sample aspect ratio applied).
+    pub display_aspect: f64,
+    /// 0 = BT.709, 1 = BT.601.
+    pub matrix: u32,
+    pub full_range: bool,
+}
+
+pub enum RenderMsg {
+    Resize { width: u32, height: u32 },
+    /// A new frame is waiting in the [`FrameSlot`].
+    FrameReady,
+}
+
+/// Latest-frame mailbox between the player and the renderer. A new frame
+/// replaces one the renderer hasn't picked up yet, so a stalled renderer holds
+/// at most one frame instead of a growing queue.
+#[derive(Default)]
+pub struct FrameSlot(Mutex<Option<Arc<VideoFrame>>>);
+
+impl FrameSlot {
+    pub fn put(&self, frame: Arc<VideoFrame>) {
+        *self.0.lock().unwrap() = Some(frame);
+    }
+
+    pub fn take(&self) -> Option<Arc<VideoFrame>> {
+        self.0.lock().unwrap().take()
+    }
+}
+
+pub struct Preview {
+    player: Mutex<Sender<PlayerCmd>>,
+    render: Mutex<Sender<RenderMsg>>,
+    /// Bumped on every player command so an in-flight seek can give way.
+    generation: Arc<AtomicU64>,
+}
+
+impl Preview {
+    fn player(&self, cmd: PlayerCmd) -> Result<(), String> {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.player.lock().unwrap().send(cmd).map_err(|_| "player thread stopped".to_string())
+    }
+}
+
+/// Creates the native preview view under the main webview and starts the
+/// player and render threads.
+pub fn setup(app: &AppHandle) -> Result<(), String> {
+    let (render_tx, render_rx) = mpsc::channel();
+    let (player_tx, player_rx) = mpsc::channel();
+
+    let slot = Arc::new(FrameSlot::default());
+    let generation = Arc::new(AtomicU64::new(0));
+
+    let player_app = app.clone();
+    let player_render = render_tx.clone();
+    let player_slot = slot.clone();
+    let player_generation = generation.clone();
+    std::thread::Builder::new()
+        .name("preview-player".into())
+        .spawn(move || player::run(player_rx, player_render, player_slot, player_generation, player_app))
+        .map_err(|e| e.to_string())?;
+
+    app.manage(Preview { player: Mutex::new(player_tx), render: Mutex::new(render_tx), generation });
+
+    #[cfg(target_os = "macos")]
+    {
+        use raw_window_handle::{AppKitDisplayHandle, AppKitWindowHandle, RawDisplayHandle, RawWindowHandle};
+
+        let window = app.get_webview_window("main").ok_or("no main window")?;
+        let render_app = app.clone();
+        window
+            .with_webview(move |webview| {
+                let mtm = objc2::MainThreadMarker::new().expect("with_webview runs on the main thread");
+                let native = match unsafe { macos::NativeView::insert_below(webview.inner(), mtm) } {
+                    Ok(v) => v,
+                    Err(e) => return eprintln!("[preview] native view: {e}"),
+                };
+                let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+                let target = wgpu::SurfaceTargetUnsafe::RawHandle {
+                    raw_display_handle: Some(RawDisplayHandle::AppKit(AppKitDisplayHandle::new())),
+                    raw_window_handle: RawWindowHandle::AppKit(AppKitWindowHandle::new(native.ns_view_ptr())),
+                };
+                // SAFETY: the view outlives the surface; it is kept for the
+                // lifetime of the app in a main-thread thread-local.
+                let surface = match unsafe { instance.create_surface_unsafe(target) } {
+                    Ok(s) => s,
+                    Err(e) => return eprintln!("[preview] surface: {e}"),
+                };
+                native.install();
+                std::thread::Builder::new()
+                    .name("preview-render".into())
+                    .spawn(move || renderer::run(instance, surface, render_rx, slot, render_app))
+                    .expect("spawn render thread");
+            })
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (render_rx, slot);
+        eprintln!("[preview] the preview spike only supports macOS so far");
+    }
+    Ok(())
+}
+
+/// Places the preview over a rect of the webview, in CSS pixels.
+#[tauri::command]
+pub fn preview_set_rect(
+    app: AppHandle,
+    preview: State<'_, Preview>,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    scale: f64,
+) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    app.run_on_main_thread(move || {
+        macos::NativeView::with(|v| v.set_rect(x, y, width, height));
+    })
+    .map_err(|e| e.to_string())?;
+    #[cfg(not(target_os = "macos"))]
+    let _ = (app, x, y);
+
+    let msg = RenderMsg::Resize {
+        width: (width * scale).round() as u32,
+        height: (height * scale).round() as u32,
+    };
+    preview.render.lock().unwrap().send(msg).map_err(|_| "render thread stopped".to_string())
+}
+
+#[tauri::command]
+pub fn preview_open(preview: State<'_, Preview>, path: PathBuf) -> Result<(), String> {
+    preview.player(PlayerCmd::Open(path))
+}
+
+#[tauri::command]
+pub fn preview_play(preview: State<'_, Preview>) -> Result<(), String> {
+    preview.player(PlayerCmd::Play)
+}
+
+#[tauri::command]
+pub fn preview_pause(preview: State<'_, Preview>) -> Result<(), String> {
+    preview.player(PlayerCmd::Pause)
+}
+
+#[tauri::command]
+pub fn preview_seek(preview: State<'_, Preview>, time: f64) -> Result<(), String> {
+    preview.player(PlayerCmd::Seek(time))
+}

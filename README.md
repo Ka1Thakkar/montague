@@ -26,7 +26,15 @@ Montague supplies the editor, the tools, and the taste.
 
 ## Status
 
-Early scaffold.
+Milestone 0 preview spike: macOS video preview using FFmpeg decoding and a
+native wgpu surface beneath the Tauri webview. Frames stay in Rust; the UI
+receives playback state and timing statistics. Includes open/drop, play/pause,
+scrubbing, and frame stepping.
+
+This is not yet an editor. Audio playback, timeline editing, export, agent
+integration, and transcription are not implemented. Preview on other operating
+systems is not implemented yet. Long-GOP footage can still be slow to scrub
+backwards; proxies and caching are future work.
 
 ## Research basis and references
 
@@ -45,4 +53,19 @@ Prerequisites: [Rust](https://rustup.rs), Node 22+, and FFmpeg, plus the
 ```sh
 npm install
 npm run tauri dev
+```
+
+Headless checks (no app window):
+
+```sh
+npm run build
+cargo test --manifest-path src-tauri/Cargo.toml
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+```
+
+Decoder integration tests generate temporary footage with the FFmpeg CLI and
+skip when it is unavailable. To benchmark decoding and seeking without a window:
+
+```sh
+cargo run --release --manifest-path src-tauri/Cargo.toml --bin preview-bench -- /path/to/clip.mp4
 ```

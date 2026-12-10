@@ -1,0 +1,393 @@
+//! Render thread: owns the wgpu device and surface, uploads YUV planes as three
+//! R8 textures and draws them with a YUV→RGB shader.
+
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tauri::{AppHandle, Emitter};
+
+use super::{FrameSlot, RenderMsg, VideoFrame};
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Params {
+    scale: [f32; 2],
+    matrix: u32,
+    full_range: u32,
+}
+
+struct Planes {
+    size: (u32, u32),
+    textures: [wgpu::Texture; 3],
+    bind_group: wgpu::BindGroup,
+}
+
+pub struct Renderer {
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    params: wgpu::Buffer,
+    planes: Option<Planes>,
+    frame: Option<Arc<VideoFrame>>,
+    /// The surface can't be drawn to until the UI has sent its first size.
+    configured: bool,
+}
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Stats {
+    /// Frames presented in the last second.
+    fps: u32,
+    /// Mean CPU time to queue the plane uploads (`write_texture`), in
+    /// milliseconds. Excludes surface acquire, submit and GPU time.
+    upload_ms: f64,
+    backend: String,
+}
+
+impl Renderer {
+    pub fn new(instance: wgpu::Instance, surface: wgpu::Surface<'static>) -> Result<Self, String> {
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+        .map_err(|e| format!("no GPU adapter: {e}"))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("montague-preview"),
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }))
+        .map_err(|e| format!("no GPU device: {e}"))?;
+
+        // Video samples are already gamma-encoded, so draw into a non-sRGB
+        // target and pass values through unchanged.
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| !f.has_srgb_suffix())
+            .unwrap_or(caps.formats[0]);
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: 1,
+            height: 1,
+            present_mode: wgpu::PresentMode::Fifo,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            view_formats: vec![],
+            color_space: wgpu::SurfaceColorSpace::Auto,
+        };
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("yuv"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+        });
+        let tex_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("yuv"),
+            entries: &[
+                tex_entry(0),
+                tex_entry(1),
+                tex_entry(2),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("yuv"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("yuv"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("yuv"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("params"),
+            size: std::mem::size_of::<Params>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        Ok(Self {
+            surface,
+            device,
+            queue,
+            config,
+            pipeline,
+            layout,
+            sampler,
+            params,
+            planes: None,
+            frame: None,
+            configured: false,
+        })
+    }
+
+    fn resize(&mut self, width: u32, height: u32) {
+        let (width, height) = (width.max(1), height.max(1));
+        if !self.configured || (width, height) != (self.config.width, self.config.height) {
+            self.config.width = width;
+            self.config.height = height;
+            self.surface.configure(&self.device, &self.config);
+            self.configured = true;
+        }
+    }
+
+    fn ensure_planes(&mut self, frame: &VideoFrame) {
+        let size = (frame.planes[0].width, frame.planes[0].height);
+        if self.planes.as_ref().is_some_and(|p| p.size == size) {
+            return;
+        }
+        let textures = frame.planes.each_ref().map(|plane| {
+            self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("plane"),
+                size: wgpu::Extent3d { width: plane.width, height: plane.height, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+        });
+        let views = textures.each_ref().map(|t| t.create_view(&Default::default()));
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("yuv"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&views[0]) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&views[1]) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&views[2]) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry { binding: 4, resource: self.params.as_entire_binding() },
+            ],
+        });
+        self.planes = Some(Planes { size, textures, bind_group });
+    }
+
+    fn upload(&mut self, frame: &VideoFrame) -> Result<(), String> {
+        let max = self.device.limits().max_texture_dimension_2d;
+        let (w, h) = (frame.planes[0].width, frame.planes[0].height);
+        if w > max || h > max {
+            return Err(format!("{w}x{h} video is larger than this GPU's {max}px texture limit"));
+        }
+        self.ensure_planes(frame);
+        let planes = self.planes.as_ref().unwrap();
+        for (plane, texture) in frame.planes.iter().zip(&planes.textures) {
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &plane.data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(plane.stride),
+                    rows_per_image: Some(plane.height),
+                },
+                wgpu::Extent3d { width: plane.width, height: plane.height, depth_or_array_layers: 1 },
+            );
+        }
+        Ok(())
+    }
+
+    /// Draws the current frame (or black). Returns whether a frame was presented.
+    fn draw(&mut self) -> bool {
+        if !self.configured {
+            return false;
+        }
+        let surface_texture = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                self.surface.configure(&self.device, &self.config);
+                return false;
+            }
+            _ => return false,
+        };
+        let view = surface_texture.texture.create_view(&Default::default());
+
+        if let Some(frame) = &self.frame {
+            // Letterbox: fit the display aspect inside the surface.
+            let video_aspect = frame.display_aspect;
+            let surface_aspect = self.config.width as f64 / self.config.height as f64;
+            let scale = if video_aspect > surface_aspect {
+                [1.0, (surface_aspect / video_aspect) as f32]
+            } else {
+                [(video_aspect / surface_aspect) as f32, 1.0]
+            };
+            let params = Params { scale, matrix: frame.matrix, full_range: frame.full_range as u32 };
+            self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
+        }
+
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("preview"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            if let (Some(_), Some(planes)) = (&self.frame, &self.planes) {
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &planes.bind_group, &[]);
+                pass.draw(0..4, 0..1);
+            }
+        }
+        self.queue.submit([encoder.finish()]);
+        self.queue.present(surface_texture);
+        true
+    }
+}
+
+pub fn run(
+    instance: wgpu::Instance,
+    surface: wgpu::Surface<'static>,
+    rx: Receiver<RenderMsg>,
+    slot: Arc<FrameSlot>,
+    app: AppHandle,
+) {
+    let mut renderer = match Renderer::new(instance, surface) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("[preview] renderer init failed: {e}");
+            let _ = app.emit("preview://error", e);
+            return;
+        }
+    };
+    let backend = "Metal".to_string();
+    let log_stats = std::env::var_os("MONTAGUE_PREVIEW_STATS").is_some();
+    let mut window_start = Instant::now();
+    let (mut presented, mut upload_total, mut uploads) = (0u32, Duration::ZERO, 0u32);
+    // Survives a failed draw (e.g. no drawable yet) so it is retried.
+    let mut dirty = false;
+    let mut size_error_reported = false;
+
+    loop {
+        // Block for the next message, then drain the queue so we only ever
+        // draw the latest frame at the latest size.
+        let first = match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(msg) => Some(msg),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        let mut size = None;
+        for msg in first.into_iter().chain(rx.try_iter()) {
+            match msg {
+                RenderMsg::Resize { width, height } => size = Some((width, height)),
+                RenderMsg::FrameReady => {}
+            }
+        }
+        if let Some((width, height)) = size {
+            renderer.resize(width, height);
+            dirty = true;
+        }
+        if let Some(frame) = slot.take() {
+            let t = Instant::now();
+            match renderer.upload(&frame) {
+                Ok(()) => {
+                    upload_total += t.elapsed();
+                    uploads += 1;
+                    renderer.frame = Some(frame);
+                    dirty = true;
+                }
+                Err(e) if !size_error_reported => {
+                    size_error_reported = true;
+                    eprintln!("[preview] {e}");
+                    let _ = app.emit("preview://error", e);
+                }
+                Err(_) => {}
+            }
+        }
+        if dirty && renderer.draw() {
+            presented += 1;
+            dirty = false;
+        }
+
+        if window_start.elapsed() >= Duration::from_secs(1) {
+            let upload_ms = if uploads > 0 { upload_total.as_secs_f64() * 1000.0 / uploads as f64 } else { 0.0 };
+            if log_stats && presented > 0 {
+                eprintln!(
+                    "[render] {presented} presents/s, upload {upload_ms:.2} ms, surface {}x{}",
+                    renderer.config.width, renderer.config.height
+                );
+            }
+            let _ = app.emit("preview://stats", Stats { fps: presented, upload_ms, backend: backend.clone() });
+            window_start = Instant::now();
+            presented = 0;
+            uploads = 0;
+            upload_total = Duration::ZERO;
+        }
+    }
+}
