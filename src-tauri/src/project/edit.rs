@@ -23,7 +23,7 @@ pub fn append(project: &Project, track: TrackId, media: MediaId) -> Result<Op, E
     let start = project.track(track).ok_or(EditError::UnknownTrack(track))?.end();
     let duration = project.media.get(&media).ok_or(EditError::UnknownMedia(media))?.duration;
     let id = ClipId(project.new_id());
-    Ok(Op::AddClip { track, clip: Clip { id, media, start, source_in: Time::ZERO, duration } })
+    Ok(Op::AddClip { track, clip: Clip { id, media, start, source_in: Time::ZERO, duration, sound: true } })
 }
 
 /// Splits a clip in two at timeline time `at`.
@@ -40,6 +40,7 @@ pub fn split(project: &Project, clip: ClipId, at: Time) -> Result<Vec<Op>, EditE
         source_in: c.source_in + (at - c.start),
         duration: c.end() - at,
         media: c.media,
+        sound: c.sound,
     };
     Ok(vec![Op::SetClip { track, clip: head }, Op::AddClip { track, clip: tail }])
 }
@@ -77,6 +78,7 @@ pub fn ripple_delete(project: &Project, start: Time, end: Time) -> Result<Vec<Op
                     start,
                     source_in: c.source_in + (end - c.start),
                     duration: c.end() - end,
+                    sound: c.sound,
                 };
                 trims.push(Op::SetClip { track, clip: Clip { duration: start - c.start, ..c } });
                 trims.push(Op::AddClip { track, clip: tail });
@@ -95,4 +97,21 @@ pub fn ripple_delete(project: &Project, start: Time, end: Time) -> Result<Vec<Op
         ops.extend(shifts);
     }
     Ok(ops)
+}
+
+/// Moves a clip's own sound to a clip of its own on `audio_track`, at the
+/// same time and source range, so it can be trimmed or moved separately
+/// (e.g. to let the sound start before the picture cuts).
+pub fn detach_sound(project: &Project, clip: ClipId, audio_track: TrackId) -> Result<Vec<Op>, EditError> {
+    let (track, c) = project.clip(clip).ok_or(EditError::UnknownClip(clip))?;
+    let target = project.track(audio_track).ok_or(EditError::UnknownTrack(audio_track))?;
+    let has_audio = project.media.get(&c.media).is_some_and(|m| m.has_audio);
+    if track.kind != TrackKind::Video || !c.sound || !has_audio || target.kind != TrackKind::Audio {
+        return Err(EditError::WrongTrackKind { clip, track: audio_track });
+    }
+    let sound = Clip { id: ClipId(project.new_id()), sound: true, ..c.clone() };
+    Ok(vec![
+        Op::SetClip { track: track.id, clip: Clip { sound: false, ..c.clone() } },
+        Op::AddClip { track: audio_track, clip: sound },
+    ])
 }

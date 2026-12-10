@@ -124,7 +124,7 @@ fn random_append(rng: &mut Rng, p: &mut Project, media: &[MediaId]) {
 /// A random edit. Some are invalid on purpose (overlaps, bad ranges).
 fn random_edit(rng: &mut Rng, p: &mut Project) -> Vec<Op> {
     let end = p.duration() + secs(2);
-    match rng.below(6) {
+    match rng.below(7) {
         0 => {
             let track = random_track(rng, p);
             let m = media_ids(p)[rng.below(3) as usize];
@@ -162,14 +162,44 @@ fn random_edit(rng: &mut Rng, p: &mut Project) -> Vec<Op> {
             }
             None => Vec::new(),
         },
+        5 => match random_clip(rng, p) {
+            // Detach sound, sometimes onto a video track (rejected) or where
+            // the audio track is already busy (rejected).
+            Some(id) => {
+                let track = random_track(rng, p);
+                edit::detach_sound(p, id, track).unwrap_or_default()
+            }
+            None => Vec::new(),
+        },
         _ => random_clip(rng, p).map(|id| vec![Op::RemoveClip { id }]).unwrap_or_default(),
     }
 }
 
-/// What the viewer sees and hears at `t`: per track, the media and source
-/// time on screen.
-fn content(p: &Project, t: Time) -> Vec<Option<(MediaId, Time)>> {
-    p.tracks.iter().map(|tr| tr.clip_at(t).map(|c| (c.media, c.source_at(t).unwrap()))).collect()
+/// What is on each track at `t`: the media, source time and whether the
+/// clip plays its sound.
+fn content(p: &Project, t: Time) -> Vec<Option<(MediaId, Time, bool)>> {
+    p.tracks.iter().map(|tr| tr.clip_at(t).map(|c| (c.media, c.source_at(t).unwrap(), c.sound))).collect()
+}
+
+/// What plays at `t`, whatever track it is on: the top picture, and every
+/// sound in the mix.
+type Source = (MediaId, Time);
+
+fn audiovisual(p: &Project, t: Time) -> (Option<Source>, Vec<Source>) {
+    let picture = p
+        .tracks
+        .iter()
+        .filter(|tr| tr.kind == TrackKind::Video)
+        .find_map(|tr| tr.clip_at(t).map(|c| (c.media, c.source_at(t).unwrap())));
+    let mut sound: Vec<_> = p
+        .tracks
+        .iter()
+        .filter_map(|tr| tr.clip_at(t))
+        .filter(|c| c.sound && p.media[&c.media].has_audio)
+        .map(|c| (c.media, c.source_at(t).unwrap()))
+        .collect();
+    sound.sort();
+    (picture, sound)
 }
 
 /// Times worth probing: every clip boundary, either side of it, and some
@@ -288,6 +318,34 @@ fn split_changes_nothing_you_can_see() {
         for t in probes(rng, &before) {
             assert_eq!(content(&before, t), content(&p, t), "content at {t}");
         }
+    });
+}
+
+#[test]
+fn detaching_sound_changes_nothing_you_see_or_hear() {
+    run("detach sound", |rng| {
+        let mut p = random_project(rng);
+        // A clean audio track to detach onto, and a clip with sound.
+        let op = edit::add_track(&p, TrackKind::Audio, "Detached", p.tracks.len());
+        let Op::AddTrack { track: ref t, .. } = op else { unreachable!() };
+        let audio = t.id;
+        apply(&mut p, vec![op]);
+        let video = p.tracks[0].id;
+        let op = edit::append(&p, video, media_ids(&p)[0]).unwrap();
+        let Op::AddClip { clip: ref c, .. } = op else { unreachable!() };
+        let id = c.id;
+        apply(&mut p, vec![op]);
+
+        let before = p.clone();
+        let ops = edit::detach_sound(&p, id, audio).unwrap();
+        apply(&mut p, ops);
+        p.validate().unwrap();
+        assert!(!p.clip(id).unwrap().1.sound);
+        for t in probes(rng, &before) {
+            assert_eq!(audiovisual(&before, t), audiovisual(&p, t), "at {t}");
+        }
+        // Detaching twice is refused rather than doubling the sound.
+        assert!(edit::detach_sound(&p, id, audio).is_err());
     });
 }
 

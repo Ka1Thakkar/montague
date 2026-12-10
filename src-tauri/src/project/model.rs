@@ -81,9 +81,10 @@ pub struct Media {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TrackKind {
-    /// Stacked: the top video track wins where clips overlap in time.
+    /// Stacked: the top video track wins where clips overlap in time. A clip
+    /// here also plays its media's own sound, unless that was detached.
     Video,
-    /// Mixed together.
+    /// Music, voice-over and detached sound, all mixed together.
     Audio,
 }
 
@@ -108,6 +109,16 @@ pub struct Clip {
     /// Where it starts in the media.
     pub source_in: Time,
     pub duration: Time,
+    /// Whether the clip plays its media's own sound. Picture and sound travel
+    /// together, so cuts keep them in sync; detaching the sound moves it to a
+    /// clip of its own on an audio track and sets this to false. Always true
+    /// on audio tracks.
+    #[serde(default = "yes")]
+    pub sound: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Clip {
@@ -285,7 +296,7 @@ impl Project {
             TrackKind::Video => media.has_video,
             TrackKind::Audio => media.has_audio,
         };
-        if !plays {
+        if !plays || (kind == TrackKind::Audio && !clip.sound) {
             return Err(EditError::WrongTrackKind { clip: clip.id, track });
         }
         Ok(())
@@ -495,7 +506,7 @@ mod tests {
     }
 
     fn clip(id: u64, media: MediaId, start: i64, source_in: i64, duration: i64) -> Clip {
-        Clip { id: ClipId(id), media, start: Time(start), source_in: Time(source_in), duration: Time(duration) }
+        Clip { id: ClipId(id), media, start: Time(start), source_in: Time(source_in), duration: Time(duration), sound: true }
     }
 
     #[test]
