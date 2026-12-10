@@ -1,7 +1,7 @@
-//! Player thread: owns the decoder and the playback clock, and hands decoded
-//! frames to the render thread through a latest-frame mailbox. When the clip
-//! has audio, the audio output's position is the clock; otherwise the wall
-//! clock is.
+//! Player thread: plays a project's timeline. Owns the timeline decoders and
+//! the playback clock, and hands frames to the render thread through a
+//! latest-frame mailbox. When there is audio output, its position is the
+//! clock; otherwise the wall clock is. Times here are timeline seconds.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -12,12 +12,15 @@ use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter};
 
-use super::audio::{Audio, AudioDecoder, Volume};
-use super::decode;
-use super::frames::FrameSource;
+use super::audio::{Audio, Volume};
+use super::decode::{self, MediaInfo};
+use super::timeline_audio::TimelineAudio;
+use super::timeline_video::TimelineVideo;
 use super::{FrameSlot, RenderMsg, VideoFrame};
+use crate::project::{EditError, Project, Rate, Settings, Time, TrackKind, edit};
 
 pub enum PlayerCmd {
+    /// Opens a single file as a new one-clip project.
     Open(PathBuf),
     Play,
     Pause,
@@ -55,14 +58,14 @@ struct Player<R: tauri::Runtime> {
     /// Bumped by the command sender for every command, so a long seek can
     /// notice it has been superseded.
     generation: Arc<AtomicU64>,
-    source: Option<FrameSource>,
+    video: Option<TimelineVideo>,
     audio: Audio,
     playing: bool,
     /// Wall-clock instant and media time that playback is anchored to, when
     /// there is no audio clock.
     anchor: (Instant, f64),
-    /// Decoded and converted, waiting for its presentation time.
-    pending: Option<Arc<VideoFrame>>,
+    /// Decoded and converted, waiting for its timeline time.
+    pending: Option<(Arc<VideoFrame>, f64)>,
     shown: Option<f64>,
     last_position_event: Instant,
     /// Commands taken off the channel but not handled yet, in order.
@@ -70,8 +73,8 @@ struct Player<R: tauri::Runtime> {
 }
 
 impl<R: tauri::Runtime> Player<R> {
-    fn show(&mut self, frame: Arc<VideoFrame>, report: bool) {
-        self.shown = Some(frame.pts);
+    fn show(&mut self, frame: Arc<VideoFrame>, time: f64, report: bool) {
+        self.shown = Some(time);
         self.slot.put(frame);
         let _ = self.render.send(RenderMsg::FrameReady);
         if report || self.last_position_event.elapsed() >= POSITION_INTERVAL {
@@ -128,36 +131,18 @@ impl<R: tauri::Runtime> Player<R> {
     fn handle(&mut self, cmd: PlayerCmd, rx: &Receiver<PlayerCmd>) {
         match cmd {
             PlayerCmd::Open(path) => {
-                match FrameSource::open(&path) {
-                    Ok((source, mut info)) => {
-                        self.playing = false;
-                        self.audio.set_playing(false);
-                        self.pending = None;
-                        self.shown = None;
-                        let audio = self.audio.format().and_then(|(rate, channels)| {
-                            match AudioDecoder::open(&path, source.media().origin(), rate, channels) {
-                                Ok(found) => found,
-                                Err(e) => {
-                                    self.error(format!("audio unavailable: {e}"));
-                                    None
-                                }
-                            }
-                        });
-                        info.audio_codec = audio.as_ref().map(|(_, codec)| codec.clone());
-                        self.audio.load(audio.map(|(d, _)| d), 0.0);
-                        self.source = Some(source);
-                        let _ = self.app.emit("preview://loaded", info);
-                        self.seek_to(0.0, false);
-                    }
-                    Err(e) => {
-                        // Keep the current clip and playback state intact if
-                        // its replacement cannot be opened.
-                        self.error(format!("could not open {}: {e}", path.display()));
-                    }
+                let opened = decode::Media::open(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|(_, info)| single_clip_project(&path, &info).map_err(|e| e.to_string()).map(|p| (p, info)));
+                match opened {
+                    Ok((project, info)) => self.load(Arc::new(project), info),
+                    // Keep the current project and playback state intact if
+                    // its replacement cannot be opened.
+                    Err(e) => self.error(format!("could not open {}: {e}", path.display())),
                 }
             }
             PlayerCmd::Play => {
-                if self.source.is_some() && !self.playing {
+                if self.video.is_some() && !self.playing {
                     self.playing = true;
                     self.anchor = (Instant::now(), self.shown.unwrap_or(0.0));
                     self.audio.play_from(self.shown.unwrap_or(0.0));
@@ -188,8 +173,24 @@ impl<R: tauri::Runtime> Player<R> {
         }
     }
 
+    /// Starts playing `project` from the beginning, paused.
+    fn load(&mut self, project: Arc<Project>, mut info: MediaInfo) {
+        self.playing = false;
+        self.audio.set_playing(false);
+        self.pending = None;
+        self.shown = None;
+        let audio = self.audio.format().map(|(rate, channels)| {
+            Box::new(TimelineAudio::new(project.clone(), rate, channels)) as Box<dyn super::audio::AudioSource>
+        });
+        self.audio.load(audio, 0.0);
+        info.duration = project.duration().as_secs_f64();
+        self.video = Some(TimelineVideo::new(project));
+        let _ = self.app.emit("preview://loaded", info);
+        self.seek_to(0.0, false);
+    }
+
     fn seek_to(&mut self, t: f64, scrub: bool) {
-        let Some(source) = self.source.as_mut() else { return };
+        let Some(source) = self.video.as_mut() else { return };
         // Already showing the frame for `t` (e.g. a repeated scrub event).
         let frame = source.frame_duration();
         if self.pending.is_none() && self.shown.is_some_and(|s| t + frame * 0.01 >= s && t < s + frame * 0.99) {
@@ -200,7 +201,7 @@ impl<R: tauri::Runtime> Player<R> {
         let start = Instant::now();
         let generation = self.generation.load(Ordering::Acquire);
         let cancelled = || self.generation.load(Ordering::Acquire) != generation;
-        let seek = match source.seek_cancellable(t, &cancelled) {
+        let seek = match source.seek(t, &cancelled) {
             Ok(Some(seek)) => seek,
             Ok(None) => return,
             Err(e) => return self.error(format!("seek failed: {e}")),
@@ -210,8 +211,8 @@ impl<R: tauri::Runtime> Player<R> {
             "preview://seek",
             SeekTiming { target: t, ms, decoded_frames: seek.decoded, exact: seek.exact, cached: seek.cached },
         );
-        let pts = seek.frame.pts;
-        self.show(seek.frame, true);
+        let pts = seek.time;
+        self.show(seek.frame, pts, true);
         self.anchor = (Instant::now(), pts);
         // Audio picks up from the frame on screen, so they start together.
         if scrub {
@@ -239,9 +240,9 @@ impl<R: tauri::Runtime> Player<R> {
                 // Behind the audio clock: skip frames rather than drift.
                 let (now_t, audio_clock) = self.clock(Instant::now());
                 let drop_before = audio_clock.then_some(now_t);
-                let next = self.source.as_mut().map(|s| s.next(drop_before));
+                let next = self.video.as_mut().map(|v| v.next(drop_before));
                 match next {
-                    Some(Ok(Some(frame))) => self.pending = Some(frame),
+                    Some(Ok(Some(shown))) => self.pending = Some((shown.frame, shown.time)),
                     Some(Ok(None)) | None => {
                         self.playing = false;
                         self.audio.set_playing(false);
@@ -257,11 +258,11 @@ impl<R: tauri::Runtime> Player<R> {
                     }
                 }
             }
-            let Some(frame) = self.pending.clone() else { continue };
+            let Some((frame, time)) = self.pending.clone() else { continue };
 
             let now = Instant::now();
             let (now_t, audio_clock) = self.clock(now);
-            let lead = frame.pts - now_t;
+            let lead = time - now_t;
             if lead > 0.0 || !self.backlog.is_empty() {
                 let mut wait = Duration::from_secs_f64(lead.max(0.0));
                 if audio_clock {
@@ -281,12 +282,41 @@ impl<R: tauri::Runtime> Player<R> {
             } else if !audio_clock && lead < -0.25 {
                 // Fell badly behind (e.g. the machine stalled): re-anchor
                 // rather than fast-forwarding through a burst of frames.
-                self.anchor = (now, frame.pts);
+                self.anchor = (now, time);
             }
             self.pending = None;
-            self.show(frame, false);
+            self.show(frame, time, false);
         }
     }
+}
+
+/// A project holding one file: its whole length on the first video track
+/// (with its own sound), at the file's size and frame rate.
+pub fn single_clip_project(path: &std::path::Path, info: &MediaInfo) -> Result<Project, EditError> {
+    let mut project = Project::default();
+    let settings = Settings {
+        width: info.width.max(1),
+        height: info.height.max(1),
+        rate: Rate::from_fps(info.fps),
+        ..Settings::default()
+    };
+    let media = edit::add_media(
+        &project,
+        path.to_path_buf(),
+        Time::from_secs_f64(info.duration),
+        true,
+        info.audio_codec.is_some(),
+    );
+    let crate::project::Op::AddMedia { media: ref m } = media else { unreachable!() };
+    let media_id = m.id;
+    let video = edit::add_track(&project, TrackKind::Video, "V1", 0);
+    let crate::project::Op::AddTrack { track: ref v, .. } = video else { unreachable!() };
+    let video_id = v.id;
+    let audio = edit::add_track(&project, TrackKind::Audio, "A1", 1);
+    project.apply_all(vec![crate::project::Op::SetSettings { settings }, media, video, audio])?;
+    let clip = edit::append(&project, video_id, media_id)?;
+    project.apply(clip)?;
+    Ok(project)
 }
 
 pub fn run(
@@ -306,7 +336,7 @@ pub fn run(
         render,
         slot,
         generation,
-        source: None,
+        video: None,
         audio: Audio::start(volume),
         playing: false,
         anchor: (Instant::now(), 0.0),
@@ -337,7 +367,7 @@ mod tests {
             render,
             slot: Arc::default(),
             generation: Arc::default(),
-            source: None,
+            video: None,
             audio: Audio::disabled(),
             playing: false,
             anchor: (Instant::now(), 0.0),
@@ -353,7 +383,7 @@ mod tests {
         let mut player = player();
         player.playing = true;
         player.anchor = (Instant::now() - Duration::from_secs(10), 0.0);
-        player.pending = Some(Arc::new(VideoFrame {
+        player.pending = Some((Arc::new(VideoFrame {
             planes: std::array::from_fn(|_| super::super::Plane {
                 data: vec![0], stride: 1, width: 1, height: 1,
             }),
@@ -361,7 +391,7 @@ mod tests {
             display_aspect: 1.0,
             matrix: 0,
             full_range: false,
-        }));
+        }), 0.0));
         let slot = player.slot.clone();
         let (tx, rx) = mpsc::channel();
         tx.send(PlayerCmd::Pause).unwrap();

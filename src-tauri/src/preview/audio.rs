@@ -70,6 +70,25 @@ impl Default for Volume {
 /// a long gap doesn't overfill the queue.
 const SILENCE_CHUNK_SECS: f64 = 0.1;
 
+/// What the audio output plays: one file's track, or a timeline's mix.
+/// Output is interleaved `f32` at the device's rate and channel count.
+pub trait AudioSource: Send {
+    /// Positions the source so the next samples read start at `t` seconds.
+    fn seek(&mut self, t: f64) -> Result<(), Error>;
+    /// Appends the next chunk to `out`; false at the end.
+    fn read(&mut self, out: &mut Vec<f32>) -> Result<bool, Error>;
+}
+
+impl AudioSource for AudioDecoder {
+    fn seek(&mut self, t: f64) -> Result<(), Error> {
+        AudioDecoder::seek(self, t)
+    }
+
+    fn read(&mut self, out: &mut Vec<f32>) -> Result<bool, Error> {
+        AudioDecoder::read(self, out)
+    }
+}
+
 /// Decodes one audio stream to interleaved `f32` at a fixed rate and channel
 /// count, on the video's timeline (the video stream's first frame is 0).
 pub struct AudioDecoder {
@@ -95,7 +114,23 @@ impl AudioDecoder {
     /// Opens the best audio stream, or `None` when the file has none.
     /// Returns the codec name alongside.
     pub fn open(path: &Path, origin: f64, rate: u32, channels: u16) -> Result<Option<(Self, String)>, Error> {
+        Self::open_with(path, Some(origin), rate, channels)
+    }
+
+    /// Like [`AudioDecoder::open`], working out the timeline origin from the
+    /// file's own video stream (the same zero the video decoder uses).
+    pub fn open_aligned(path: &Path, rate: u32, channels: u16) -> Result<Option<(Self, String)>, Error> {
+        Self::open_with(path, None, rate, channels)
+    }
+
+    fn open_with(path: &Path, origin: Option<f64>, rate: u32, channels: u16) -> Result<Option<(Self, String)>, Error> {
         let input = ffmpeg::format::input(path)?;
+        let origin = origin.unwrap_or_else(|| {
+            input.streams().best(ffmpeg::media::Type::Video).map_or(0.0, |v| match v.start_time() {
+                ffmpeg::ffi::AV_NOPTS_VALUE => 0.0,
+                start => start as f64 * f64::from(v.time_base()),
+            })
+        });
         let Some(stream) = input.streams().best(ffmpeg::media::Type::Audio) else {
             return Ok(None);
         };
@@ -490,7 +525,7 @@ fn ramp(from: f32, to: f32, step: f32) -> f32 {
 }
 
 enum FeedCmd {
-    Load(Option<Box<AudioDecoder>>, u64),
+    Load(Option<Box<dyn AudioSource>>, u64),
     Seek(f64, u64),
 }
 
@@ -566,11 +601,11 @@ impl Audio {
         Some(shared.lock().unwrap().reset(t, ended))
     }
 
-    /// Switches to a new clip's audio (or none), positioned at `t`.
-    pub fn load(&mut self, decoder: Option<AudioDecoder>, t: f64) {
+    /// Switches to new audio (or none), positioned at `t`.
+    pub fn load(&mut self, decoder: Option<Box<dyn AudioSource>>, t: f64) {
         self.active = decoder.is_some() && self.shared.is_some();
         if let (Some(generation), Some(feed)) = (self.reset(t, !self.active), &self.feed) {
-            let _ = feed.send(FeedCmd::Load(decoder.map(Box::new), generation));
+            let _ = feed.send(FeedCmd::Load(decoder, generation));
             if self.active {
                 let _ = feed.send(FeedCmd::Seek(t, generation));
             }
@@ -669,7 +704,7 @@ fn feeder(ready: mpsc::SyncSender<Ready>, rx: Receiver<FeedCmd>, failed: Arc<Ato
         }
     };
 
-    let mut decoder: Option<Box<AudioDecoder>> = None;
+    let mut decoder: Option<Box<dyn AudioSource>> = None;
     let mut generation = 0;
     let mut chunk = Vec::new();
     loop {

@@ -11,6 +11,8 @@
 pub mod audio;
 pub mod decode;
 pub mod frames;
+pub mod timeline_audio;
+pub mod timeline_video;
 mod player;
 mod renderer;
 

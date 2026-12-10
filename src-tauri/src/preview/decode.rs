@@ -30,7 +30,7 @@ pub struct MediaInfo {
     pub fps: f64,
     pub codec: String,
     pub pixel_format: String,
-    /// Codec of the audio track the preview plays, if there is one.
+    /// Codec of the file's audio track, if it has one.
     pub audio_codec: Option<String>,
 }
 
@@ -139,7 +139,10 @@ impl Media {
             fps,
             codec: decoder.codec().map(|c| c.name().to_string()).unwrap_or_default(),
             pixel_format: format!("{:?}", decoder.format()),
-            audio_codec: None,
+            audio_codec: input
+                .streams()
+                .best(ffmpeg::media::Type::Audio)
+                .map(|s| s.parameters().id().name().to_string()),
         };
         Ok((
             Self {
