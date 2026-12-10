@@ -6,7 +6,8 @@
 use std::path::Path;
 use std::time::Instant;
 
-use montague_lib::preview::decode::{self, Media, SeekResult};
+use montague_lib::preview::decode;
+use montague_lib::preview::frames::FrameSource;
 
 fn main() {
     let paths: Vec<String> = std::env::args().skip(1).collect();
@@ -23,7 +24,7 @@ fn main() {
 }
 
 fn bench(path: &Path) -> Result<(), decode::Error> {
-    let (mut media, info) = Media::open(path)?;
+    let (mut media, info) = FrameSource::open(path)?;
     println!(
         "\n{}  ({} {}x{} {:.2} fps {}, {:.1}s)",
         path.file_name().unwrap_or_default().to_string_lossy(),
@@ -65,8 +66,8 @@ fn bench(path: &Path) -> Result<(), decode::Error> {
     let start = Instant::now();
     let mut frames = 0;
     while frames < 600 {
-        let Some(decoded) = media.next_frame()? else { break };
-        std::hint::black_box(media.to_video_frame(&decoded)?);
+        let Some(frame) = media.next(None)? else { break };
+        std::hint::black_box(frame);
         frames += 1;
     }
     let secs = start.elapsed().as_secs_f64();
@@ -79,19 +80,23 @@ fn bench(path: &Path) -> Result<(), decode::Error> {
     Ok(())
 }
 
-fn timed(media: &mut Media, label: &str, targets: Vec<f64>) -> Result<(), decode::Error> {
+/// Seeks through the same frame cache the app uses, so results after the
+/// first backward step reflect cache hits.
+fn timed(media: &mut FrameSource, label: &str, targets: Vec<f64>) -> Result<(), decode::Error> {
     let mut ms = Vec::with_capacity(targets.len());
+    let mut hits = 0;
     for t in targets {
         let start = Instant::now();
-        if let SeekResult::Exact(decoded) | SeekResult::Approximate(decoded) = media.seek(t)? {
-            std::hint::black_box(media.to_video_frame(&decoded)?);
+        if let Some(seek) = media.seek(t)? {
+            hits += usize::from(seek.cached);
+            std::hint::black_box(seek.frame);
         }
         ms.push(start.elapsed().as_secs_f64() * 1000.0);
     }
     ms.sort_by(|a, b| a.total_cmp(b));
     let pick = |q: f64| ms[((ms.len() - 1) as f64 * q).round() as usize];
     println!(
-        "  {label:<22} n={:<4} p50={:>6.1}  p95={:>6.1}  max={:>6.1} ms",
+        "  {label:<22} n={:<4} p50={:>6.1}  p95={:>6.1}  max={:>6.1} ms  cached {hits}",
         ms.len(),
         pick(0.5),
         pick(0.95),

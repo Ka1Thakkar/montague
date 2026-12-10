@@ -1,5 +1,7 @@
 //! Player thread: owns the decoder and the playback clock, and hands decoded
-//! frames to the render thread through a latest-frame mailbox.
+//! frames to the render thread through a latest-frame mailbox. When the clip
+//! has audio, the audio output's position is the clock; otherwise the wall
+//! clock is.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -10,7 +12,9 @@ use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter};
 
-use super::decode::{self, Decoded, Media, SeekResult};
+use super::audio::{Audio, AudioDecoder};
+use super::decode;
+use super::frames::FrameSource;
 use super::{FrameSlot, RenderMsg, VideoFrame};
 
 pub enum PlayerCmd {
@@ -34,11 +38,15 @@ struct SeekTiming {
     ms: f64,
     decoded_frames: u32,
     exact: bool,
+    cached: bool,
 }
 
 /// During playback the UI hears about the position at most this often; seeks,
 /// play, pause and end of stream are always reported straight away.
 const POSITION_INTERVAL: Duration = Duration::from_millis(66);
+
+/// While following the audio clock, re-read it at least this often.
+const AUDIO_CLOCK_POLL: Duration = Duration::from_millis(5);
 
 struct Player<R: tauri::Runtime> {
     app: AppHandle<R>,
@@ -47,9 +55,11 @@ struct Player<R: tauri::Runtime> {
     /// Bumped by the command sender for every command, so a long seek can
     /// notice it has been superseded.
     generation: Arc<AtomicU64>,
-    media: Option<Media>,
+    source: Option<FrameSource>,
+    audio: Audio,
     playing: bool,
-    /// Wall-clock instant and media time that playback is anchored to.
+    /// Wall-clock instant and media time that playback is anchored to, when
+    /// there is no audio clock.
     anchor: (Instant, f64),
     /// Decoded and converted, waiting for its presentation time.
     pending: Option<Arc<VideoFrame>>,
@@ -75,13 +85,22 @@ impl<R: tauri::Runtime> Player<R> {
         let _ = self.app.emit("preview://position", Position { time, playing: self.playing });
     }
 
-    fn convert(&mut self, decoded: &Decoded) -> Option<Arc<VideoFrame>> {
-        let media = self.media.as_mut()?;
-        match media.to_video_frame(decoded) {
-            Ok(f) => Some(Arc::new(f)),
-            Err(e) => {
-                self.error(format!("convert failed: {e}"));
-                None
+    /// Media time playback has reached: the audio clock while audio plays,
+    /// else the wall clock from the anchor.
+    fn clock(&mut self, now: Instant) -> (f64, bool) {
+        if self.audio.take_failure() {
+            self.error("audio output lost; playing without sound".into());
+        }
+        match self.audio.clock(now) {
+            Some(t) => {
+                // Keep the wall clock in step, so losing audio mid-play
+                // carries on from here.
+                self.anchor = (now, t);
+                (t, true)
+            }
+            None => {
+                let (at, t) = self.anchor;
+                (t + now.saturating_duration_since(at).as_secs_f64(), false)
             }
         }
     }
@@ -109,12 +128,24 @@ impl<R: tauri::Runtime> Player<R> {
     fn handle(&mut self, cmd: PlayerCmd, rx: &Receiver<PlayerCmd>) {
         match cmd {
             PlayerCmd::Open(path) => {
-                match Media::open(&path) {
-                    Ok((media, info)) => {
+                match FrameSource::open(&path) {
+                    Ok((source, mut info)) => {
                         self.playing = false;
+                        self.audio.set_playing(false);
                         self.pending = None;
                         self.shown = None;
-                        self.media = Some(media);
+                        let audio = self.audio.format().and_then(|(rate, channels)| {
+                            match AudioDecoder::open(&path, source.media().origin(), rate, channels) {
+                                Ok(found) => found,
+                                Err(e) => {
+                                    self.error(format!("audio unavailable: {e}"));
+                                    None
+                                }
+                            }
+                        });
+                        info.audio_codec = audio.as_ref().map(|(_, codec)| codec.clone());
+                        self.audio.load(audio.map(|(d, _)| d), 0.0);
+                        self.source = Some(source);
                         let _ = self.app.emit("preview://loaded", info);
                         self.seek_to(0.0);
                     }
@@ -126,9 +157,10 @@ impl<R: tauri::Runtime> Player<R> {
                 }
             }
             PlayerCmd::Play => {
-                if self.media.is_some() && !self.playing {
+                if self.source.is_some() && !self.playing {
                     self.playing = true;
                     self.anchor = (Instant::now(), self.shown.unwrap_or(0.0));
+                    self.audio.set_playing(true);
                     self.report_position();
                 }
             }
@@ -137,6 +169,7 @@ impl<R: tauri::Runtime> Player<R> {
                 // continues without skipping it.
                 if self.playing {
                     self.playing = false;
+                    self.audio.set_playing(false);
                     self.report_position();
                 }
             }
@@ -154,9 +187,9 @@ impl<R: tauri::Runtime> Player<R> {
     }
 
     fn seek_to(&mut self, t: f64) {
-        let Some(media) = self.media.as_mut() else { return };
+        let Some(source) = self.source.as_mut() else { return };
         // Already showing the frame for `t` (e.g. a repeated scrub event).
-        let frame = media.frame_duration();
+        let frame = source.frame_duration();
         if self.pending.is_none() && self.shown.is_some_and(|s| t + frame * 0.01 >= s && t < s + frame * 0.99) {
             self.report_position();
             return;
@@ -165,19 +198,21 @@ impl<R: tauri::Runtime> Player<R> {
         let start = Instant::now();
         let generation = self.generation.load(Ordering::Acquire);
         let cancelled = || self.generation.load(Ordering::Acquire) != generation;
-        let result = media.seek_cancellable(t, &cancelled);
-        let (decoded, exact, frames) = match result {
-            Ok((SeekResult::Exact(d), n)) => (d, true, n),
-            Ok((SeekResult::Approximate(d), n)) => (d, false, n),
-            Ok((SeekResult::Nothing, _)) => return,
+        let seek = match source.seek_cancellable(t, &cancelled) {
+            Ok(Some(seek)) => seek,
+            Ok(None) => return,
             Err(e) => return self.error(format!("seek failed: {e}")),
         };
-        if let Some(vf) = self.convert(&decoded) {
-            let ms = start.elapsed().as_secs_f64() * 1000.0;
-            let _ = self.app.emit("preview://seek", SeekTiming { target: t, ms, decoded_frames: frames, exact });
-            self.show(vf, true);
-            self.anchor = (Instant::now(), self.shown.unwrap_or(t));
-        }
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        let _ = self.app.emit(
+            "preview://seek",
+            SeekTiming { target: t, ms, decoded_frames: seek.decoded, exact: seek.exact, cached: seek.cached },
+        );
+        let pts = seek.frame.pts;
+        self.show(seek.frame, true);
+        self.anchor = (Instant::now(), pts);
+        // Audio picks up from the frame on screen, so they start together.
+        self.audio.seek(pts);
     }
 
     fn run(mut self, rx: Receiver<PlayerCmd>) {
@@ -195,16 +230,21 @@ impl<R: tauri::Runtime> Player<R> {
             }
 
             if self.pending.is_none() {
-                let next = self.media.as_mut().map(|m| m.next_frame());
+                // Behind the audio clock: skip frames rather than drift.
+                let (now_t, audio_clock) = self.clock(Instant::now());
+                let drop_before = audio_clock.then_some(now_t);
+                let next = self.source.as_mut().map(|s| s.next(drop_before));
                 match next {
-                    Some(Ok(Some(decoded))) => self.pending = self.convert(&decoded),
+                    Some(Ok(Some(frame))) => self.pending = Some(frame),
                     Some(Ok(None)) | None => {
                         self.playing = false;
+                        self.audio.set_playing(false);
                         self.report_position();
                         continue;
                     }
                     Some(Err(e)) => {
                         self.playing = false;
+                        self.audio.set_playing(false);
                         self.report_position();
                         self.error(format!("decode failed: {e}"));
                         continue;
@@ -213,19 +253,26 @@ impl<R: tauri::Runtime> Player<R> {
             }
             let Some(frame) = self.pending.clone() else { continue };
 
-            let (anchor_at, anchor_t) = self.anchor;
-            let due = anchor_at + Duration::from_secs_f64((frame.pts - anchor_t).max(0.0));
             let now = Instant::now();
-            if due > now || !self.backlog.is_empty() {
-                match self.next_cmd(&rx, Some(due.saturating_duration_since(now))) {
+            let (now_t, audio_clock) = self.clock(now);
+            let lead = frame.pts - now_t;
+            if lead > 0.0 || !self.backlog.is_empty() {
+                let mut wait = Duration::from_secs_f64(lead.max(0.0));
+                if audio_clock {
+                    // The audio clock can stall (underrun) or jump, so look
+                    // again soon rather than sleeping the whole lead.
+                    wait = wait.min(AUDIO_CLOCK_POLL);
+                }
+                match self.next_cmd(&rx, Some(wait)) {
                     Ok(Some(cmd)) => {
                         self.handle(cmd, &rx);
                         continue;
                     }
+                    Ok(None) if audio_clock => continue,
                     Ok(None) => {}
                     Err(()) => return,
                 }
-            } else if now - due > Duration::from_millis(250) {
+            } else if !audio_clock && lead < -0.25 {
                 // Fell badly behind (e.g. the machine stalled): re-anchor
                 // rather than fast-forwarding through a burst of frames.
                 self.anchor = (now, frame.pts);
@@ -252,7 +299,8 @@ pub fn run(
         render,
         slot,
         generation,
-        media: None,
+        source: None,
+        audio: Audio::start(),
         playing: false,
         anchor: (Instant::now(), 0.0),
         pending: None,
@@ -282,7 +330,8 @@ mod tests {
             render,
             slot: Arc::default(),
             generation: Arc::default(),
-            media: None,
+            source: None,
+            audio: Audio::disabled(),
             playing: false,
             anchor: (Instant::now(), 0.0),
             pending: None,

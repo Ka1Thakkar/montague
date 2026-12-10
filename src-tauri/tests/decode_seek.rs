@@ -120,7 +120,7 @@ fn cancelled_seek_returns_an_approximate_frame() {
     }
     let mut media = open(&make_clip("cancel.mp4", 0.0));
     // Target late in a GOP so reaching it takes many decoded frames.
-    let (result, decoded) = media.seek_cancellable(1.9, &|| true).unwrap();
+    let (result, decoded) = media.seek_cancellable(1.9, &|| true, &mut |_| {}).unwrap();
     match result {
         SeekResult::Approximate(d) => assert!(d.time < 1.9, "approximate frame at {}", d.time),
         _ => panic!("expected an approximate frame"),

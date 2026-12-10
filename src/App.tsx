@@ -13,10 +13,17 @@ type Loaded = {
   fps: number;
   codec: string;
   pixelFormat: string;
+  audioCodec: string | null;
 };
 type Position = { time: number; playing: boolean };
 type Stats = { fps: number; uploadMs: number; backend: string };
-type SeekTiming = { target: number; ms: number; decodedFrames: number; exact: boolean };
+type SeekTiming = {
+  target: number;
+  ms: number;
+  decodedFrames: number;
+  exact: boolean;
+  cached: boolean;
+};
 
 const VIDEO_EXTENSIONS = ["mp4", "mov", "m4v", "mkv", "webm", "avi", "mxf"];
 
@@ -136,7 +143,7 @@ function App() {
         {media && (
           <span className="meta">
             {media.codec} · {media.width}×{media.height} · {media.fps.toFixed(2)} fps ·{" "}
-            {media.pixelFormat}
+            {media.pixelFormat} · {media.audioCodec ? `audio ${media.audioCodec}` : "no audio"}
           </span>
         )}
         <span className="spacer" />
@@ -147,7 +154,9 @@ function App() {
         )}
         {seek && (
           <span className="meta mono">
-            seek {seek.ms.toFixed(0)} ms ({seek.decodedFrames} decoded{seek.exact ? "" : ", approx"})
+            seek {seek.ms.toFixed(0)} ms (
+            {seek.cached ? "cached" : `${seek.decodedFrames} decoded`}
+            {seek.exact ? "" : ", approx"})
           </span>
         )}
       </header>

@@ -4,9 +4,13 @@
 //! Threads:
 //! - main: owns the `NSView` (AppKit is main-thread-only).
 //! - player: demux, decode, playback clock. Sends frames to the renderer.
+//! - audio: decodes the audio track and owns the output device stream; its
+//!   playback position is the clock video follows.
 //! - render: owns the wgpu device and surface; draws the latest frame.
 
+pub mod audio;
 pub mod decode;
+pub mod frames;
 mod player;
 mod renderer;
 

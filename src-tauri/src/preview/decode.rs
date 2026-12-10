@@ -30,12 +30,35 @@ pub struct MediaInfo {
     pub fps: f64,
     pub codec: String,
     pub pixel_format: String,
+    /// Codec of the audio track the preview plays, if there is one.
+    pub audio_codec: Option<String>,
 }
 
 /// A decoded frame and its time on the media timeline.
 pub struct Decoded {
     pub frame: ffmpeg::frame::Video,
     pub time: f64,
+    /// Decoded straight after the previous frame, with no demux seek between:
+    /// that frame ends where this one starts.
+    pub continues: bool,
+}
+
+impl Decoded {
+    /// Another reference to the same frame data, without copying pixels.
+    pub fn share(&self) -> Result<Decoded, Error> {
+        let mut frame = ffmpeg::frame::Video::empty();
+        // SAFETY: both frames are valid; av_frame_ref only adds a reference
+        // to the source's refcounted buffers.
+        match unsafe { ffmpeg::ffi::av_frame_ref(frame.as_mut_ptr(), self.frame.as_ptr()) } {
+            0 => Ok(Decoded { frame, time: self.time, continues: self.continues }),
+            e => Err(Error::from(e)),
+        }
+    }
+
+    /// Bytes of pixel data this frame keeps alive.
+    pub fn size(&self) -> usize {
+        (0..self.frame.planes()).map(|i| self.frame.data(i).len()).sum()
+    }
 }
 
 /// What a seek produced.
@@ -62,7 +85,6 @@ pub struct Media {
     origin: f64,
     frame_duration: f64,
     pub duration: f64,
-    scaler: Option<(Pixel, u32, u32, scaling::Context)>,
     eof_sent: bool,
     /// Timeline time of the most recently decoded frame, if known.
     last_time: Option<f64>,
@@ -117,6 +139,7 @@ impl Media {
             fps,
             codec: decoder.codec().map(|c| c.name().to_string()).unwrap_or_default(),
             pixel_format: format!("{:?}", decoder.format()),
+            audio_codec: None,
         };
         Ok((
             Self {
@@ -127,7 +150,6 @@ impl Media {
                 origin,
                 frame_duration: 1.0 / fps,
                 duration,
-                scaler: None,
                 eof_sent: false,
                 last_time: None,
                 lookahead: None,
@@ -135,6 +157,12 @@ impl Media {
             },
             info,
         ))
+    }
+
+    /// Stream timestamp (seconds) of the timeline origin. Other streams in the
+    /// file (audio) use it to share the same zero.
+    pub fn origin(&self) -> f64 {
+        self.origin
     }
 
     /// Nominal duration of one frame, in seconds.
@@ -164,8 +192,9 @@ impl Media {
                             (None, None) => 0.0,
                         },
                     };
+                    let continues = self.last_time.is_some();
                     self.last_time = Some(time);
-                    return Ok(Some(Decoded { frame, time }));
+                    return Ok(Some(Decoded { frame, time, continues }));
                 }
                 Err(Error::Eof) => return Ok(None),
                 Err(Error::Other { errno }) if errno == ffmpeg::util::error::EAGAIN => {}
@@ -193,15 +222,18 @@ impl Media {
 
     /// Frame-accurate seek to timeline time `t`.
     pub fn seek(&mut self, t: f64) -> Result<SeekResult, Error> {
-        self.seek_cancellable(t, &|| false).map(|(r, _)| r)
+        self.seek_cancellable(t, &|| false, &mut |_| {}).map(|(r, _)| r)
     }
 
     /// Frame-accurate seek that checks `cancelled` between decoded frames, so a
-    /// newer request can take over. Also returns how many frames were decoded.
+    /// newer request can take over. `on_frame` sees every frame decoded on the
+    /// way, so the caller can cache them. Also returns how many frames were
+    /// decoded.
     pub fn seek_cancellable(
         &mut self,
         t: f64,
         cancelled: &dyn Fn() -> bool,
+        on_frame: &mut dyn FnMut(&Decoded),
     ) -> Result<(SeekResult, u32), Error> {
         let t = t.clamp(0.0, (self.duration - self.frame_duration).max(0.0));
         // The frame on screen at `t` is the last one starting at or before
@@ -234,6 +266,7 @@ impl Media {
             let mut previous: Option<Decoded> = None;
             while let Some(d) = self.next_frame()? {
                 decoded += 1;
+                on_frame(&d);
                 if (d.time - t).abs() <= eps {
                     return Ok((SeekResult::Exact(d), decoded));
                 }
@@ -271,7 +304,17 @@ impl Media {
         }
     }
 
-    pub fn to_video_frame(&mut self, decoded: &Decoded) -> Result<VideoFrame, Error> {
+}
+
+/// Turns decoded frames into the planar YUV 4:2:0 the renderer uploads,
+/// converting other pixel formats on the CPU.
+#[derive(Default)]
+pub struct Converter {
+    scaler: Option<(Pixel, u32, u32, scaling::Context)>,
+}
+
+impl Converter {
+    pub fn convert(&mut self, decoded: &Decoded) -> Result<VideoFrame, Error> {
         let frame = &decoded.frame;
         let (w, h) = (frame.width(), frame.height());
         let converted;
