@@ -1,0 +1,570 @@
+//! The project: media, tracks and clips, and the primitive operations that are
+//! the only way to change them. Every op returns its inverse, which is what
+//! undo, agent changesets and autosave are built on.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+use std::hash::{BuildHasher, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use super::time::{Rate, Time};
+
+pub const FORMAT_VERSION: u32 = 1;
+
+/// Ids fit in 53 bits so they survive a round trip through JavaScript
+/// numbers in the UI.
+const ID_MASK: u64 = (1 << 53) - 1;
+
+/// A random id. Random rather than counted, so changesets prepared
+/// separately (by an agent, or two agents at once) never hand out the same
+/// id, and undo has no counter to restore. At 53 bits, a project with 100,000
+/// ids has about a one-in-two-million chance of any collision, and
+/// [`Project::new_id`] retries one anyway.
+fn random_id() -> u64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    // `RandomState` is seeded from the OS once per thread and differs per
+    // instance, so hashing a counter gives unpredictable ids without a
+    // dependency.
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+    h.finish() & ID_MASK
+}
+
+macro_rules! id {
+    ($name:ident, $prefix:literal) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct $name(pub u64);
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, concat!($prefix, "{}"), self.0)
+            }
+        }
+    };
+}
+
+id!(MediaId, "media-");
+id!(TrackId, "track-");
+id!(ClipId, "clip-");
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Settings {
+    pub width: u32,
+    pub height: u32,
+    pub rate: Rate,
+    pub sample_rate: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { width: 1920, height: 1080, rate: Rate { num: 30, den: 1 }, sample_rate: 48_000 }
+    }
+}
+
+/// A source file. Times inside it are on its own zero-based timeline, the
+/// same one the preview decoder uses.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Media {
+    pub id: MediaId,
+    pub path: PathBuf,
+    pub duration: Time,
+    pub has_video: bool,
+    pub has_audio: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TrackKind {
+    /// Stacked: the top video track wins where clips overlap in time.
+    Video,
+    /// Mixed together.
+    Audio,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Track {
+    pub id: TrackId,
+    pub kind: TrackKind,
+    pub name: String,
+    /// Sorted by start, never overlapping. Gaps are just space between clips.
+    pub clips: Vec<Clip>,
+}
+
+/// A span of media placed on a track.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Clip {
+    pub id: ClipId,
+    pub media: MediaId,
+    /// Where the clip starts on the timeline.
+    pub start: Time,
+    /// Where it starts in the media.
+    pub source_in: Time,
+    pub duration: Time,
+}
+
+impl Clip {
+    pub fn end(&self) -> Time {
+        self.start + self.duration
+    }
+
+    /// The media time shown at timeline time `t`, if the clip covers it.
+    pub fn source_at(&self, t: Time) -> Option<Time> {
+        (self.start <= t && t < self.end()).then(|| self.source_in + (t - self.start))
+    }
+}
+
+impl Track {
+    pub fn clip_at(&self, t: Time) -> Option<&Clip> {
+        let i = self.clips.partition_point(|c| c.start <= t);
+        self.clips[..i].last().filter(|c| t < c.end())
+    }
+
+    pub fn end(&self) -> Time {
+        self.clips.last().map_or(Time::ZERO, Clip::end)
+    }
+
+    /// Where `clip` would go, or the clip it would overlap.
+    fn slot_for(&self, clip: &Clip) -> Result<usize, ClipId> {
+        let i = self.clips.partition_point(|c| c.start < clip.start);
+        if let Some(prev) = i.checked_sub(1).map(|p| &self.clips[p])
+            && prev.end() > clip.start
+        {
+            return Err(prev.id);
+        }
+        if let Some(next) = self.clips.get(i)
+            && next.start < clip.end()
+        {
+            return Err(next.id);
+        }
+        Ok(i)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Project {
+    pub version: u32,
+    pub settings: Settings,
+    pub media: BTreeMap<MediaId, Media>,
+    /// Top to bottom.
+    pub tracks: Vec<Track>,
+}
+
+impl Default for Project {
+    fn default() -> Self {
+        Self { version: FORMAT_VERSION, settings: Settings::default(), media: BTreeMap::new(), tracks: Vec::new() }
+    }
+}
+
+/// One primitive change. Higher-level edits (split, ripple delete) are lists
+/// of these, applied as a [`Transaction`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "camelCase")]
+pub enum Op {
+    AddMedia { media: Media },
+    RemoveMedia { id: MediaId },
+    /// Inserts a whole track (with any clips) at `index`.
+    AddTrack { index: usize, track: Track },
+    RemoveTrack { id: TrackId },
+    AddClip { track: TrackId, clip: Clip },
+    RemoveClip { id: ClipId },
+    /// Replaces the clip with the same id, possibly on another track: trims,
+    /// moves and slips are all this.
+    SetClip { track: TrackId, clip: Clip },
+    SetSettings { settings: Settings },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EditError {
+    UnknownMedia(MediaId),
+    UnknownTrack(TrackId),
+    UnknownClip(ClipId),
+    DuplicateId(u64),
+    MediaInUse(MediaId),
+    Overlap { clip: ClipId, with: ClipId },
+    BadRange(ClipId),
+    WrongTrackKind { clip: ClipId, track: TrackId },
+    BadTrackIndex(usize),
+    BadSettings,
+    BadMedia(MediaId),
+    InvalidTrack(TrackId),
+}
+
+impl fmt::Display for EditError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EditError::UnknownMedia(id) => write!(f, "no media {id}"),
+            EditError::UnknownTrack(id) => write!(f, "no track {id}"),
+            EditError::UnknownClip(id) => write!(f, "no clip {id}"),
+            EditError::DuplicateId(id) => write!(f, "id {id} is already used"),
+            EditError::MediaInUse(id) => write!(f, "{id} is still used by clips"),
+            EditError::Overlap { clip, with } => write!(f, "{clip} would overlap {with}"),
+            EditError::BadRange(id) => write!(f, "{id} has an empty range or one outside its media"),
+            EditError::WrongTrackKind { clip, track } => write!(f, "{clip}'s media has nothing to play on {track}"),
+            EditError::BadTrackIndex(i) => write!(f, "no track position {i}"),
+            EditError::BadSettings => write!(f, "settings need a size, an exact frame rate and a sample rate"),
+            EditError::BadMedia(id) => write!(f, "{id} needs a duration and a video or audio stream"),
+            EditError::InvalidTrack(id) => write!(f, "{id} has invalid clips"),
+        }
+    }
+}
+
+impl std::error::Error for EditError {}
+
+impl Project {
+    /// A fresh id not used by anything in this project.
+    pub fn new_id(&self) -> u64 {
+        loop {
+            let id = random_id();
+            if id != 0 && !self.id_in_use(id) {
+                return id;
+            }
+        }
+    }
+
+    pub fn track(&self, id: TrackId) -> Option<&Track> {
+        self.tracks.iter().find(|t| t.id == id)
+    }
+
+    fn track_index(&self, id: TrackId) -> Result<usize, EditError> {
+        self.tracks.iter().position(|t| t.id == id).ok_or(EditError::UnknownTrack(id))
+    }
+
+    /// The track and position of a clip.
+    pub fn find_clip(&self, id: ClipId) -> Option<(usize, usize)> {
+        self.tracks
+            .iter()
+            .enumerate()
+            .find_map(|(ti, t)| t.clips.iter().position(|c| c.id == id).map(|ci| (ti, ci)))
+    }
+
+    pub fn clip(&self, id: ClipId) -> Option<(&Track, &Clip)> {
+        self.find_clip(id).map(|(t, c)| (&self.tracks[t], &self.tracks[t].clips[c]))
+    }
+
+    /// Length of the timeline: the end of the last clip on any track.
+    pub fn duration(&self) -> Time {
+        self.tracks.iter().map(Track::end).max().unwrap_or(Time::ZERO)
+    }
+
+    fn id_in_use(&self, id: u64) -> bool {
+        self.media.contains_key(&MediaId(id))
+            || self.tracks.iter().any(|t| t.id.0 == id || t.clips.iter().any(|c| c.id.0 == id))
+    }
+
+    fn check_new_id(&self, id: u64) -> Result<(), EditError> {
+        if id == 0 || id > ID_MASK || self.id_in_use(id) {
+            return Err(EditError::DuplicateId(id));
+        }
+        Ok(())
+    }
+
+    fn check_clip(&self, clip: &Clip, kind: TrackKind, track: TrackId) -> Result<(), EditError> {
+        let media = self.media.get(&clip.media).ok_or(EditError::UnknownMedia(clip.media))?;
+        // Checked, so absurd values from a file or an agent are rejected
+        // rather than overflowing. Clips that pass can use plain arithmetic.
+        let source_end = clip.source_in.checked_add(clip.duration);
+        let end = clip.start.checked_add(clip.duration);
+        if clip.duration <= Time::ZERO
+            || clip.source_in < Time::ZERO
+            || clip.start < Time::ZERO
+            || end.is_none()
+            || source_end.is_none_or(|e| e > media.duration)
+        {
+            return Err(EditError::BadRange(clip.id));
+        }
+        let plays = match kind {
+            TrackKind::Video => media.has_video,
+            TrackKind::Audio => media.has_audio,
+        };
+        if !plays {
+            return Err(EditError::WrongTrackKind { clip: clip.id, track });
+        }
+        Ok(())
+    }
+
+    /// Applies one op. On error the project is unchanged. Returns the op that
+    /// undoes it.
+    pub fn apply(&mut self, op: Op) -> Result<Op, EditError> {
+        match op {
+            Op::AddMedia { media } => {
+                check_media(&media)?;
+                self.check_new_id(media.id.0)?;
+                let id = media.id;
+                self.media.insert(id, media);
+                Ok(Op::RemoveMedia { id })
+            }
+            Op::RemoveMedia { id } => {
+                if self.tracks.iter().any(|t| t.clips.iter().any(|c| c.media == id)) {
+                    return Err(EditError::MediaInUse(id));
+                }
+                let media = self.media.remove(&id).ok_or(EditError::UnknownMedia(id))?;
+                Ok(Op::AddMedia { media })
+            }
+            Op::AddTrack { index, track } => {
+                if index > self.tracks.len() {
+                    return Err(EditError::BadTrackIndex(index));
+                }
+                // New ids must be unused in the project and in the track.
+                let mut seen = HashSet::new();
+                for id in std::iter::once(track.id.0).chain(track.clips.iter().map(|c| c.id.0)) {
+                    self.check_new_id(id)?;
+                    if !seen.insert(id) {
+                        return Err(EditError::DuplicateId(id));
+                    }
+                }
+                for (i, clip) in track.clips.iter().enumerate() {
+                    self.check_clip(clip, track.kind, track.id)?;
+                    if i > 0 && track.clips[i - 1].end() > clip.start {
+                        return Err(EditError::InvalidTrack(track.id));
+                    }
+                }
+                let id = track.id;
+                self.tracks.insert(index, track);
+                Ok(Op::RemoveTrack { id })
+            }
+            Op::RemoveTrack { id } => {
+                let index = self.track_index(id)?;
+                let track = self.tracks.remove(index);
+                Ok(Op::AddTrack { index, track })
+            }
+            Op::AddClip { track, clip } => {
+                let ti = self.track_index(track)?;
+                self.check_clip(&clip, self.tracks[ti].kind, track)?;
+                self.check_new_id(clip.id.0)?;
+                let slot = self.tracks[ti].slot_for(&clip).map_err(|with| EditError::Overlap { clip: clip.id, with })?;
+                let id = clip.id;
+                self.tracks[ti].clips.insert(slot, clip);
+                Ok(Op::RemoveClip { id })
+            }
+            Op::RemoveClip { id } => {
+                let (ti, ci) = self.find_clip(id).ok_or(EditError::UnknownClip(id))?;
+                let clip = self.tracks[ti].clips.remove(ci);
+                Ok(Op::AddClip { track: self.tracks[ti].id, clip })
+            }
+            Op::SetClip { track, clip } => {
+                let (old_ti, old_ci) = self.find_clip(clip.id).ok_or(EditError::UnknownClip(clip.id))?;
+                let ti = self.track_index(track)?;
+                self.check_clip(&clip, self.tracks[ti].kind, track)?;
+                let old = self.tracks[old_ti].clips.remove(old_ci);
+                match self.tracks[ti].slot_for(&clip) {
+                    Ok(slot) => {
+                        self.tracks[ti].clips.insert(slot, clip);
+                        Ok(Op::SetClip { track: self.tracks[old_ti].id, clip: old })
+                    }
+                    Err(with) => {
+                        let id = clip.id;
+                        self.tracks[old_ti].clips.insert(old_ci, old);
+                        Err(EditError::Overlap { clip: id, with })
+                    }
+                }
+            }
+            Op::SetSettings { settings } => {
+                check_settings(&settings)?;
+                let old = std::mem::replace(&mut self.settings, settings);
+                Ok(Op::SetSettings { settings: old })
+            }
+        }
+    }
+
+    /// Applies ops in order, all or nothing. Returns the inverse transaction.
+    pub fn apply_all(&mut self, ops: Vec<Op>) -> Result<Vec<Op>, EditError> {
+        let mut inverse = Vec::with_capacity(ops.len());
+        for op in ops {
+            match self.apply(op) {
+                Ok(undo) => inverse.push(undo),
+                Err(e) => {
+                    for undo in inverse.into_iter().rev() {
+                        self.apply(undo).expect("inverse of an applied op applies");
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        inverse.reverse();
+        Ok(inverse)
+    }
+
+    /// Checks every invariant the ops maintain. Used after loading a file
+    /// and by tests.
+    pub fn validate(&self) -> Result<(), EditError> {
+        check_settings(&self.settings)?;
+        let mut ids = HashSet::new();
+        let mut claim =
+            |id: u64| if id == 0 || id > ID_MASK || !ids.insert(id) { Err(EditError::DuplicateId(id)) } else { Ok(()) };
+        for (key, media) in &self.media {
+            if *key != media.id {
+                return Err(EditError::UnknownMedia(*key));
+            }
+            check_media(media)?;
+            claim(media.id.0)?;
+        }
+        for track in &self.tracks {
+            claim(track.id.0)?;
+            for (i, clip) in track.clips.iter().enumerate() {
+                claim(clip.id.0)?;
+                self.check_clip(clip, track.kind, track.id)?;
+                if i > 0 && track.clips[i - 1].end() > clip.start {
+                    return Err(EditError::Overlap { clip: clip.id, with: track.clips[i - 1].id });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn check_settings(s: &Settings) -> Result<(), EditError> {
+    let sample_rate_exact = s.sample_rate > 0 && super::time::FLICKS_PER_SECOND % i64::from(s.sample_rate) == 0;
+    if s.width == 0 || s.height == 0 || !s.rate.is_exact() || !sample_rate_exact {
+        return Err(EditError::BadSettings);
+    }
+    Ok(())
+}
+
+fn check_media(m: &Media) -> Result<(), EditError> {
+    if m.duration <= Time::ZERO || !(m.has_video || m.has_audio) {
+        return Err(EditError::BadMedia(m.id));
+    }
+    Ok(())
+}
+
+/// A named group of ops that is one step of undo.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Transaction {
+    pub label: String,
+    pub ops: Vec<Op>,
+}
+
+/// Undo and redo stacks of transactions.
+#[derive(Default)]
+pub struct History {
+    undo: Vec<Transaction>,
+    redo: Vec<Transaction>,
+}
+
+impl History {
+    pub fn apply(&mut self, project: &mut Project, tx: Transaction) -> Result<(), EditError> {
+        let inverse = project.apply_all(tx.ops)?;
+        self.undo.push(Transaction { label: tx.label, ops: inverse });
+        self.redo.clear();
+        Ok(())
+    }
+
+    /// Undoes the last transaction; returns its label.
+    pub fn undo(&mut self, project: &mut Project) -> Option<String> {
+        let tx = self.undo.pop()?;
+        let redo = project.apply_all(tx.ops).expect("an inverse transaction applies");
+        self.redo.push(Transaction { label: tx.label.clone(), ops: redo });
+        Some(tx.label)
+    }
+
+    pub fn redo(&mut self, project: &mut Project) -> Option<String> {
+        let tx = self.redo.pop()?;
+        let undo = project.apply_all(tx.ops).expect("a redo transaction applies");
+        self.undo.push(Transaction { label: tx.label.clone(), ops: undo });
+        Some(tx.label)
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn project_with_media() -> (Project, MediaId) {
+        let mut p = Project::default();
+        let id = MediaId(p.new_id());
+        let media = Media { id, path: "/a.mp4".into(), duration: Time(1000), has_video: true, has_audio: true };
+        p.apply(Op::AddMedia { media }).unwrap();
+        (p, id)
+    }
+
+    fn clip(id: u64, media: MediaId, start: i64, source_in: i64, duration: i64) -> Clip {
+        Clip { id: ClipId(id), media, start: Time(start), source_in: Time(source_in), duration: Time(duration) }
+    }
+
+    #[test]
+    fn a_failed_transaction_restores_everything() {
+        let (mut p, m) = project_with_media();
+        let before = p.clone();
+        let track = Track { id: TrackId(100), kind: TrackKind::Video, name: "V".into(), clips: vec![] };
+        let ops = vec![
+            Op::AddTrack { index: 0, track },
+            Op::AddClip { track: TrackId(100), clip: clip(101, m, 0, 0, 10) },
+            // Overlaps the clip just added.
+            Op::AddClip { track: TrackId(100), clip: clip(102, m, 5, 0, 10) },
+        ];
+        assert!(matches!(p.apply_all(ops), Err(EditError::Overlap { .. })));
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn a_new_track_cannot_reuse_its_own_id_for_a_clip() {
+        let (mut p, m) = project_with_media();
+        let track = Track { id: TrackId(10), kind: TrackKind::Video, name: "V".into(), clips: vec![clip(10, m, 0, 0, 5)] };
+        assert_eq!(p.apply(Op::AddTrack { index: 0, track }), Err(EditError::DuplicateId(10)));
+    }
+
+    #[test]
+    fn unrepresentable_times_and_ids_are_rejected() {
+        let (mut p, m) = project_with_media();
+        let t = TrackId(p.new_id());
+        let track = Track { id: t, kind: TrackKind::Video, name: "V".into(), clips: vec![] };
+        p.apply(Op::AddTrack { index: 0, track }).unwrap();
+        let before = p.clone();
+        for c in [
+            clip(5, m, i64::MAX, 0, 1),
+            clip(6, m, 0, i64::MAX, 1),
+            clip(7, m, 0, 0, i64::MAX),
+            clip(8, m, 0, -1, 5),
+            clip(9, m, 0, 0, 0),
+            clip(u64::MAX, m, 0, 0, 5),
+            clip(0, m, 0, 0, 5),
+        ] {
+            assert!(p.apply(Op::AddClip { track: t, clip: c.clone() }).is_err(), "{c:?} accepted");
+            assert_eq!(p, before);
+        }
+    }
+
+    #[test]
+    fn validate_catches_what_ops_would_reject() {
+        let (p, m) = project_with_media();
+        let mut bad = p.clone();
+        bad.settings.height = 0;
+        assert_eq!(bad.validate(), Err(EditError::BadSettings));
+        let mut bad = p.clone();
+        bad.settings.sample_rate = 47_999;
+        assert_eq!(bad.validate(), Err(EditError::BadSettings));
+        let mut bad = p.clone();
+        bad.media.get_mut(&m).unwrap().duration = Time(0);
+        assert_eq!(bad.validate(), Err(EditError::BadMedia(m)));
+        let mut bad = p;
+        let media = bad.media.get_mut(&m).unwrap();
+        media.has_video = false;
+        media.has_audio = false;
+        assert_eq!(bad.validate(), Err(EditError::BadMedia(m)));
+    }
+
+    #[test]
+    fn new_ids_are_unused_and_fit_in_a_javascript_number() {
+        let p = Project::default();
+        let ids: HashSet<u64> = (0..10_000).map(|_| p.new_id()).collect();
+        assert_eq!(ids.len(), 10_000);
+        assert!(ids.iter().all(|&id| id > 0 && id <= ID_MASK));
+    }
+}

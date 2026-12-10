@@ -1,0 +1,12 @@
+//! The edit itself: what media is used, where, and on which track. Rust owns
+//! it; the preview, export and the agent's tools all read from it, and every
+//! change is an [`Op`] with an inverse. Independent of Tauri, so it is tested
+//! headless.
+
+pub mod edit;
+pub mod model;
+pub mod store;
+pub mod time;
+
+pub use model::{Clip, ClipId, EditError, History, Media, MediaId, Op, Project, Settings, Track, TrackId, TrackKind, Transaction};
+pub use time::{Rate, Time};
