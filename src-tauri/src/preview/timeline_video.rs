@@ -47,12 +47,28 @@ pub struct TimelineVideo {
 
 impl TimelineVideo {
     pub fn new(project: Arc<Project>) -> Self {
+        Self::reusing(project, None)
+    }
+
+    /// Plays `project`, keeping `previous`'s open media (and their frame
+    /// caches) that it still uses, so an edit doesn't re-decode what is on
+    /// screen.
+    pub fn reusing(project: Arc<Project>, previous: Option<TimelineVideo>) -> Self {
         let rate = project.settings.rate;
         let aspect = f64::from(project.settings.width) / f64::from(project.settings.height);
+        let mut sources = HashMap::new();
+        if let Some(previous) = previous {
+            for (id, source) in previous.sources {
+                let same_file = project.media.get(&id).zip(previous.project.media.get(&id)).is_some_and(|(a, b)| a.path == b.path);
+                if same_file {
+                    sources.insert(id, source);
+                }
+            }
+        }
         Self {
             project,
             rate,
-            sources: HashMap::new(),
+            sources,
             tick: 0,
             current: None,
             index: None,

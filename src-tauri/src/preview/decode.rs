@@ -363,3 +363,42 @@ impl Converter {
         })
     }
 }
+
+/// What a file holds, for import: its picture if it has one (cover art in a
+/// music file doesn't count), else its sound.
+pub fn probe(path: &Path) -> Result<crate::project::session::Probe, Error> {
+    use crate::project::Time;
+    init()?;
+    let input = ffmpeg::format::input(path)?;
+    let has_picture = input.streams().any(|s| {
+        s.parameters().medium() == ffmpeg::media::Type::Video
+            && !s.disposition().contains(ffmpeg::format::stream::Disposition::ATTACHED_PIC)
+    });
+    if has_picture {
+        let (_, info) = Media::open(path)?;
+        return Ok(crate::project::session::Probe {
+            path: path.to_path_buf(),
+            duration: Time::from_secs_f64(info.duration),
+            has_video: true,
+            has_audio: info.audio_codec.is_some(),
+            width: info.width,
+            height: info.height,
+            fps: info.fps,
+        });
+    }
+    let stream = input.streams().best(ffmpeg::media::Type::Audio).ok_or(Error::StreamNotFound)?;
+    let duration = if stream.duration() > 0 {
+        stream.duration() as f64 * f64::from(stream.time_base())
+    } else {
+        input.duration().max(0) as f64 / f64::from(ffmpeg::ffi::AV_TIME_BASE)
+    };
+    Ok(crate::project::session::Probe {
+        path: path.to_path_buf(),
+        duration: Time::from_secs_f64(duration),
+        has_video: false,
+        has_audio: true,
+        width: 0,
+        height: 0,
+        fps: 0.0,
+    })
+}

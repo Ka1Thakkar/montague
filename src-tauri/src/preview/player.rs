@@ -4,7 +4,6 @@
 //! clock; otherwise the wall clock is. Times here are timeline seconds.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
@@ -13,15 +12,16 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
 use super::audio::{Audio, Volume};
-use super::decode::{self, MediaInfo};
+use super::decode;
 use super::timeline_audio::TimelineAudio;
 use super::timeline_video::TimelineVideo;
 use super::{FrameSlot, RenderMsg, VideoFrame};
-use crate::project::{EditError, Project, Rate, Settings, Time, TrackKind, edit};
+use crate::project::Project;
 
 pub enum PlayerCmd {
-    /// Opens a single file as a new one-clip project.
-    Open(PathBuf),
+    /// Plays this version of the project from now on, keeping the playhead
+    /// where it is (within the new length) and playing on if it was.
+    SetProject(Arc<Project>),
     Play,
     Pause,
     Seek(f64),
@@ -130,17 +130,7 @@ impl<R: tauri::Runtime> Player<R> {
 
     fn handle(&mut self, cmd: PlayerCmd, rx: &Receiver<PlayerCmd>) {
         match cmd {
-            PlayerCmd::Open(path) => {
-                let opened = decode::Media::open(&path)
-                    .map_err(|e| e.to_string())
-                    .and_then(|(_, info)| single_clip_project(&path, &info).map_err(|e| e.to_string()).map(|p| (p, info)));
-                match opened {
-                    Ok((project, info)) => self.load(Arc::new(project), info),
-                    // Keep the current project and playback state intact if
-                    // its replacement cannot be opened.
-                    Err(e) => self.error(format!("could not open {}: {e}", path.display())),
-                }
-            }
+            PlayerCmd::SetProject(project) => self.set_project(project),
             PlayerCmd::Play => {
                 if self.video.is_some() && !self.playing {
                     self.playing = true;
@@ -173,20 +163,22 @@ impl<R: tauri::Runtime> Player<R> {
         }
     }
 
-    /// Starts playing `project` from the beginning, paused.
-    fn load(&mut self, project: Arc<Project>, mut info: MediaInfo) {
-        self.playing = false;
-        self.audio.set_playing(false);
-        self.pending = None;
-        self.shown = None;
+    fn set_project(&mut self, project: Arc<Project>) {
+        let t = self.shown.unwrap_or(0.0);
         let audio = self.audio.format().map(|(rate, channels)| {
             Box::new(TimelineAudio::new(project.clone(), rate, channels)) as Box<dyn super::audio::AudioSource>
         });
-        self.audio.load(audio, 0.0);
-        info.duration = project.duration().as_secs_f64();
-        self.video = Some(TimelineVideo::new(project));
-        let _ = self.app.emit("preview://loaded", info);
-        self.seek_to(0.0, false);
+        self.audio.load(audio, t);
+        self.video = Some(TimelineVideo::reusing(project, self.video.take()));
+        // What was on screen or decoded ahead may have changed.
+        self.pending = None;
+        self.shown = None;
+        self.seek_to(t, false);
+        if self.playing {
+            let shown = self.shown.unwrap_or(t);
+            self.anchor = (Instant::now(), shown);
+            self.audio.play_from(shown);
+        }
     }
 
     fn seek_to(&mut self, t: f64, scrub: bool) {
@@ -290,35 +282,6 @@ impl<R: tauri::Runtime> Player<R> {
     }
 }
 
-/// A project holding one file: its whole length on the first video track
-/// (with its own sound), at the file's size and frame rate.
-pub fn single_clip_project(path: &std::path::Path, info: &MediaInfo) -> Result<Project, EditError> {
-    let mut project = Project::default();
-    let settings = Settings {
-        width: info.width.max(1),
-        height: info.height.max(1),
-        rate: Rate::from_fps(info.fps),
-        ..Settings::default()
-    };
-    let media = edit::add_media(
-        &project,
-        path.to_path_buf(),
-        Time::from_secs_f64(info.duration),
-        true,
-        info.audio_codec.is_some(),
-    );
-    let crate::project::Op::AddMedia { media: ref m } = media else { unreachable!() };
-    let media_id = m.id;
-    let video = edit::add_track(&project, TrackKind::Video, "V1", 0);
-    let crate::project::Op::AddTrack { track: ref v, .. } = video else { unreachable!() };
-    let video_id = v.id;
-    let audio = edit::add_track(&project, TrackKind::Audio, "A1", 1);
-    project.apply_all(vec![crate::project::Op::SetSettings { settings }, media, video, audio])?;
-    let clip = edit::append(&project, video_id, media_id)?;
-    project.apply(clip)?;
-    Ok(project)
-}
-
 pub fn run(
     rx: Receiver<PlayerCmd>,
     render: Sender<RenderMsg>,
@@ -331,7 +294,7 @@ pub fn run(
         eprintln!("[preview] ffmpeg init failed: {e}");
         return;
     }
-    let mut player = Player {
+    let player = Player {
         app,
         render,
         slot,
@@ -345,12 +308,6 @@ pub fn run(
         last_position_event: Instant::now(),
         backlog: VecDeque::new(),
     };
-    // Dev hook: open a file at startup.
-    if let Ok(path) = std::env::var("MONTAGUE_PREVIEW_OPEN") {
-        // Give the render thread a moment to come up and size the surface.
-        std::thread::sleep(Duration::from_millis(1500));
-        player.handle(PlayerCmd::Open(path.into()), &rx);
-    }
     player.run(rx);
 }
 
@@ -398,16 +355,5 @@ mod tests {
         drop(tx);
         player.run(rx);
         assert!(slot.take().is_none(), "queued Pause must precede presentation");
-    }
-
-    #[test]
-    fn failed_open_preserves_playback_state() {
-        let mut player = player();
-        player.playing = true;
-        player.shown = Some(1.5);
-        let (_tx, rx) = mpsc::channel();
-        player.handle(PlayerCmd::Open(PathBuf::from("/nonexistent/montague-test.mp4")), &rx);
-        assert!(player.playing);
-        assert_eq!(player.shown, Some(1.5));
     }
 }

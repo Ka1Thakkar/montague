@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::model::{FORMAT_VERSION, Project};
 
-const PROJECT_FILE: &str = "project.json";
+pub const PROJECT_FILE: &str = "project.json";
 
 #[derive(Debug)]
 pub enum StoreError {

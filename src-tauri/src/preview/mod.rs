@@ -19,7 +19,6 @@ mod renderer;
 #[cfg(target_os = "macos")]
 mod macos;
 
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
@@ -81,6 +80,11 @@ pub struct Preview {
 }
 
 impl Preview {
+    /// Plays this version of the project from now on.
+    pub fn set_project(&self, project: Arc<crate::project::Project>) -> Result<(), String> {
+        self.player(PlayerCmd::SetProject(project))
+    }
+
     fn player(&self, cmd: PlayerCmd) -> Result<(), String> {
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.player.lock().unwrap().send(cmd).map_err(|_| "player thread stopped".to_string())
@@ -173,11 +177,6 @@ pub fn preview_set_rect(
         height: (height * scale).round() as u32,
     };
     preview.render.lock().unwrap().send(msg).map_err(|_| "render thread stopped".to_string())
-}
-
-#[tauri::command]
-pub fn preview_open(preview: State<'_, Preview>, path: PathBuf) -> Result<(), String> {
-    preview.player(PlayerCmd::Open(path))
 }
 
 #[tauri::command]

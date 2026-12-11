@@ -351,7 +351,7 @@ fn detaching_sound_changes_nothing_you_see_or_hear() {
 
 #[test]
 fn saved_projects_load_back_identical() {
-    let dir = std::env::temp_dir().join("montague-project-tests");
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("montague-project-tests");
     run("save/load", |rng| {
         let mut p = random_project(rng);
         for _ in 0..10 {
@@ -367,7 +367,7 @@ fn saved_projects_load_back_identical() {
 
 #[test]
 fn loading_rejects_newer_formats_and_inconsistent_files() {
-    let dir = std::env::temp_dir().join("montague-project-tests").join("bad.montague");
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("montague-project-tests").join("bad.montague");
     std::fs::create_dir_all(&dir).unwrap();
     let mut p = random_project(&mut Rng(7));
     p.version = 99;

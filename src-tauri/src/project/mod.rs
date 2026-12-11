@@ -5,6 +5,7 @@
 
 pub mod edit;
 pub mod model;
+pub mod session;
 pub mod store;
 pub mod time;
 

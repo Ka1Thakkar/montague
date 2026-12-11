@@ -16,7 +16,7 @@ fn ffmpeg_available() -> bool {
 /// A 4 s, 30 fps, long-GOP H.264 clip (keyframe every 2 s, with B-frames).
 /// `offset` shifts the container timestamps so the stream starts late.
 fn make_clip(name: &str, offset: f64) -> PathBuf {
-    let dir = std::env::temp_dir().join("montague-decode-tests");
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("montague-decode-tests");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(name);
     let status = Command::new("ffmpeg")

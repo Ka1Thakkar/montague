@@ -1,0 +1,250 @@
+//! The open project, as Tauri commands: the UI sends edits and file actions,
+//! and after every change gets a `project://changed` snapshot while the
+//! player gets the new project. Also the app menu, whose items go to the UI
+//! as `menu` events so menu and keyboard take the same path.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use tauri::menu::{Menu, MenuItemBuilder, SubmenuBuilder};
+use tauri::{AppHandle, Emitter, Manager, Runtime, State};
+
+use crate::preview::{Preview, decode};
+use crate::project::session::{Edit, Probe, Session, Snapshot};
+
+#[derive(Default)]
+pub struct Workspace(Mutex<Inner>);
+
+#[derive(Default)]
+struct Inner {
+    session: Session,
+    /// Counts snapshots sent, so the UI can tell a newer one from an older.
+    seq: u64,
+}
+
+/// A snapshot as the UI receives it.
+#[derive(Clone, serde::Serialize)]
+struct Published<'a> {
+    seq: u64,
+    #[serde(flatten)]
+    snapshot: Snapshot<'a>,
+}
+
+impl Workspace {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        // A panic mid-edit can't leave the session half-changed (ops are all
+        // or nothing), so carry on with it.
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Inner {
+    /// Tells the UI (and, when the project changed, the player) about the
+    /// session's current state. Called with the session locked, so they hear
+    /// about changes in order.
+    fn publish(&mut self, app: &AppHandle, project_changed: bool) -> Result<(), String> {
+        self.seq += 1;
+        let published = Published { seq: self.seq, snapshot: self.session.snapshot() };
+        app.emit("project://changed", published).map_err(|e| e.to_string())?;
+        if project_changed {
+            app.state::<Preview>().set_project(Arc::new(self.session.project().clone()))?;
+        }
+        Ok(())
+    }
+}
+
+pub fn setup(app: &AppHandle) -> Result<(), String> {
+    app.manage(Workspace::default());
+    app.state::<Workspace>().lock().publish(app, true)?;
+
+    // Dev hook: import a file at startup.
+    if let Ok(path) = std::env::var("MONTAGUE_PREVIEW_OPEN") {
+        let app = app.clone();
+        std::thread::spawn(move || {
+            // Give the render thread a moment to come up and size the surface.
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            if let Err(e) = import(&app, vec![path.into()]) {
+                eprintln!("[workspace] {e}");
+            }
+        });
+    }
+    Ok(())
+}
+
+fn import(app: &AppHandle, paths: Vec<PathBuf>) -> Result<(), String> {
+    let workspace = app.state::<Workspace>();
+    // Probing can be slow, so it runs unlocked; the files go into the
+    // project that asked for them or nowhere.
+    let session = workspace.lock().session.id();
+    let mut probes: Vec<Probe> = Vec::new();
+    let mut failures = Vec::new();
+    for path in paths {
+        match decode::probe(&path) {
+            Ok(p) => probes.push(p),
+            Err(e) => failures.push(format!("{}: {e}", path.file_name().unwrap_or(path.as_os_str()).to_string_lossy())),
+        }
+    }
+    let mut inner = workspace.lock();
+    if inner.session.id() != session {
+        return Err("another project was opened while importing, so nothing was imported".into());
+    }
+    if !probes.is_empty() {
+        inner.session.import(&probes).map_err(|e| e.to_string())?;
+        inner.publish(app, true)?;
+    }
+    if failures.is_empty() { Ok(()) } else { Err(format!("could not import {}", failures.join("; "))) }
+}
+
+/// The current snapshot, for the UI when it starts.
+#[tauri::command]
+pub fn project_snapshot(workspace: State<'_, Workspace>) -> Result<serde_json::Value, String> {
+    let inner = workspace.lock();
+    serde_json::to_value(Published { seq: inner.seq, snapshot: inner.session.snapshot() }).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn project_new(app: AppHandle, workspace: State<'_, Workspace>) -> Result<(), String> {
+    let mut inner = workspace.lock();
+    inner.session = Session::default();
+    inner.publish(&app, true)
+}
+
+// File and decoder work runs off the main thread (async commands do), and
+// without the workspace locked, so edits (which run on the main thread)
+// never wait for the disk.
+
+#[tauri::command]
+pub async fn project_open(app: AppHandle, workspace: State<'_, Workspace>, path: PathBuf) -> Result<(), String> {
+    // The page asked about unsaved changes just before this; anything
+    // changed while loading wasn't covered by that answer.
+    let asked = workspace.lock().session.version();
+    let opened = Session::open(&path).map_err(|e| format!("could not open {}: {e}", path.display()))?;
+    let mut inner = workspace.lock();
+    if inner.session.version() != asked {
+        return Err("the project changed while opening another; open it again to replace it".into());
+    }
+    inner.session = opened;
+    inner.publish(&app, true)
+}
+
+/// Saves to `path` (Save As) or where it was last saved; returns where.
+#[tauri::command]
+pub async fn project_save(
+    app: AppHandle,
+    workspace: State<'_, Workspace>,
+    path: Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    let save = workspace.lock().session.prepare_save(path.as_deref()).map_err(|e| format!("could not save: {e}"))?;
+    save.write().map_err(|e| format!("could not save: {e}"))?;
+    let mut inner = workspace.lock();
+    inner.session.finish_save(&save);
+    inner.publish(&app, false)?;
+    Ok(save.dir)
+}
+
+#[tauri::command]
+pub async fn project_import(app: AppHandle, paths: Vec<PathBuf>) -> Result<(), String> {
+    import(&app, paths)
+}
+
+#[tauri::command]
+pub fn project_edit(app: AppHandle, workspace: State<'_, Workspace>, edit: Edit) -> Result<(), String> {
+    let mut inner = workspace.lock();
+    inner.session.edit(&edit).map_err(|e| e.to_string())?;
+    inner.publish(&app, true)
+}
+
+#[tauri::command]
+pub fn project_undo(app: AppHandle, workspace: State<'_, Workspace>) -> Result<Option<String>, String> {
+    let mut inner = workspace.lock();
+    let undone = inner.session.undo();
+    if undone.is_some() {
+        inner.publish(&app, true)?;
+    }
+    Ok(undone)
+}
+
+#[tauri::command]
+pub fn project_redo(app: AppHandle, workspace: State<'_, Workspace>) -> Result<Option<String>, String> {
+    let mut inner = workspace.lock();
+    let redone = inner.session.redo();
+    if redone.is_some() {
+        inner.publish(&app, true)?;
+    }
+    Ok(redone)
+}
+
+/// The app menu. Keys without a modifier (Space, S, Delete) stay with the
+/// page so they never fire while typing in a text field.
+pub fn menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
+    let item = |id: &str, text: &str, accelerator: Option<&str>| {
+        let mut b = MenuItemBuilder::with_id(id, text);
+        if let Some(a) = accelerator {
+            b = b.accelerator(a);
+        }
+        b.build(app)
+    };
+    let quit = item("quit", "Quit Montague", Some("CmdOrCtrl+Q"))?;
+
+    let menu = Menu::new(app)?;
+    #[cfg(target_os = "macos")]
+    {
+        let app_menu = SubmenuBuilder::new(app, "Montague")
+            .about(None)
+            .separator()
+            .services()
+            .separator()
+            .hide()
+            .hide_others()
+            .show_all()
+            .separator()
+            .item(&quit)
+            .build()?;
+        menu.append(&app_menu)?;
+    }
+    let file = SubmenuBuilder::new(app, "File")
+        .item(&item("new", "New Project", Some("CmdOrCtrl+N"))?)
+        .item(&item("open", "Open Project…", Some("CmdOrCtrl+O"))?)
+        .separator()
+        .item(&item("save", "Save", Some("CmdOrCtrl+S"))?)
+        .item(&item("save_as", "Save As…", Some("CmdOrCtrl+Shift+S"))?)
+        .separator()
+        .item(&item("import", "Import Media…", Some("CmdOrCtrl+I"))?)
+        .separator()
+        .close_window();
+    #[cfg(not(target_os = "macos"))]
+    let file = file.separator().item(&quit);
+    menu.append(&file.build()?)?;
+
+    let edit = SubmenuBuilder::new(app, "Edit")
+        .item(&item("undo", "Undo", Some("CmdOrCtrl+Z"))?)
+        .item(&item("redo", "Redo", Some("CmdOrCtrl+Shift+Z"))?)
+        .separator()
+        .cut()
+        .copy()
+        .paste()
+        .select_all()
+        .separator()
+        .item(&item("split", "Split at Playhead (S)", None)?)
+        .item(&item("delete", "Delete (⌫)", None)?)
+        .item(&item("ripple_delete", "Ripple Delete (⇧⌫)", None)?)
+        .item(&item("detach_sound", "Detach Sound", None)?)
+        .build()?;
+    menu.append(&edit)?;
+
+    let window = SubmenuBuilder::new(app, "Window").minimize().fullscreen().build()?;
+    menu.append(&window)?;
+    Ok(menu)
+}
+
+pub fn on_menu_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
+    if id == "quit" {
+        // Closing the window lets the page ask about unsaved changes; the
+        // app exits when its last window closes.
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.close();
+        }
+        return;
+    }
+    let _ = app.emit("menu", id);
+}

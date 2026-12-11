@@ -21,7 +21,7 @@ fn ffmpeg_available() -> bool {
 /// A 4 s, 30 fps long-GOP H.264 clip with AAC audio that is silent until
 /// [`ONSET`], then a 440 Hz tone. `offset` shifts the container timestamps.
 fn make_clip(name: &str, offset: f64) -> PathBuf {
-    let dir = std::env::temp_dir().join("montague-frames-audio-tests");
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("montague-frames-audio-tests");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(name);
     let tone = format!("aevalsrc=if(gte(t\\,{ONSET})\\,0.8*sin(2*PI*440*t)\\,0):s=48000");
@@ -166,7 +166,7 @@ fn a_clip_without_audio_has_no_decoder() {
         return;
     }
     decode::init().unwrap();
-    let path = std::env::temp_dir().join("montague-frames-audio-tests").join("silent.mp4");
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("montague-frames-audio-tests").join("silent.mp4");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let status = Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi"])
@@ -186,7 +186,7 @@ fn audio_starting_long_after_the_video_keeps_its_place() {
     }
     decode::init().unwrap();
     // Video from 0 s; a tone that starts 12 s in, as its own late stream.
-    let path = std::env::temp_dir().join("montague-frames-audio-tests").join("late-audio.mp4");
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("montague-frames-audio-tests").join("late-audio.mp4");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let status = Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-y"])

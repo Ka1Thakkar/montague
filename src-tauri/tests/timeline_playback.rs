@@ -31,7 +31,7 @@ fn make_clip() -> PathBuf {
 }
 
 fn generate_clip() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("montague-timeline-tests-{}", std::process::id()));
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("montague-timeline-tests-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("source.mp4");
     let tone = format!("aevalsrc=if(gte(t\\,{ONSET})\\,0.8*sin(2*PI*440*t)\\,0):s=48000");

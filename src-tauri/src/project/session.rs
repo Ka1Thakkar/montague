@@ -1,0 +1,458 @@
+//! The open project as the user edits it: the project, its undo history,
+//! where it is saved and whether it has changed since. The UI's edits arrive
+//! here as [`Edit`]s and become one undoable [`Transaction`] each.
+//! Independent of Tauri and FFmpeg (imports arrive already probed), so it is
+//! tested headless.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+
+use super::edit;
+use super::model::{Clip, ClipId, EditError, History, MediaId, Op, Project, Settings, TrackId, TrackKind, Transaction};
+use super::store::{self, StoreError};
+use super::time::{Rate, Time};
+
+pub const PROJECT_EXTENSION: &str = "montague";
+
+/// What import needs to know about a file, read by the caller.
+#[derive(Clone, Debug)]
+pub struct Probe {
+    pub path: PathBuf,
+    pub duration: Time,
+    pub has_video: bool,
+    pub has_audio: bool,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+}
+
+/// An edit from the UI. Times are timeline seconds and snap to frames.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum Edit {
+    /// Splits `clips` at `at`, or when none are given, every clip on every
+    /// track under `at`, so the tracks stay cut together.
+    Split { at: f64, clips: Vec<ClipId> },
+    /// Removes the clips. With `ripple`, their time is taken out of every
+    /// track and what follows moves up, so the tracks stay in sync.
+    Delete { clips: Vec<ClipId>, ripple: bool },
+    /// Moves each video clip's own sound to a clip on an audio track with
+    /// room for it, adding a track when none has.
+    DetachSound { clips: Vec<ClipId> },
+}
+
+#[derive(Debug)]
+pub enum SessionError {
+    Edit(EditError),
+    Store(StoreError),
+    /// The edit makes sense but has nothing to act on.
+    Nothing(&'static str),
+}
+
+impl std::fmt::Display for SessionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SessionError::Edit(e) => e.fmt(f),
+            SessionError::Store(e) => e.fmt(f),
+            SessionError::Nothing(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for SessionError {}
+
+impl From<EditError> for SessionError {
+    fn from(e: EditError) -> Self {
+        SessionError::Edit(e)
+    }
+}
+
+impl From<StoreError> for SessionError {
+    fn from(e: StoreError) -> Self {
+        SessionError::Store(e)
+    }
+}
+
+/// The UI's view of the session, sent after every change.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snapshot<'a> {
+    /// Changes when a different project is opened or started, so the UI can
+    /// drop state (like the selection) that belonged to the old one.
+    pub session: u64,
+    pub project: &'a Project,
+    pub path: Option<&'a Path>,
+    pub dirty: bool,
+    pub undo: Option<&'a str>,
+    pub redo: Option<&'a str>,
+}
+
+/// Ops built up against a scratch copy, so later steps of one edit see the
+/// earlier ones. The ops are then applied to the real project in one go.
+struct Draft {
+    project: Project,
+    ops: Vec<Op>,
+}
+
+impl Draft {
+    fn new(project: &Project) -> Self {
+        Self { project: project.clone(), ops: Vec::new() }
+    }
+
+    fn apply(&mut self, ops: impl IntoIterator<Item = Op>) -> Result<(), EditError> {
+        let ops: Vec<Op> = ops.into_iter().collect();
+        self.project.apply_all(ops.clone())?;
+        self.ops.extend(ops);
+        Ok(())
+    }
+
+    /// Adds a track at `index` and returns its id.
+    fn add_track(&mut self, kind: TrackKind, name: String, index: usize) -> Result<TrackId, EditError> {
+        let op = edit::add_track(&self.project, kind, name, index);
+        let Op::AddTrack { track, .. } = &op else { unreachable!("add_track builds AddTrack") };
+        let id = track.id;
+        self.apply([op])?;
+        Ok(id)
+    }
+
+    /// The first track of `kind`, added (video at the top, audio at the
+    /// bottom) when there is none.
+    fn first_track(&mut self, kind: TrackKind) -> Result<TrackId, EditError> {
+        if let Some(t) = self.project.tracks.iter().find(|t| t.kind == kind) {
+            return Ok(t.id);
+        }
+        let index = if kind == TrackKind::Video { 0 } else { self.project.tracks.len() };
+        self.add_track(kind, next_track_name(&self.project, kind), index)
+    }
+}
+
+/// "V2", "A3": one more than the tracks of that kind already there.
+fn next_track_name(project: &Project, kind: TrackKind) -> String {
+    let prefix = if kind == TrackKind::Video { "V" } else { "A" };
+    let count = project.tracks.iter().filter(|t| t.kind == kind).count();
+    format!("{prefix}{}", count + 1)
+}
+
+/// `secs` on the nearest frame boundary.
+fn snap(secs: f64, rate: Rate) -> Time {
+    let frames = (secs.max(0.0) * rate.fps()).round() as i64;
+    Time::from_frames(frames, rate)
+}
+
+/// A new, empty project: default settings, one video and one audio track.
+pub fn blank_project() -> Project {
+    let mut project = Project::default();
+    let video = edit::add_track(&project, TrackKind::Video, "V1", 0);
+    project.apply(video).expect("a track adds to an empty project");
+    let audio = edit::add_track(&project, TrackKind::Audio, "A1", 1);
+    project.apply(audio).expect("a second track adds");
+    project
+}
+
+/// Where a project chosen in a save dialog goes: its folder name always ends
+/// in `.montague`.
+pub fn project_dir(path: &Path) -> PathBuf {
+    if path.extension().is_some_and(|e| e == PROJECT_EXTENSION) {
+        path.to_path_buf()
+    } else {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".");
+        name.push(PROJECT_EXTENSION);
+        PathBuf::from(name)
+    }
+}
+
+/// A save in progress: see [`Session::prepare_save`].
+pub struct PendingSave {
+    pub dir: PathBuf,
+    project: Project,
+    version: (u64, u64),
+}
+
+impl PendingSave {
+    pub fn write(&self) -> Result<(), SessionError> {
+        store::save(&self.project, &self.dir)?;
+        Ok(())
+    }
+}
+
+pub struct Session {
+    id: u64,
+    project: Project,
+    history: History,
+    path: Option<PathBuf>,
+    /// Identifies the project's current state: a new number for every edit,
+    /// and the earlier number back on undo. Dirty is "not the saved state".
+    state: u64,
+    next_state: u64,
+    undo_states: Vec<u64>,
+    redo_states: Vec<u64>,
+    saved: Option<u64>,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self::with_project(blank_project(), None)
+    }
+}
+
+impl Session {
+    fn with_project(project: Project, path: Option<PathBuf>) -> Self {
+        static SESSIONS: AtomicU64 = AtomicU64::new(1);
+        Self {
+            id: SESSIONS.fetch_add(1, Ordering::Relaxed),
+            project,
+            history: History::default(),
+            path,
+            state: 0,
+            next_state: 1,
+            undo_states: Vec::new(),
+            redo_states: Vec::new(),
+            saved: Some(0),
+        }
+    }
+
+    pub fn project(&self) -> &Project {
+        &self.project
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    pub fn dirty(&self) -> bool {
+        self.saved != Some(self.state)
+    }
+
+    pub fn snapshot(&self) -> Snapshot<'_> {
+        Snapshot {
+            session: self.id,
+            project: &self.project,
+            path: self.path(),
+            dirty: self.dirty(),
+            undo: self.history.undo_label(),
+            redo: self.history.redo_label(),
+        }
+    }
+
+    pub fn open(dir: &Path) -> Result<Self, SessionError> {
+        // Accept the project file itself as well as its folder.
+        let dir = if dir.file_name().is_some_and(|n| n == store::PROJECT_FILE) {
+            dir.parent().unwrap_or(dir)
+        } else {
+            dir
+        };
+        let project = store::load(dir)?;
+        Ok(Self::with_project(project, Some(dir.to_path_buf())))
+    }
+
+    /// Which session this is. A new or opened project is a new session.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Identifies this session and the project's state in it: equal versions
+    /// mean an identical project.
+    pub fn version(&self) -> (u64, u64) {
+        (self.id, self.state)
+    }
+
+    /// Saves to `to` (Save As), or where it was last saved. Returns where.
+    pub fn save(&mut self, to: Option<&Path>) -> Result<PathBuf, SessionError> {
+        let save = self.prepare_save(to)?;
+        save.write()?;
+        self.finish_save(&save);
+        Ok(save.dir)
+    }
+
+    /// The first step of a save, taken with the session at hand: a copy of
+    /// the project and where it goes. Writing it doesn't need the session,
+    /// so edits needn't wait for the disk.
+    pub fn prepare_save(&self, to: Option<&Path>) -> Result<PendingSave, SessionError> {
+        let dir = match to {
+            Some(p) => project_dir(p),
+            None => self.path.clone().ok_or(SessionError::Nothing("the project hasn't been saved anywhere yet"))?,
+        };
+        Ok(PendingSave { dir, project: self.project.clone(), version: self.version() })
+    }
+
+    /// Records a written save. The project counts as saved only in the state
+    /// that was written; edits made during the write keep it dirty. Ignored
+    /// if another project was opened meanwhile.
+    pub fn finish_save(&mut self, save: &PendingSave) {
+        if save.version.0 == self.id {
+            self.path = Some(save.dir.clone());
+            self.saved = Some(save.version.1);
+        }
+    }
+
+    fn commit(&mut self, label: &str, ops: Vec<Op>) -> Result<(), SessionError> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        self.history.apply(&mut self.project, Transaction { label: label.into(), ops })?;
+        self.undo_states.push(self.state);
+        self.redo_states.clear();
+        self.state = self.next_state;
+        self.next_state += 1;
+        Ok(())
+    }
+
+    /// Returns the label of what was undone.
+    pub fn undo(&mut self) -> Option<String> {
+        let label = self.history.undo(&mut self.project)?;
+        self.redo_states.push(self.state);
+        self.state = self.undo_states.pop().expect("one state per undo step");
+        Some(label)
+    }
+
+    pub fn redo(&mut self) -> Option<String> {
+        let label = self.history.redo(&mut self.project)?;
+        self.undo_states.push(self.state);
+        self.state = self.redo_states.pop().expect("one state per redo step");
+        Some(label)
+    }
+
+    /// Adds the files to the end of the timeline: video (with its sound) on
+    /// the first video track, sound-only files on the first audio track. A
+    /// file already in the project is reused. The first video into an empty
+    /// timeline sets the project's size and frame rate.
+    pub fn import(&mut self, files: &[Probe]) -> Result<(), SessionError> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        let mut draft = Draft::new(&self.project);
+        let empty = draft.project.tracks.iter().all(|t| t.clips.is_empty());
+        if empty && let Some(first) = files.iter().find(|f| f.has_video) {
+            let settings = Settings {
+                width: first.width.max(1),
+                height: first.height.max(1),
+                rate: Rate::from_fps(first.fps),
+                ..draft.project.settings.clone()
+            };
+            draft.apply([Op::SetSettings { settings }])?;
+        }
+        for file in files {
+            let existing = draft.project.media.values().find(|m| {
+                m.path == file.path
+                    && m.duration == file.duration
+                    && m.has_video == file.has_video
+                    && m.has_audio == file.has_audio
+            });
+            let media: MediaId = match existing {
+                Some(m) => m.id,
+                None => {
+                    let op = edit::add_media(&draft.project, file.path.clone(), file.duration, file.has_video, file.has_audio);
+                    let Op::AddMedia { media } = &op else { unreachable!("add_media builds AddMedia") };
+                    let id = media.id;
+                    draft.apply([op])?;
+                    id
+                }
+            };
+            let kind = if file.has_video { TrackKind::Video } else { TrackKind::Audio };
+            let track = draft.first_track(kind)?;
+            let clip = edit::append(&draft.project, track, media)?;
+            draft.apply([clip])?;
+        }
+        self.commit("Import", draft.ops)
+    }
+
+    pub fn edit(&mut self, edit: &Edit) -> Result<(), SessionError> {
+        let (label, ops) = match edit {
+            Edit::Split { at, clips } => ("Split", self.split(*at, clips)?),
+            Edit::Delete { clips, ripple: false } => ("Delete", self.delete(clips)?),
+            Edit::Delete { clips, ripple: true } => ("Ripple Delete", self.ripple_delete(clips)?),
+            Edit::DetachSound { clips } => ("Detach Sound", self.detach_sound(clips)?),
+        };
+        self.commit(label, ops)
+    }
+
+    fn split(&self, at: f64, clips: &[ClipId]) -> Result<Vec<Op>, SessionError> {
+        let at = snap(at, self.project.settings.rate);
+        let inside = |c: &Clip| c.start < at && at < c.end();
+        let mut targets: Vec<ClipId> = if clips.is_empty() {
+            self.project.tracks.iter().flat_map(|t| t.clips.iter().filter(|c| inside(c)).map(|c| c.id)).collect()
+        } else {
+            clips.iter().copied().filter(|&id| self.project.clip(id).is_some_and(|(_, c)| inside(c))).collect()
+        };
+        targets.sort();
+        targets.dedup();
+        if targets.is_empty() {
+            return Err(SessionError::Nothing("no clip to split at the playhead"));
+        }
+        let mut draft = Draft::new(&self.project);
+        for id in targets {
+            let ops = edit::split(&draft.project, id, at)?;
+            draft.apply(ops)?;
+        }
+        Ok(draft.ops)
+    }
+
+    fn delete(&self, clips: &[ClipId]) -> Result<Vec<Op>, SessionError> {
+        let mut draft = Draft::new(&self.project);
+        for &id in clips {
+            if draft.project.clip(id).is_some() {
+                draft.apply([Op::RemoveClip { id }])?;
+            }
+        }
+        if draft.ops.is_empty() {
+            return Err(SessionError::Nothing("nothing selected to delete"));
+        }
+        Ok(draft.ops)
+    }
+
+    fn ripple_delete(&self, clips: &[ClipId]) -> Result<Vec<Op>, SessionError> {
+        let mut ranges: Vec<(Time, Time)> =
+            clips.iter().filter_map(|&id| self.project.clip(id)).map(|(_, c)| (c.start, c.end())).collect();
+        if ranges.is_empty() {
+            return Err(SessionError::Nothing("nothing selected to delete"));
+        }
+        // Merge overlapping or touching ranges, then remove the latest first
+        // so earlier ranges keep their times.
+        ranges.sort();
+        let mut merged: Vec<(Time, Time)> = Vec::new();
+        for (s, e) in ranges {
+            match merged.last_mut() {
+                Some(last) if s <= last.1 => last.1 = last.1.max(e),
+                _ => merged.push((s, e)),
+            }
+        }
+        let mut draft = Draft::new(&self.project);
+        for &(s, e) in merged.iter().rev() {
+            let ops = edit::ripple_delete(&draft.project, s, e)?;
+            draft.apply(ops)?;
+        }
+        Ok(draft.ops)
+    }
+
+    fn detach_sound(&self, clips: &[ClipId]) -> Result<Vec<Op>, SessionError> {
+        let mut draft = Draft::new(&self.project);
+        for &id in clips {
+            let Some((track, clip)) = draft.project.clip(id) else { continue };
+            let has_audio = draft.project.media.get(&clip.media).is_some_and(|m| m.has_audio);
+            if track.kind != TrackKind::Video || !clip.sound || !has_audio {
+                continue;
+            }
+            let (start, end) = (clip.start, clip.end());
+            let free = draft.project.tracks.iter().find(|t| {
+                t.kind == TrackKind::Audio && t.clips.iter().all(|c| c.end() <= start || c.start >= end)
+            });
+            let target = match free {
+                Some(t) => t.id,
+                None => {
+                    let name = next_track_name(&draft.project, TrackKind::Audio);
+                    let index = draft.project.tracks.len();
+                    draft.add_track(TrackKind::Audio, name, index)?
+                }
+            };
+            let ops = edit::detach_sound(&draft.project, id, target)?;
+            draft.apply(ops)?;
+        }
+        if draft.ops.is_empty() {
+            return Err(SessionError::Nothing("no selected video clip has sound to detach"));
+        }
+        Ok(draft.ops)
+    }
+}

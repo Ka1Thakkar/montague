@@ -1,0 +1,359 @@
+//! Headless tests of the editing session behind the timeline UI: import,
+//! split, delete, ripple delete, detach sound, undo and redo, and whether
+//! the project counts as changed since it was saved.
+
+use std::path::PathBuf;
+
+use montague_lib::project::session::{Edit, Probe, Session, SessionError, project_dir};
+use montague_lib::project::{ClipId, Project, Rate, Time, TrackKind};
+
+fn video(name: &str, secs: f64) -> Probe {
+    Probe {
+        path: PathBuf::from(format!("/media/{name}.mp4")),
+        duration: Time::from_secs_f64(secs),
+        has_video: true,
+        has_audio: true,
+        width: 1280,
+        height: 720,
+        fps: 25.0,
+    }
+}
+
+fn music(name: &str, secs: f64) -> Probe {
+    Probe {
+        path: PathBuf::from(format!("/media/{name}.mp3")),
+        duration: Time::from_secs_f64(secs),
+        has_video: false,
+        has_audio: true,
+        width: 0,
+        height: 0,
+        fps: 0.0,
+    }
+}
+
+fn track(p: &Project, kind: TrackKind, n: usize) -> &montague_lib::project::Track {
+    p.tracks.iter().filter(|t| t.kind == kind).nth(n).expect("track exists")
+}
+
+fn clip_ids(p: &Project, kind: TrackKind) -> Vec<ClipId> {
+    track(p, kind, 0).clips.iter().map(|c| c.id).collect()
+}
+
+fn secs(s: f64) -> Time {
+    Time::from_secs_f64(s)
+}
+
+#[test]
+fn import_places_picture_and_sound_and_sets_the_format() {
+    let mut s = Session::default();
+    s.import(&[video("a", 4.0), music("song", 10.0), video("b", 2.0)]).unwrap();
+    let p = s.project();
+    p.validate().unwrap();
+    assert_eq!(p.settings.rate, Rate { num: 25, den: 1 });
+    assert_eq!((p.settings.width, p.settings.height), (1280, 720));
+    let v = track(p, TrackKind::Video, 0);
+    assert_eq!(v.clips.len(), 2);
+    assert_eq!(v.clips[1].start, secs(4.0));
+    let a = track(p, TrackKind::Audio, 0);
+    assert_eq!(a.clips.len(), 1);
+    assert_eq!(a.clips[0].duration, secs(10.0));
+
+    // A second import of the same file reuses its media entry and doesn't
+    // touch the settings again.
+    s.import(&[Probe { fps: 60.0, ..video("a", 4.0) }]).unwrap();
+    let p = s.project();
+    assert_eq!(p.media.len(), 3);
+    assert_eq!(p.settings.rate, Rate { num: 25, den: 1 });
+    assert_eq!(track(p, TrackKind::Video, 0).clips.len(), 3);
+    assert_eq!(s.undo().as_deref(), Some("Import"));
+    assert_eq!(s.project().media.len(), 3);
+}
+
+#[test]
+fn split_without_a_selection_cuts_every_track_at_the_frame() {
+    let mut s = Session::default();
+    s.import(&[video("a", 4.0), music("song", 10.0)]).unwrap();
+    let before = s.project().clone();
+    // 1.01 s snaps to frame 25 at 25 fps: 1.0 s.
+    s.edit(&Edit::Split { at: 1.01, clips: vec![] }).unwrap();
+    let p = s.project();
+    p.validate().unwrap();
+    for kind in [TrackKind::Video, TrackKind::Audio] {
+        let clips = &track(p, kind, 0).clips;
+        assert_eq!(clips.len(), 2, "{kind:?}");
+        assert_eq!(clips[1].start, secs(1.0));
+        assert_eq!(clips[1].source_in, secs(1.0));
+    }
+    assert_eq!(s.snapshot().undo, Some("Split"));
+    s.undo();
+    assert_eq!(s.project(), &before);
+}
+
+#[test]
+fn split_with_a_selection_only_cuts_the_selection() {
+    let mut s = Session::default();
+    s.import(&[video("a", 4.0), music("song", 10.0)]).unwrap();
+    let selected = clip_ids(s.project(), TrackKind::Audio);
+    s.edit(&Edit::Split { at: 2.0, clips: selected }).unwrap();
+    assert_eq!(track(s.project(), TrackKind::Video, 0).clips.len(), 1);
+    assert_eq!(track(s.project(), TrackKind::Audio, 0).clips.len(), 2);
+}
+
+#[test]
+fn split_at_an_edge_or_in_a_gap_does_nothing() {
+    let mut s = Session::default();
+    s.import(&[video("a", 4.0)]).unwrap();
+    for at in [0.0, 4.0, 6.0] {
+        let err = s.edit(&Edit::Split { at, clips: vec![] }).unwrap_err();
+        assert!(matches!(err, SessionError::Nothing(_)), "at {at}: {err}");
+    }
+    assert_eq!(s.snapshot().undo, Some("Import"));
+}
+
+#[test]
+fn delete_leaves_a_gap_and_ripple_delete_closes_it_on_every_track() {
+    let mut s = Session::default();
+    s.import(&[video("a", 6.0), music("song", 10.0)]).unwrap();
+    s.edit(&Edit::Split { at: 2.0, clips: vec![] }).unwrap();
+    s.edit(&Edit::Split { at: 3.0, clips: vec![] }).unwrap();
+    let middle = clip_ids(s.project(), TrackKind::Video)[1];
+
+    s.edit(&Edit::Delete { clips: vec![middle], ripple: false }).unwrap();
+    let p = s.project();
+    assert_eq!(track(p, TrackKind::Video, 0).clips.len(), 2);
+    assert_eq!(track(p, TrackKind::Video, 0).clips[1].start, secs(3.0));
+    assert_eq!(p.duration(), secs(10.0));
+    s.undo();
+
+    s.edit(&Edit::Delete { clips: vec![middle], ripple: true }).unwrap();
+    let p = s.project();
+    p.validate().unwrap();
+    let v = &track(p, TrackKind::Video, 0).clips;
+    assert_eq!(v.len(), 2);
+    assert_eq!((v[1].start, v[1].source_in), (secs(2.0), secs(3.0)));
+    // The music lost the same second, so it stays in sync with the picture.
+    let a = &track(p, TrackKind::Audio, 0).clips;
+    assert_eq!(a.iter().map(|c| c.duration).fold(Time::ZERO, |x, y| x + y), secs(9.0));
+    assert_eq!(p.duration(), secs(9.0));
+}
+
+#[test]
+fn ripple_deleting_several_clips_removes_each_range_once() {
+    let mut s = Session::default();
+    s.import(&[video("a", 6.0)]).unwrap();
+    for at in [1.0, 2.0, 3.0, 4.0] {
+        s.edit(&Edit::Split { at, clips: vec![] }).unwrap();
+    }
+    let ids = clip_ids(s.project(), TrackKind::Video);
+    // [0,1) [1,2) [2,3) [3,4) [4,6): drop the second and the fourth.
+    s.edit(&Edit::Delete { clips: vec![ids[3], ids[1]], ripple: true }).unwrap();
+    let v = &track(s.project(), TrackKind::Video, 0).clips;
+    let got: Vec<(Time, Time, Time)> = v.iter().map(|c| (c.start, c.source_in, c.duration)).collect();
+    assert_eq!(
+        got,
+        vec![(secs(0.0), secs(0.0), secs(1.0)), (secs(1.0), secs(2.0), secs(1.0)), (secs(2.0), secs(4.0), secs(2.0))]
+    );
+}
+
+#[test]
+fn detach_sound_finds_a_free_audio_track_or_adds_one() {
+    let mut s = Session::default();
+    s.import(&[video("a", 4.0)]).unwrap();
+    let clip = clip_ids(s.project(), TrackKind::Video)[0];
+    s.edit(&Edit::DetachSound { clips: vec![clip] }).unwrap();
+    let p = s.project();
+    assert!(!track(p, TrackKind::Video, 0).clips[0].sound);
+    assert_eq!(track(p, TrackKind::Audio, 0).clips.len(), 1);
+    assert!(matches!(s.edit(&Edit::DetachSound { clips: vec![clip] }), Err(SessionError::Nothing(_))));
+    s.undo();
+
+    // With music in the way, the sound goes on a new track.
+    s.import(&[music("song", 10.0)]).unwrap();
+    s.edit(&Edit::DetachSound { clips: vec![clip] }).unwrap();
+    let p = s.project();
+    p.validate().unwrap();
+    let a2 = track(p, TrackKind::Audio, 1);
+    assert_eq!(a2.name, "A2");
+    assert_eq!(a2.clips.len(), 1);
+    s.undo();
+    assert_eq!(s.project().tracks.iter().filter(|t| t.kind == TrackKind::Audio).count(), 1);
+}
+
+#[test]
+fn dirty_follows_the_saved_state_through_undo_and_redo() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("montague-session-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = Session::default();
+    assert!(!s.dirty());
+    s.import(&[video("a", 4.0)]).unwrap();
+    assert!(s.dirty());
+
+    let saved = s.save(Some(&dir.join("Cut"))).unwrap();
+    assert_eq!(saved, dir.join("Cut.montague"));
+    assert!(!s.dirty());
+    s.edit(&Edit::Split { at: 1.0, clips: vec![] }).unwrap();
+    assert!(s.dirty());
+    s.undo();
+    assert!(!s.dirty(), "back at the saved state");
+    s.undo();
+    assert!(s.dirty());
+    s.redo();
+    assert!(!s.dirty());
+    s.redo();
+    assert!(s.dirty());
+    // A different edit from the saved state is a change, even at the same
+    // depth of history.
+    s.undo();
+    s.edit(&Edit::Split { at: 2.0, clips: vec![] }).unwrap();
+    assert!(s.dirty());
+
+    // Saving again goes where it went before; opening finds it by folder or
+    // by its project file.
+    s.save(None).unwrap();
+    for path in [saved.clone(), saved.join("project.json")] {
+        let opened = Session::open(&path).unwrap();
+        assert_eq!(opened.project(), s.project());
+        assert_eq!(opened.path(), Some(saved.as_path()));
+        assert!(!opened.dirty());
+    }
+    assert!(matches!(Session::default().save(None), Err(SessionError::Nothing(_))));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn project_folders_always_end_in_montague() {
+    assert_eq!(project_dir("/a/Cut".as_ref()), PathBuf::from("/a/Cut.montague"));
+    assert_eq!(project_dir("/a/Cut.montague".as_ref()), PathBuf::from("/a/Cut.montague"));
+    assert_eq!(project_dir("/a/v1.2".as_ref()), PathBuf::from("/a/v1.2.montague"));
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+/// Random edits, undos and redos: every state is valid, the timeline length
+/// only changes by what ripple delete and import say, and undoing everything
+/// gets back to the blank project.
+#[test]
+fn random_edits_stay_valid_and_undo_completely() {
+    let mut useful = 0;
+    for seed in 1..=40u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut s = Session::default();
+        let blank = s.project().clone();
+        let mut states = vec![blank.clone()];
+        for _ in 0..30 {
+            let p = s.project().clone();
+            let all: Vec<ClipId> = p.tracks.iter().flat_map(|t| t.clips.iter().map(|c| c.id)).collect();
+            let pick = |rng: &mut Rng| -> Vec<ClipId> {
+                if all.is_empty() { vec![] } else { (0..1 + rng.below(2)).map(|_| all[rng.below(all.len())]).collect() }
+            };
+            let result = match rng.below(8) {
+                0 => s.import(&[if rng.below(2) == 0 { video("a", 3.0) } else { music("m", 5.0) }]),
+                1 | 2 => s.edit(&Edit::Split { at: rng.below(300) as f64 / 25.0, clips: vec![] }),
+                3 => s.edit(&Edit::Split { at: rng.below(300) as f64 / 25.0, clips: pick(&mut rng) }),
+                4 => s.edit(&Edit::Delete { clips: pick(&mut rng), ripple: false }),
+                5 => {
+                    let clips = pick(&mut rng);
+                    // The union of the deleted clips' ranges comes out of
+                    // every track: each surviving clip's end moves up by the
+                    // part of it before that end.
+                    let mut cut: Vec<(Time, Time)> =
+                        clips.iter().filter_map(|&id| p.clip(id)).map(|(_, c)| (c.start, c.end())).collect();
+                    cut.sort();
+                    let before = |t: Time| {
+                        let mut total = Time::ZERO;
+                        let mut reach = Time::ZERO;
+                        for &(a, b) in &cut {
+                            let (a, b) = (a.max(reach), b.min(t));
+                            if b > a {
+                                total += b - a;
+                            }
+                            reach = reach.max(b);
+                        }
+                        total
+                    };
+                    let expected = p
+                        .tracks
+                        .iter()
+                        .flat_map(|t| &t.clips)
+                        .filter(|c| before(c.end()) - before(c.start) < c.duration)
+                        .map(|c| c.end() - before(c.end()))
+                        .max()
+                        .unwrap_or(Time::ZERO);
+                    let out = s.edit(&Edit::Delete { clips, ripple: true });
+                    if out.is_ok() {
+                        assert_eq!(s.project().duration(), expected, "seed {seed}");
+                    }
+                    out
+                }
+                6 => s.edit(&Edit::DetachSound { clips: pick(&mut rng) }),
+                _ => {
+                    if rng.below(2) == 0 {
+                        if s.undo().is_some() {
+                            states.pop();
+                        }
+                    } else if s.redo().is_some() {
+                        states.push(s.project().clone());
+                    }
+                    Ok(())
+                }
+            };
+            match result {
+                Ok(()) if s.project() != states.last().unwrap() => {
+                    states.push(s.project().clone());
+                    useful += 1;
+                }
+                Ok(()) => {}
+                Err(SessionError::Nothing(_)) => assert_eq!(s.project(), &p, "seed {seed}"),
+                Err(e) => panic!("seed {seed}: {e}"),
+            }
+            s.project().validate().unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            assert_eq!(s.project(), states.last().unwrap(), "seed {seed}");
+        }
+        while s.undo().is_some() {}
+        assert_eq!(s.project(), &blank, "seed {seed}");
+    }
+    assert!(useful > 200, "only {useful} edits changed anything");
+}
+
+#[test]
+fn a_save_only_marks_the_state_it_wrote_as_saved() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("montague-save-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = Session::default();
+    s.import(&[video("a", 4.0)]).unwrap();
+
+    // An edit lands while the save is being written.
+    let save = s.prepare_save(Some(&dir.join("Cut"))).unwrap();
+    s.edit(&Edit::Split { at: 1.0, clips: vec![] }).unwrap();
+    save.write().unwrap();
+    s.finish_save(&save);
+    assert!(s.dirty(), "the split isn't on disk");
+    assert_eq!(s.path(), Some(save.dir.as_path()));
+    s.undo();
+    assert!(!s.dirty(), "the state on disk");
+
+    // A save that finishes after another project was opened leaves the new
+    // one alone.
+    let save = s.prepare_save(None).unwrap();
+    let mut other = Session::default();
+    other.import(&[video("b", 2.0)]).unwrap();
+    assert_ne!(other.id(), s.id());
+    save.write().unwrap();
+    other.finish_save(&save);
+    assert!(other.dirty());
+    assert_eq!(other.path(), None);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
