@@ -18,6 +18,12 @@ Montague supplies the editor, the tools, and the taste.
   pixels.
 - **Short-form vertical:** find the best moments in a long video and turn them
   into 9:16 clips with reframing and burned-in captions.
+- **Product demos and guides:** record your screen, mic and webcam, then
+  polish the recording with automatic zooms on clicks, a smoothed cursor,
+  spotlights and blurred sensitive details. Add a voiceover from a script
+  (your own voice with a teleprompter, or text-to-speech from a provider you
+  choose), translate it into other languages, and turn the same recording
+  into a written step-by-step guide.
 - **Thumbnails:** compose thumbnails from frames, cut-outs, text and
   illustrations.
 - **Review, then render:** every agent action is a diff on the timeline that
