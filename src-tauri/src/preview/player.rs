@@ -49,6 +49,10 @@ struct SeekTiming {
     cached: bool,
 }
 
+/// A paused frame from a proxy is redrawn from the original after this long
+/// without another command, so scrubbing and stepping stay on the proxy.
+const UPGRADE_AFTER: Duration = Duration::from_millis(150);
+
 /// During playback the UI hears about the position at most this often; seeks,
 /// play, pause and end of stream are always reported straight away.
 const POSITION_INTERVAL: Duration = Duration::from_millis(66);
@@ -78,11 +82,18 @@ struct Player<R: tauri::Runtime> {
     /// Playback goes back to the start of this range on reaching its end.
     looping: Option<(f64, f64)>,
     paths: Option<MediaPaths>,
+    /// Timeline time of a frame on screen that came from a proxy, to redraw
+    /// from the original once paused and idle.
+    upgrade: Option<f64>,
+    /// Decodes the original files for those redraws. Kept only while
+    /// paused, as its frame caches are large.
+    originals: Option<TimelineVideo>,
 }
 
 impl<R: tauri::Runtime> Player<R> {
     fn show(&mut self, frame: Arc<VideoFrame>, time: f64, report: bool) {
         self.shown = Some(time);
+        self.upgrade = self.video.as_ref().is_some_and(|v| v.substituted_at(time)).then_some(time);
         self.slot.put(frame);
         let _ = self.render.send(RenderMsg::FrameReady);
         if report || self.last_position_event.elapsed() >= POSITION_INTERVAL {
@@ -148,6 +159,7 @@ impl<R: tauri::Runtime> Player<R> {
                         self.seek_to(start, false);
                     }
                     self.playing = true;
+                    self.originals = None;
                     self.anchor = (Instant::now(), self.shown.unwrap_or(0.0));
                     self.audio.play_from(self.shown.unwrap_or(0.0));
                     self.report_position();
@@ -263,14 +275,50 @@ impl<R: tauri::Runtime> Player<R> {
         }
     }
 
+    /// Redraws the paused frame from the original file, if it came from a
+    /// proxy. Leaves the position as it is; a command arriving meanwhile
+    /// cancels it.
+    fn upgrade_frame(&mut self) {
+        let Some(t) = self.upgrade.take() else { return };
+        let Some(video) = self.video.as_ref() else { return };
+        if self.playing || self.shown != Some(t) {
+            return;
+        }
+        let project = video.project().clone();
+        let mut originals = match self.originals.take() {
+            Some(o) if Arc::ptr_eq(o.project(), &project) => o,
+            previous => TimelineVideo::reusing(project, previous, None),
+        };
+        let generation = self.generation.load(Ordering::Acquire);
+        let cancelled = || self.generation.load(Ordering::Acquire) != generation;
+        match originals.seek(t, &cancelled) {
+            Ok(Some(shown)) if !cancelled() => {
+                self.slot.put(shown.frame);
+                let _ = self.render.send(RenderMsg::FrameReady);
+            }
+            Ok(_) => {}
+            Err(e) => self.error(format!("decoding the original failed: {e}")),
+        }
+        self.originals = Some(originals);
+    }
+
     fn run(mut self, rx: Receiver<PlayerCmd>) {
         loop {
             // Check commands even when decoding is slower than real time and
             // every frame is already overdue. Otherwise Pause/Open/Seek can
             // sit unread until EOF.
-            match self.next_cmd(&rx, self.playing.then_some(Duration::ZERO)) {
+            let wait = if self.playing {
+                Some(Duration::ZERO)
+            } else {
+                self.upgrade.map(|_| UPGRADE_AFTER)
+            };
+            match self.next_cmd(&rx, wait) {
                 Ok(Some(cmd)) => {
                     self.handle(cmd, &rx);
+                    continue;
+                }
+                Ok(None) if !self.playing => {
+                    self.upgrade_frame();
                     continue;
                 }
                 Ok(None) => {}
@@ -366,6 +414,8 @@ pub fn run(
         backlog: VecDeque::new(),
         looping: None,
         paths: None,
+        upgrade: None,
+        originals: None,
     };
     player.run(rx);
 }
@@ -393,6 +443,8 @@ mod tests {
             backlog: VecDeque::new(),
             looping: None,
             paths: None,
+            upgrade: None,
+            originals: None,
         }
     }
 
@@ -437,5 +489,63 @@ mod tests {
         drop(tx);
         player.run(rx);
         assert!(slot.take().is_none(), "queued Pause must precede presentation");
+    }
+
+    /// A paused proxy frame is redrawn from the original, without moving.
+    #[test]
+    fn a_paused_proxy_frame_upgrades_to_the_original() {
+        use crate::project::{Clip, ClipId, Op, Project, Time, TrackKind, edit};
+        use std::path::Path;
+        use std::process::Command;
+
+        if !Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success()) {
+            return;
+        }
+        decode::init().unwrap();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("player-tests-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let original = dir.join("original.mp4");
+        let status = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=1280x720:rate=25", "-t", "1"])
+            .args(["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"])
+            .arg(&original)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let proxy = dir.join("proxy.mp4");
+        crate::proxy::make(&original, &proxy, &mut |_| true).unwrap();
+
+        let mut p = Project::default();
+        let op = edit::add_media(&p, original.clone(), Time::from_secs_f64(1.0), true, false);
+        let Op::AddMedia { media: ref m } = op else { unreachable!() };
+        let media = m.id;
+        p.apply(op).unwrap();
+        let op = edit::add_track(&p, TrackKind::Video, "V1", 0);
+        let Op::AddTrack { track: ref t, .. } = op else { unreachable!() };
+        let track = t.id;
+        p.apply(op).unwrap();
+        let clip = Clip { id: ClipId(p.new_id()), media, start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_secs_f64(1.0), sound: false };
+        p.apply(Op::AddClip { track, clip }).unwrap();
+
+        let mut player = player();
+        let (_tx, rx) = mpsc::channel();
+        let wanted = original.clone();
+        let paths: MediaPaths = Arc::new(move |p: &Path| (p == wanted).then(|| proxy.clone()));
+        player.handle(PlayerCmd::SetMediaPaths(Some(paths)), &rx);
+        player.handle(PlayerCmd::SetProject(Arc::new(p)), &rx);
+        player.handle(PlayerCmd::Seek(0.4), &rx);
+        let width = |player: &Player<_>| player.slot.take().map(|f| f.planes[0].width);
+        assert_eq!(width(&player), Some(960));
+        assert_eq!(player.upgrade, Some(0.4));
+
+        player.upgrade_frame();
+        assert_eq!(width(&player), Some(1280));
+        assert_eq!((player.shown, player.upgrade), (Some(0.4), None));
+
+        // Without proxies there is nothing to upgrade.
+        player.handle(PlayerCmd::SetMediaPaths(None), &rx);
+        assert_eq!(width(&player), Some(1280));
+        assert_eq!(player.upgrade, None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

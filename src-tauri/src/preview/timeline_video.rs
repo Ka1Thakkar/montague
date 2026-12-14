@@ -179,6 +179,14 @@ impl TimelineVideo {
             .cloned()
     }
 
+    /// Whether the frame at timeline time `t` (seconds) comes from a file
+    /// other than its media file, such as a proxy.
+    pub fn substituted_at(&self, t: f64) -> bool {
+        let Some(paths) = &self.paths else { return false };
+        let t = Time::from_frames(Time::from_secs_f64(t + 1e-6).frames(self.rate), self.rate);
+        self.top_clip(t).and_then(|c| self.project.media.get(&c.media)).is_some_and(|m| paths(&m.path).is_some())
+    }
+
     /// Closes the least recently used media (other than the one on screen)
     /// when as many are open as allowed.
     fn make_room(&mut self) {
