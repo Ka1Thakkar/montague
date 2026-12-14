@@ -267,6 +267,50 @@ button:disabled {
   white-space: nowrap;
 }
 
+.tl-clip {
+  cursor: grab;
+  touch-action: none;
+}
+
+.tl-clip.dragging {
+  opacity: 0.85;
+  cursor: grabbing;
+  z-index: 2;
+}
+
+/* Edge handles for trimming. */
+.tl-trim {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 7px;
+  cursor: ew-resize;
+}
+
+.tl-trim.start {
+  left: 0;
+}
+
+.tl-trim.end {
+  right: 0;
+}
+
+.tl-clip.selected .tl-trim:hover,
+.tl-clip.dragging .tl-trim {
+  background: rgba(250, 250, 250, 0.35);
+}
+
+/* Where a drag has snapped to. */
+.tl-snap {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: #fbbf24;
+  pointer-events: none;
+  z-index: 3;
+}
+
 /* A video clip that plays its own sound. */
 .tl-clip-sound {
   position: absolute;

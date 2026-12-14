@@ -41,6 +41,11 @@ pub enum Edit {
     /// Moves each video clip's own sound to a clip on an audio track with
     /// room for it, adding a track when none has.
     DetachSound { clips: Vec<ClipId> },
+    /// Moves one edge of a clip to timeline time `to`.
+    Trim { clip: ClipId, edge: edit::Edge, to: f64 },
+    /// Moves clips by `by` seconds (negative is earlier), and onto `track`
+    /// when given; changing track needs all the clips on one track.
+    Move { clips: Vec<ClipId>, by: f64, track: Option<TrackId> },
 }
 
 #[derive(Debug)]
@@ -365,6 +370,8 @@ impl Session {
             Edit::Delete { clips, ripple: false } => ("Delete", self.delete(clips)?),
             Edit::Delete { clips, ripple: true } => ("Ripple Delete", self.ripple_delete(clips)?),
             Edit::DetachSound { clips } => ("Detach Sound", self.detach_sound(clips)?),
+            Edit::Trim { clip, edge, to } => ("Trim", self.trim(*clip, *edge, *to)?),
+            Edit::Move { clips, by, track } => ("Move", self.move_clips(clips, *by, *track)?),
         };
         self.commit(label, ops)
     }
@@ -388,6 +395,31 @@ impl Session {
             draft.apply(ops)?;
         }
         Ok(draft.ops)
+    }
+
+    fn trim(&self, clip: ClipId, edge: edit::Edge, to: f64) -> Result<Vec<Op>, SessionError> {
+        let rate = self.project.settings.rate;
+        let op = edit::trim(&self.project, clip, edge, snap(to, rate), rate.frame())?;
+        Ok(vec![op.ok_or(SessionError::Nothing("the clip can't be trimmed further"))?])
+    }
+
+    fn move_clips(&self, clips: &[ClipId], by: f64, track: Option<TrackId>) -> Result<Vec<Op>, SessionError> {
+        let found: Vec<(TrackId, Time)> =
+            clips.iter().filter_map(|&id| self.project.clip(id)).map(|(t, c)| (t.id, c.start)).collect();
+        let Some(&(first_track, first)) = found.iter().min_by_key(|(_, start)| *start) else {
+            return Err(SessionError::Nothing("nothing selected to move"));
+        };
+        if track.is_some() && found.iter().any(|(t, _)| *t != first_track) {
+            return Err(SessionError::Nothing("move clips from one track at a time to change track"));
+        }
+        // Land the earliest clip on a frame; the others keep their spacing.
+        let rate = self.project.settings.rate;
+        let by = snap(first.as_secs_f64() + by, rate) - first;
+        let ops = edit::move_clips(&self.project, clips, by, track)?;
+        if ops.is_empty() {
+            return Err(SessionError::Nothing("the clips can't move there"));
+        }
+        Ok(ops)
     }
 
     fn delete(&self, clips: &[ClipId]) -> Result<Vec<Op>, SessionError> {

@@ -41,6 +41,15 @@ export type Snapshot = {
   redo: string | null;
 };
 
+/// An edit the UI asks the backend for (see `Edit` in session.rs). Times are
+/// timeline seconds; the backend snaps them to frames.
+export type Edit =
+  | { kind: "split"; at: number; clips: number[] }
+  | { kind: "delete"; clips: number[]; ripple: boolean }
+  | { kind: "detachSound"; clips: number[] }
+  | { kind: "trim"; clip: number; edge: "start" | "end"; to: number }
+  | { kind: "move"; clips: number[]; by: number; track: number | null };
+
 export const secs = (flicks: number) => flicks / FLICKS_PER_SECOND;
 export const fps = (rate: Rate) => rate.num / rate.den;
 

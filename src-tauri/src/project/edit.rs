@@ -4,6 +4,8 @@
 
 use std::path::PathBuf;
 
+use serde::Deserialize;
+
 use super::model::{Clip, ClipId, EditError, Media, MediaId, Op, Project, Track, TrackId, TrackKind};
 use super::time::Time;
 
@@ -114,4 +116,94 @@ pub fn detach_sound(project: &Project, clip: ClipId, audio_track: TrackId) -> Re
         Op::SetClip { track: track.id, clip: Clip { sound: false, ..c.clone() } },
         Op::AddClip { track: audio_track, clip: sound },
     ])
+}
+
+/// Which end of a clip a trim moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Edge {
+    Start,
+    End,
+}
+
+/// Moves one edge of a clip to timeline time `to`, showing more or less of
+/// its media; the other edge stays put. The edge stops at the media's own
+/// start or end, at the neighbouring clips on the track, at zero, and
+/// `min_length` short of the other edge. Returns `None` when the edge would
+/// not move.
+pub fn trim(project: &Project, clip: ClipId, edge: Edge, to: Time, min_length: Time) -> Result<Option<Op>, EditError> {
+    let (ti, ci) = project.find_clip(clip).ok_or(EditError::UnknownClip(clip))?;
+    let track = &project.tracks[ti];
+    let c = &track.clips[ci];
+    let media = project.media.get(&c.media).ok_or(EditError::UnknownMedia(c.media))?;
+    let prev_end = ci.checked_sub(1).map_or(Time::ZERO, |i| track.clips[i].end());
+    let next_start = track.clips.get(ci + 1).map(|n| n.start);
+    let (lo, hi) = match edge {
+        Edge::Start => ((c.start - c.source_in).max(prev_end), c.end() - min_length),
+        Edge::End => {
+            let media_end = c.start + (media.duration - c.source_in);
+            (c.start + min_length, next_start.map_or(media_end, |n| n.min(media_end)))
+        }
+    };
+    if lo > hi {
+        return Err(EditError::BadRange(clip));
+    }
+    let to = to.clamp(lo, hi);
+    let new = match edge {
+        Edge::Start => Clip { start: to, source_in: c.source_in + (to - c.start), duration: c.end() - to, ..c.clone() },
+        Edge::End => Clip { duration: to - c.start, ..c.clone() },
+    };
+    Ok((new != *c).then_some(Op::SetClip { track: track.id, clip: new }))
+}
+
+/// Moves clips by `by` along the timeline, and onto `to_track` when given.
+/// They keep their spacing. If the exact spot would overlap other clips,
+/// they go to the nearest free spot instead (butted up against a neighbour),
+/// the way a clip dragged into another stops at its edge. Returns no ops
+/// when nothing would move or there is no free spot.
+pub fn move_clips(project: &Project, clips: &[ClipId], by: Time, to_track: Option<TrackId>) -> Result<Vec<Op>, EditError> {
+    let mut moving: Vec<(TrackId, Clip)> = Vec::new();
+    for &id in clips {
+        let (track, c) = project.clip(id).ok_or(EditError::UnknownClip(id))?;
+        if !moving.iter().any(|(_, m)| m.id == id) {
+            moving.push((to_track.unwrap_or(track.id), c.clone()));
+        }
+    }
+    if let Some(t) = to_track {
+        project.track(t).ok_or(EditError::UnknownTrack(t))?;
+    }
+    let ids: Vec<ClipId> = moving.iter().map(|(_, c)| c.id).collect();
+    let obstacles = |track: TrackId| {
+        project.track(track).into_iter().flat_map(|t| t.clips.iter()).filter(|c| !ids.contains(&c.id))
+    };
+    let fits = |d: Time| {
+        moving.iter().all(|(t, m)| {
+            let (s, e) = (m.start + d, m.end() + d);
+            s >= Time::ZERO && obstacles(*t).all(|o| e <= o.start || s >= o.end())
+        })
+    };
+    // The best spot is `by` itself, or one where a moved clip touches an
+    // obstacle or the timeline's start.
+    let mut candidates = vec![by, Time::ZERO];
+    for (t, m) in &moving {
+        candidates.push(-m.start);
+        for o in obstacles(*t) {
+            candidates.push(o.start - m.end());
+            candidates.push(o.end() - m.start);
+        }
+    }
+    let Some(d) =
+        candidates.into_iter().filter(|&d| fits(d)).min_by_key(|&d| ((d - by).0.unsigned_abs(), d.0.unsigned_abs()))
+    else {
+        return Ok(Vec::new());
+    };
+    let changes_track = moving.iter().any(|(t, m)| project.clip(m.id).is_some_and(|(own, _)| own.id != *t));
+    if d == Time::ZERO && !changes_track {
+        return Ok(Vec::new());
+    }
+    // Remove first, then add back, so no step overlaps a clip that is itself
+    // about to move.
+    let mut ops: Vec<Op> = moving.iter().map(|(_, m)| Op::RemoveClip { id: m.id }).collect();
+    ops.extend(moving.into_iter().map(|(track, m)| Op::AddClip { track, clip: Clip { start: m.start + d, ..m } }));
+    Ok(ops)
 }

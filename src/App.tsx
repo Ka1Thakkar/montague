@@ -4,7 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ask, open, save } from "@tauri-apps/plugin-dialog";
-import { duration as projectDuration, fps as rateFps, projectName, Snapshot } from "./project";
+import { duration as projectDuration, fps as rateFps, projectName, Snapshot, type Edit } from "./project";
 import { Timeline } from "./Timeline";
 import "./App.css";
 
@@ -17,11 +17,6 @@ type SeekTiming = {
   exact: boolean;
   cached: boolean;
 };
-type Edit =
-  | { kind: "split"; at: number; clips: number[] }
-  | { kind: "delete"; clips: number[]; ripple: boolean }
-  | { kind: "detachSound"; clips: number[] };
-
 const MEDIA_EXTENSIONS = [
   "mp4", "mov", "m4v", "mkv", "webm", "avi", "mxf",
   "mp3", "wav", "m4a", "aac", "flac", "ogg", "opus", "aif", "aiff",
@@ -434,6 +429,7 @@ function App() {
           selection={selection}
           onSelect={setSelection}
           onSeek={seekTo}
+          onEdit={edit}
           fitKey={snapshot?.path ?? ""}
         />
       )}

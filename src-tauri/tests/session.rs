@@ -1,11 +1,12 @@
 //! Headless tests of the editing session behind the timeline UI: import,
-//! split, delete, ripple delete, detach sound, undo and redo, and whether
+//! split, delete, ripple delete, detach sound, trim, move, undo and redo, and whether
 //! the project counts as changed since it was saved.
 
 use std::path::PathBuf;
 
+use montague_lib::project::edit::Edge;
 use montague_lib::project::session::{Edit, Probe, Session, SessionError, project_dir};
-use montague_lib::project::{ClipId, Project, Rate, Time, TrackKind};
+use montague_lib::project::{ClipId, EditError, Project, Rate, Time, TrackKind};
 
 fn video(name: &str, secs: f64) -> Probe {
     Probe {
@@ -259,7 +260,8 @@ fn random_edits_stay_valid_and_undo_completely() {
             let pick = |rng: &mut Rng| -> Vec<ClipId> {
                 if all.is_empty() { vec![] } else { (0..1 + rng.below(2)).map(|_| all[rng.below(all.len())]).collect() }
             };
-            let result = match rng.below(8) {
+            let tracks: Vec<_> = p.tracks.iter().map(|t| t.id).collect();
+            let result = match rng.below(10) {
                 0 => s.import(&[if rng.below(2) == 0 { video("a", 3.0) } else { music("m", 5.0) }]),
                 1 | 2 => s.edit(&Edit::Split { at: rng.below(300) as f64 / 25.0, clips: vec![] }),
                 3 => s.edit(&Edit::Split { at: rng.below(300) as f64 / 25.0, clips: pick(&mut rng) }),
@@ -299,6 +301,31 @@ fn random_edits_stay_valid_and_undo_completely() {
                     out
                 }
                 6 => s.edit(&Edit::DetachSound { clips: pick(&mut rng) }),
+                7 => match pick(&mut rng).first() {
+                    Some(&clip) => s.edit(&Edit::Trim {
+                        clip,
+                        edge: if rng.below(2) == 0 { Edge::Start } else { Edge::End },
+                        to: rng.below(300) as f64 / 25.0,
+                    }),
+                    None => Ok(()),
+                },
+                8 => {
+                    let track = (rng.below(3) == 0 && !tracks.is_empty()).then(|| tracks[rng.below(tracks.len())]);
+                    let out = s.edit(&Edit::Move {
+                        clips: pick(&mut rng),
+                        by: (rng.below(200) as f64 - 100.0) / 25.0,
+                        track,
+                    });
+                    // A clip that has nothing to play on the chosen track is
+                    // refused as a whole.
+                    match out {
+                        Err(SessionError::Edit(EditError::WrongTrackKind { .. })) => {
+                            assert_eq!(s.project(), &p, "seed {seed}");
+                            Ok(())
+                        }
+                        out => out,
+                    }
+                }
                 _ => {
                     if rng.below(2) == 0 {
                         if s.undo().is_some() {
@@ -325,7 +352,7 @@ fn random_edits_stay_valid_and_undo_completely() {
         while s.undo().is_some() {}
         assert_eq!(s.project(), &blank, "seed {seed}");
     }
-    assert!(useful > 200, "only {useful} edits changed anything");
+    assert!(useful > 250, "only {useful} edits changed anything");
 }
 
 #[test]
@@ -356,4 +383,91 @@ fn a_save_only_marks_the_state_it_wrote_as_saved() {
     assert!(other.dirty());
     assert_eq!(other.path(), None);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn trim_stops_at_the_media_and_the_neighbours() {
+    let mut s = Session::default();
+    s.import(&[video("a", 4.0), video("b", 2.0)]).unwrap();
+    let [a, b] = clip_ids(s.project(), TrackKind::Video)[..] else { panic!("two clips") };
+    let get = |s: &Session, id| s.project().clip(id).unwrap().1.clone();
+
+    // The end in to 3 s, then out as far as it goes: the media ends at 4 s,
+    // where b also starts.
+    s.edit(&Edit::Trim { clip: a, edge: Edge::End, to: 3.0 }).unwrap();
+    assert_eq!(get(&s, a).duration, secs(3.0));
+    s.edit(&Edit::Trim { clip: a, edge: Edge::End, to: 10.0 }).unwrap();
+    assert_eq!(get(&s, a).end(), secs(4.0));
+
+    // b's start in by a second hides its first second of media; out again
+    // it can't go past the media's start, even with room before it.
+    s.edit(&Edit::Trim { clip: a, edge: Edge::End, to: 2.0 }).unwrap();
+    s.edit(&Edit::Trim { clip: b, edge: Edge::Start, to: 5.0 }).unwrap();
+    let c = get(&s, b);
+    assert_eq!((c.start, c.source_in, c.duration), (secs(5.0), secs(1.0), secs(1.0)));
+    s.edit(&Edit::Trim { clip: b, edge: Edge::Start, to: 0.0 }).unwrap();
+    let c = get(&s, b);
+    assert_eq!((c.start, c.source_in, c.duration), (secs(4.0), Time::ZERO, secs(2.0)));
+    let err = s.edit(&Edit::Trim { clip: b, edge: Edge::Start, to: 3.0 }).unwrap_err();
+    assert!(matches!(err, SessionError::Nothing(_)), "{err}");
+
+    // Never shorter than a frame (25 fps).
+    s.edit(&Edit::Trim { clip: b, edge: Edge::Start, to: 9.0 }).unwrap();
+    assert_eq!(get(&s, b).duration, secs(0.04));
+    s.project().validate().unwrap();
+    assert_eq!(s.snapshot().undo, Some("Trim"));
+}
+
+#[test]
+fn move_keeps_spacing_and_stops_against_other_clips() {
+    let mut s = Session::default();
+    s.import(&[video("a", 6.0)]).unwrap();
+    s.edit(&Edit::Split { at: 2.0, clips: vec![] }).unwrap();
+    s.edit(&Edit::Split { at: 4.0, clips: vec![] }).unwrap();
+    let ids = clip_ids(s.project(), TrackKind::Video);
+    let starts = |s: &Session| track(s.project(), TrackKind::Video, 0).clips.iter().map(|c| c.start).collect::<Vec<_>>();
+
+    // The first and last clips move together and keep 4 s between them;
+    // 10.01 s snaps to a frame.
+    s.edit(&Edit::Move { clips: vec![ids[0], ids[2]], by: 10.01, track: None }).unwrap();
+    assert_eq!(starts(&s), vec![secs(2.0), secs(10.0), secs(14.0)]);
+    s.undo();
+
+    // The last clip moved away, then dragged back into the middle one:
+    // it stops at the middle clip's end, and can't go further.
+    s.edit(&Edit::Move { clips: vec![ids[2]], by: 3.0, track: None }).unwrap();
+    s.edit(&Edit::Move { clips: vec![ids[2]], by: -4.5, track: None }).unwrap();
+    assert_eq!(starts(&s), vec![Time::ZERO, secs(2.0), secs(4.0)]);
+    let err = s.edit(&Edit::Move { clips: vec![ids[2]], by: -1.5, track: None }).unwrap_err();
+    assert!(matches!(err, SessionError::Nothing(_)), "{err}");
+
+    // Into free space it goes exactly where asked.
+    s.edit(&Edit::Move { clips: vec![ids[1]], by: 5.0, track: None }).unwrap();
+    assert_eq!(starts(&s), vec![Time::ZERO, secs(4.0), secs(7.0)]);
+    s.project().validate().unwrap();
+}
+
+#[test]
+fn moving_to_another_track_finds_room_and_checks_the_kind() {
+    let mut s = Session::default();
+    s.import(&[video("a", 4.0), music("song", 3.0)]).unwrap();
+    let v = clip_ids(s.project(), TrackKind::Video)[0];
+    // A1 holds the song, so the picture's sound goes to a new A2.
+    s.edit(&Edit::DetachSound { clips: vec![v] }).unwrap();
+    let a1 = track(s.project(), TrackKind::Audio, 0).id;
+    let sound = track(s.project(), TrackKind::Audio, 1).clips[0].id;
+
+    // Onto A1 at the same time it would overlap the song, so it lands
+    // right after it.
+    s.edit(&Edit::Move { clips: vec![sound], by: 0.0, track: Some(a1) }).unwrap();
+    let a = &track(s.project(), TrackKind::Audio, 0).clips;
+    assert_eq!(a.len(), 2);
+    assert_eq!(a[1].start, secs(3.0));
+    assert!(track(s.project(), TrackKind::Audio, 1).clips.is_empty());
+
+    // Picture can't go on an audio track; nothing changes.
+    let before = s.project().clone();
+    let err = s.edit(&Edit::Move { clips: vec![v], by: 0.0, track: Some(a1) }).unwrap_err();
+    assert!(matches!(err, SessionError::Edit(EditError::WrongTrackKind { .. })), "{err}");
+    assert_eq!(s.project(), &before);
 }

@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { baseName, Clip, Project, secs, Track } from "./project";
+import { baseName, Clip, type Edit, Project, secs, Track } from "./project";
 
 /// Width of the track name column, px.
 const HEAD = 56;
@@ -7,6 +7,17 @@ const ROW = { video: 56, audio: 40 } as const;
 /// Ruler label spacing never gets tighter than this, px.
 const LABEL_GAP = 90;
 const STEPS = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800, 3600];
+/// A drag snaps to the playhead and clip edges within this distance, px.
+const SNAP_PX = 8;
+/// A press on a clip becomes a drag after moving this far, px.
+const DRAG_PX = 3;
+
+type Part = "body" | "start" | "end";
+
+/// What a drag in progress would do, shown before it is sent.
+type Drag =
+  | { kind: "move"; ids: Set<number>; by: number; track: number | null; snap: number | null }
+  | { kind: "trim"; id: number; edge: "start" | "end"; to: number; snap: number | null };
 
 type Props = {
   project: Project;
@@ -18,6 +29,8 @@ type Props = {
   onSelect: (selection: Set<number>) => void;
   /// Seek to a timeline time (repeatedly while dragging).
   onSeek: (time: number) => void;
+  /// Trims and moves made by dragging clips.
+  onEdit: (edit: Edit) => void;
   /// Changes when a different project is loaded, to zoom it to fit.
   fitKey: string;
 };
@@ -33,47 +46,66 @@ function rulerLabel(t: number, step: number) {
 
 const ClipBlock = memo(function ClipBlock({
   clip,
+  track,
+  start,
+  length,
   name,
   kind,
   pps,
   selected,
+  dragging,
   hasSound,
-  onPick,
+  onGrab,
 }: {
   clip: Clip;
+  track: number;
+  /// Where the clip is drawn, seconds: its own place, or where a drag would
+  /// put it.
+  start: number;
+  length: number;
   name: string;
   kind: Track["kind"];
   pps: number;
   selected: boolean;
+  dragging: boolean;
   hasSound: boolean;
-  onPick: (id: number, additive: boolean) => void;
+  onGrab: (e: React.PointerEvent, clip: Clip, track: number, part: Part) => void;
 }) {
-  const start = secs(clip.start);
-  const length = secs(clip.duration);
   const sound = kind === "video" && clip.sound && hasSound;
+  const grab = (part: Part) => (e: React.PointerEvent) => {
+    e.stopPropagation();
+    onGrab(e, clip, track, part);
+  };
   return (
     <div
-      className={`tl-clip ${kind}${selected ? " selected" : ""}`}
+      className={`tl-clip ${kind}${selected ? " selected" : ""}${dragging ? " dragging" : ""}`}
       style={{ left: start * pps, width: Math.max(2, length * pps - 1) }}
       title={`${name}\n${length.toFixed(2)} s from ${secs(clip.sourceIn).toFixed(2)} s${
         kind === "video" && !sound ? "\nno sound" : ""
       }`}
-      onPointerDown={(e) => {
-        e.stopPropagation();
-        onPick(clip.id, e.shiftKey || e.metaKey || e.ctrlKey);
-      }}
+      onPointerDown={grab("body")}
     >
       <span className="tl-clip-name">{name}</span>
       {sound && <span className="tl-clip-sound" />}
+      {length * pps >= 16 && (
+        <>
+          <div className="tl-trim start" onPointerDown={grab("start")} />
+          <div className="tl-trim end" onPointerDown={grab("end")} />
+        </>
+      )}
     </div>
   );
 });
 
-export function Timeline({ project, duration, fps, time, playing, selection, onSelect, onSeek, fitKey }: Props) {
+export function Timeline({ project, duration, fps, time, playing, selection, onSelect, onSeek, onEdit, fitKey }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const [pps, setPps] = useState(50);
   const [view, setView] = useState({ left: 0, width: 800 });
+  const [drag, setDrag] = useState<Drag | null>(null);
+  // Read when a drag starts, so the clips don't re-render as it plays.
+  const playhead = useRef(time);
+  playhead.current = time;
   // Scroll position to restore after a zoom renders the new width.
   const pendingScroll = useRef<number | null>(null);
 
@@ -202,6 +234,135 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
     [selection, onSelect],
   );
 
+  // Pressing a clip selects it; dragging its body moves it (with the rest of
+  // the selection), dragging an edge trims it. Nothing is sent until the
+  // pointer is released, so a drag is one undo step; Escape cancels it.
+  const grab = useCallback(
+    (e: React.PointerEvent, clip: Clip, trackId: number, part: Part) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      const additive = e.shiftKey || e.metaKey || e.ctrlKey;
+      if (part === "body") {
+        // A click on a clip that is already selected keeps the selection,
+        // so the whole selection can be dragged.
+        if (additive || !selection.has(clip.id)) pick(clip.id, additive);
+        if (additive) return;
+      } else if (!selection.has(clip.id)) {
+        onSelect(new Set([clip.id]));
+      }
+      const ids = part === "body" && selection.has(clip.id) ? new Set(selection) : new Set([clip.id]);
+      const fromTrack = new Map<number, number>();
+      for (const t of project.tracks) for (const c of t.clips) if (ids.has(c.id)) fromTrack.set(c.id, t.id);
+      const oneTrack = new Set(fromTrack.values()).size === 1;
+      // The earliest moving clip can go back to zero, no further.
+      let earliest = Infinity;
+      for (const t of project.tracks) for (const c of t.clips) if (ids.has(c.id)) earliest = Math.min(earliest, secs(c.start));
+      const kind = project.tracks.find((t) => t.id === trackId)?.kind;
+
+      // Edges a drag snaps to: the playhead, zero, and the clips that stay.
+      const points = [0, playhead.current];
+      for (const t of project.tracks)
+        for (const c of t.clips)
+          if (!ids.has(c.id)) points.push(secs(c.start), secs(c.start + c.duration));
+      const snapTo = (t: number) => {
+        let best: number | null = null;
+        for (const p of points) if (Math.abs(p - t) * pps <= SNAP_PX && (best === null || Math.abs(p - t) < Math.abs(best - t))) best = p;
+        return best;
+      };
+      const frame = (t: number) => Math.round(t * fps) / fps;
+
+      const start = secs(clip.start);
+      const end = secs(clip.start + clip.duration);
+      const track = project.tracks.find((t) => t.id === trackId)!;
+      const index = track.clips.findIndex((c) => c.id === clip.id);
+      const media = project.media[String(clip.media)];
+      const prevEnd = index > 0 ? secs(track.clips[index - 1].start + track.clips[index - 1].duration) : 0;
+      const nextStart = index + 1 < track.clips.length ? secs(track.clips[index + 1].start) : Infinity;
+      const mediaEnd = media ? start + secs(media.duration - clip.sourceIn) : end;
+
+      const [x0, y0] = [e.clientX, e.clientY];
+      const pointer = e.pointerId;
+      let started = false;
+      let latest: Drag | null = null;
+
+      // Listened for on the window: a clip dragged to another track is drawn
+      // in that track's lane, which replaces its element mid-drag.
+      const move = (m: PointerEvent) => {
+        if (m.pointerId !== pointer) return;
+        if (!started && Math.hypot(m.clientX - x0, m.clientY - y0) < DRAG_PX) return;
+        started = true;
+        const dx = (m.clientX - x0) / pps;
+        if (part === "body") {
+          // Snap whichever edge of the grabbed clip is nearer a snap point.
+          let by = dx;
+          const s1 = snapTo(start + dx);
+          const s2 = snapTo(end + dx);
+          let snap: number | null = null;
+          if (s1 !== null && (s2 === null || Math.abs(s1 - start - dx) <= Math.abs(s2 - end - dx))) {
+            by = s1 - start;
+            snap = s1;
+          } else if (s2 !== null) {
+            by = s2 - end;
+            snap = s2;
+          } else {
+            by = frame(start + dx) - start;
+          }
+          by = Math.max(by, -earliest);
+          // A different track of the same kind under the pointer, when the
+          // clips all come from one track.
+          let to: number | null = null;
+          const row = document.elementFromPoint(m.clientX, m.clientY)?.closest<HTMLElement>("[data-track]");
+          const over = row ? Number(row.dataset.track) : null;
+          if (oneTrack && over !== null && over !== trackId && project.tracks.find((t) => t.id === over)?.kind === kind) to = over;
+          latest = { kind: "move", ids, by, track: to, snap };
+        } else {
+          const edge = part;
+          let to = (edge === "start" ? start : end) + dx;
+          const snap = snapTo(to);
+          to = snap ?? frame(to);
+          const minLen = 1 / fps;
+          to =
+            edge === "start"
+              ? Math.min(Math.max(to, prevEnd, start - secs(clip.sourceIn), 0), end - minLen)
+              : Math.max(Math.min(to, nextStart, mediaEnd), start + minLen);
+          latest = { kind: "trim", id: clip.id, edge, to, snap };
+        }
+        setDrag(latest);
+      };
+      const finish = (commit: boolean) => {
+        window.removeEventListener("pointermove", move);
+        window.removeEventListener("pointerup", up);
+        window.removeEventListener("pointercancel", cancel);
+        window.removeEventListener("keydown", key, true);
+        setDrag(null);
+        // A click (no drag) on a clip in a larger selection selects just it.
+        if (commit && !started && part === "body" && !additive && selection.size > 1 && selection.has(clip.id)) {
+          onSelect(new Set([clip.id]));
+        }
+        if (!commit || !latest) return;
+        if (latest.kind === "move") {
+          if (latest.by !== 0 || latest.track !== null)
+            onEdit({ kind: "move", clips: [...latest.ids], by: latest.by, track: latest.track });
+        } else if (latest.to !== (latest.edge === "start" ? start : end)) {
+          onEdit({ kind: "trim", clip: latest.id, edge: latest.edge, to: latest.to });
+        }
+      };
+      const up = (u: PointerEvent) => u.pointerId === pointer && finish(true);
+      const cancel = (c: PointerEvent) => c.pointerId === pointer && finish(false);
+      const key = (k: KeyboardEvent) => {
+        if (k.key !== "Escape") return;
+        k.preventDefault();
+        k.stopPropagation();
+        finish(false);
+      };
+      window.addEventListener("pointermove", move);
+      window.addEventListener("pointerup", up);
+      window.addEventListener("pointercancel", cancel);
+      window.addEventListener("keydown", key, true);
+    },
+    [selection, pick, onSelect, project, pps, fps, onEdit],
+  );
+
   const width = Math.max(duration * pps + 200, view.width - HEAD);
 
   const ticks = useMemo(() => {
@@ -217,33 +378,58 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
     return { step, out };
   }, [pps, view]);
 
-  const lanes = useMemo(
-    () =>
-      project.tracks.map((track) => (
-        <div className={`tl-row ${track.kind}`} key={track.id} style={{ height: ROW[track.kind] }}>
+  const lanes = useMemo(() => {
+    // Where each clip is drawn: in place, or where the drag would put it.
+    const moving = drag?.kind === "move" ? drag : null;
+    return project.tracks.map((track) => {
+      const shown: { clip: Clip; from: number }[] = [];
+      for (const t of project.tracks)
+        for (const clip of t.clips) {
+          const isMoving = moving?.ids.has(clip.id) ?? false;
+          const lane = isMoving && moving!.track !== null ? moving!.track : t.id;
+          if (lane === track.id) shown.push({ clip, from: t.id });
+        }
+      return (
+        <div className={`tl-row ${track.kind}`} key={track.id} data-track={track.id} style={{ height: ROW[track.kind] }}>
           <div className="tl-head">{track.name}</div>
           <div className="tl-lane" style={{ width }} onPointerDown={(e) => startScrub(e, true)}>
-            {track.clips.map((clip) => {
+            {shown.map(({ clip, from }) => {
               const media = project.media[String(clip.media)];
+              let start = secs(clip.start);
+              let length = secs(clip.duration);
+              let dragging = false;
+              if (moving?.ids.has(clip.id)) {
+                start += moving.by;
+                dragging = true;
+              } else if (drag?.kind === "trim" && drag.id === clip.id) {
+                const end = start + length;
+                if (drag.edge === "start") start = drag.to;
+                length = (drag.edge === "start" ? end : drag.to) - start;
+                dragging = true;
+              }
               return (
                 <ClipBlock
                   key={clip.id}
                   clip={clip}
+                  track={from}
+                  start={start}
+                  length={length}
                   name={media ? baseName(media.path) : "missing"}
                   kind={track.kind}
                   pps={pps}
                   selected={selection.has(clip.id)}
+                  dragging={dragging}
                   hasSound={media?.hasAudio ?? false}
-                  onPick={pick}
+                  onGrab={grab}
                 />
               );
             })}
           </div>
         </div>
-      )),
+      );
+    });
     // startScrub reads pps, fps, duration, onSeek and onSelect.
-    [project, pps, selection, width, pick, fps, duration, onSeek, onSelect],
-  );
+  }, [project, pps, selection, width, grab, drag, fps, duration, onSeek, onSelect]);
 
   return (
     <div
@@ -265,6 +451,7 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
         </div>
         {lanes}
         <div className="tl-playhead" style={{ left: HEAD + time * pps }} />
+        {drag?.snap != null && <div className="tl-snap" style={{ left: HEAD + drag.snap * pps }} />}
       </div>
     </div>
   );
