@@ -14,6 +14,7 @@ use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 use crate::export::{self, ExportError};
 use crate::preview::{Preview, decode};
 use crate::project::session::{Edit, Probe, Session, Snapshot};
+use crate::proxy::{self, Proxies};
 
 #[derive(Default)]
 pub struct Workspace(Mutex<Inner>);
@@ -50,7 +51,13 @@ impl Inner {
         let published = Published { seq: self.seq, snapshot: self.session.snapshot() };
         app.emit("project://changed", published).map_err(|e| e.to_string())?;
         if project_changed {
-            app.state::<Preview>().set_project(Arc::new(self.session.project().clone()))?;
+            let project = self.session.project();
+            app.state::<Preview>().set_project(Arc::new(project.clone()))?;
+            if let Some(proxies) = app.try_state::<ProxyState>() {
+                for media in project.media.values().filter(|m| m.has_video) {
+                    proxies.proxies.request(&media.path);
+                }
+            }
         }
         Ok(())
     }
@@ -71,7 +78,35 @@ struct ExportProgress {
     fraction: f64,
 }
 
+/// Proxies for the preview, made in the background, and whether to use them.
+pub struct ProxyState {
+    proxies: Arc<Proxies>,
+    enabled: AtomicBool,
+}
+
+impl ProxyState {
+    /// Tells the player which files to decode.
+    fn apply(&self, app: &AppHandle) -> Result<(), String> {
+        let paths = self.enabled.load(Ordering::Acquire).then(|| {
+            let proxies = self.proxies.clone();
+            Arc::new(move |original: &std::path::Path| proxies.lookup(original)) as crate::preview::timeline_video::MediaPaths
+        });
+        app.state::<Preview>().set_media_paths(paths)
+    }
+}
+
 pub fn setup(app: &AppHandle) -> Result<(), String> {
+    let cache = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("proxies");
+    let events = app.clone();
+    let proxies = Proxies::start(cache, move |event| {
+        let ready = event.status == proxy::Status::Ready;
+        let _ = events.emit("proxy://status", event);
+        if ready && let Some(state) = events.try_state::<ProxyState>() {
+            let _ = state.apply(&events);
+        }
+    });
+    app.manage(ProxyState { proxies, enabled: AtomicBool::new(true) });
+    app.state::<ProxyState>().apply(app)?;
     app.manage(Workspace::default());
     app.manage(Exports::default());
     app.state::<Workspace>().lock().publish(app, true)?;
@@ -112,6 +147,21 @@ fn import(app: &AppHandle, paths: Vec<PathBuf>) -> Result<(), String> {
         inner.publish(app, true)?;
     }
     if failures.is_empty() { Ok(()) } else { Err(format!("could not import {}", failures.join("; "))) }
+}
+
+/// Every media file's proxy status, for the UI when it starts.
+#[tauri::command]
+pub fn proxy_statuses(proxies: State<'_, ProxyState>) -> Vec<proxy::Event> {
+    proxies.proxies.statuses()
+}
+
+/// Previews from proxies where they are ready, or from the media files.
+#[tauri::command]
+pub fn proxy_set_enabled(app: AppHandle, proxies: State<'_, ProxyState>, enabled: bool) -> Result<(), String> {
+    if proxies.enabled.swap(enabled, Ordering::AcqRel) != enabled {
+        proxies.apply(&app)?;
+    }
+    Ok(())
 }
 
 /// The current snapshot, for the UI when it starts.
@@ -313,6 +363,9 @@ pub fn menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         .item(&item("toggle_loop", "Loop Playback", Some("CmdOrCtrl+L"))?)
         .build()?;
     menu.append(&mark)?;
+
+    let view = SubmenuBuilder::new(app, "View").item(&item("toggle_proxies", "Preview from Proxies", None)?).build()?;
+    menu.append(&view)?;
 
     let window = SubmenuBuilder::new(app, "Window").minimize().fullscreen().build()?;
     menu.append(&window)?;

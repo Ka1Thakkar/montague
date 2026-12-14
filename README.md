@@ -45,10 +45,12 @@ delete and ripple delete, trimming and moving clips by dragging (with
 snapping), detaching a clip's sound, undo and redo, and saving and opening
 `.montague` project folders. During playback the next clip is opened and
 positioned ahead of each cut. File → Export renders the timeline to an MP4
-(H.264 and AAC) in the background. Agent integration and transcription are
-not implemented yet, and preview on other operating systems is not
-implemented yet. Random seeks into long-GOP 4K footage are still slow;
-proxies are future work.
+(H.264 and AAC) in the background. Video taller than 540 pixels gets a
+small all-keyframe proxy in the background, and the preview switches to it
+when it is ready, so seeking into long-GOP 4K footage stays quick; export
+always reads the originals. Agent integration and transcription are not
+implemented yet, and preview on other operating systems is not implemented
+yet.
 
 ## Research basis and references
 

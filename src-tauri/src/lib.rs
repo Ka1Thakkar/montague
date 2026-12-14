@@ -1,6 +1,7 @@
 pub mod export;
 pub mod preview;
 pub mod project;
+pub mod proxy;
 mod workspace;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -32,6 +33,8 @@ pub fn run() {
             workspace::project_redo,
             workspace::project_export,
             workspace::export_cancel,
+            workspace::proxy_statuses,
+            workspace::proxy_set_enabled,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

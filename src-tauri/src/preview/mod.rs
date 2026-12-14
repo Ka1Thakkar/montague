@@ -85,6 +85,12 @@ impl Preview {
         self.player(PlayerCmd::SetProject(project))
     }
 
+    /// Decodes the files `paths` picks, such as proxies, instead of the
+    /// media files; `None` goes back to the media files.
+    pub fn set_media_paths(&self, paths: Option<timeline_video::MediaPaths>) -> Result<(), String> {
+        self.player(PlayerCmd::SetMediaPaths(paths))
+    }
+
     fn player(&self, cmd: PlayerCmd) -> Result<(), String> {
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.player.lock().unwrap().send(cmd).map_err(|_| "player thread stopped".to_string())

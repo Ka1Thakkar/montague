@@ -24,6 +24,24 @@ const MEDIA_EXTENSIONS = [
   "mp3", "wav", "m4a", "aac", "flac", "ogg", "opus", "aif", "aiff",
 ];
 
+/// A media file's proxy, as `proxy://status` reports it.
+type ProxyStatus =
+  | { state: "queued" }
+  | { state: "building"; fraction: number }
+  | { state: "ready" }
+  | { state: "notNeeded" }
+  | { state: "failed"; error: string };
+type ProxyEvent = ProxyStatus & { original: string };
+const PROXIES_KEY = "montague.proxies";
+
+function loadProxiesEnabled(): boolean {
+  try {
+    return localStorage.getItem(PROXIES_KEY) !== "off";
+  } catch {
+    return true;
+  }
+}
+
 type AudioPrefs = { volume: number; muted: boolean };
 const AUDIO_PREFS_KEY = "montague.audio";
 
@@ -78,6 +96,9 @@ function App() {
   /// The timecode being typed, while the time display is being edited.
   const [typedTime, setTypedTime] = useState<string | null>(null);
   const [audio, setAudio] = useState<AudioPrefs>(loadAudioPrefs);
+  /// Proxy status by media file path, and whether the preview uses them.
+  const [proxies, setProxies] = useState<Record<string, ProxyStatus>>({});
+  const [useProxies, setUseProxies] = useState(loadProxiesEnabled);
 
   const project = snapshot?.project;
   const fps = project ? rateFps(project.settings.rate) : 30;
@@ -129,6 +150,15 @@ function App() {
     const range = looping && end > start ? [start, end] : null;
     invoke("preview_set_loop", { range }).catch(fail);
   }, [looping, marks, duration, fail]);
+
+  useEffect(() => {
+    invoke("proxy_set_enabled", { enabled: useProxies }).catch(fail);
+    try {
+      localStorage.setItem(PROXIES_KEY, useProxies ? "on" : "off");
+    } catch {
+      // Not remembered across launches; still applied.
+    }
+  }, [useProxies, fail]);
 
   // The backend only knows one number: mute is volume 0.
   useEffect(() => {
@@ -308,6 +338,7 @@ function App() {
     go_in: () => goToMark("in"),
     go_out: () => goToMark("out"),
     toggle_loop: () => setLooping((l) => !l),
+    toggle_proxies: () => setUseProxies((p) => !p),
   };
   const latest = useRef({ snapshot, selection, position, duration, hasClips, fps, name, actions, togglePlay, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, typedTime });
   latest.current = { snapshot, selection, position, duration, hasClips, fps, name, actions, togglePlay, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, typedTime };
@@ -316,6 +347,18 @@ function App() {
     const changes = listen<Snapshot>("project://changed", (e) => applySnapshot(e.payload));
     // Fetch once listening, so no change falls between the two.
     changes.then(() => invoke<Snapshot>("project_snapshot")).then(applySnapshot).catch(fail);
+    const proxyEvents = listen<ProxyEvent>("proxy://status", (e) => {
+      const { original, ...status } = e.payload;
+      setProxies((p) => ({ ...p, [original]: status }));
+    });
+    proxyEvents
+      .then(() => invoke<ProxyEvent[]>("proxy_statuses"))
+      .then((all) => {
+        const fetched = Object.fromEntries(all.map(({ original, ...status }) => [original, status as ProxyStatus]));
+        // Events that came in meanwhile are at least as new.
+        setProxies((p) => ({ ...fetched, ...p }));
+      })
+      .catch(fail);
     const unlisten = [
       changes,
       listen<Position>("preview://position", (e) => setPosition(e.payload)),
@@ -323,6 +366,7 @@ function App() {
       listen<SeekTiming>("preview://seek", (e) => setSeek(e.payload)),
       listen<string>("preview://error", (e) => setError(e.payload)),
       listen<string>("menu", (e) => latest.current.actions[e.payload]?.()),
+      proxyEvents,
       listen<{ fraction: number }>("export://progress", (e) => setExporting(e.payload.fraction)),
       listen<Exported>("export://done", (e) => {
         setExporting(null);
@@ -411,6 +455,24 @@ function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
+  // Proxies still to make for this project's media, and how far along.
+  const proxyWork = useMemo(() => {
+    const pending = Object.values(project?.media ?? {})
+      .map((m) => proxies[m.path])
+      .filter((s) => s?.state === "queued" || s?.state === "building");
+    if (!pending.length) return null;
+    const building = pending.find((s) => s.state === "building");
+    return { count: pending.length, fraction: building?.state === "building" ? building.fraction : 0 };
+  }, [project, proxies]);
+  const proxyFailures = useMemo(
+    () =>
+      Object.values(project?.media ?? {}).flatMap((m) => {
+        const s = proxies[m.path];
+        return s?.state === "failed" ? [`${m.path.split(/[\\/]/).pop()}: ${s.error}`] : [];
+      }),
+    [project, proxies],
+  );
+
   const selectedVideoWithSound = useMemo(() => {
     if (!project) return false;
     return project.tracks.some(
@@ -437,6 +499,27 @@ function App() {
           </span>
         )}
         <span className="spacer" />
+        {useProxies && proxyWork && (
+          <span className="exporting" title="Making small copies of the footage so the preview plays smoothly">
+            <span className="meta">
+              Proxies: {proxyWork.count} to go{proxyWork.fraction > 0 ? ` · ${Math.floor(proxyWork.fraction * 100)}%` : ""}
+            </span>
+            <progress max={1} value={proxyWork.fraction} />
+          </span>
+        )}
+        <button
+          onClick={() => setUseProxies((p) => !p)}
+          aria-pressed={useProxies}
+          className={useProxies ? "on" : undefined}
+          title={
+            (useProxies
+              ? "Previewing from small copies of the footage where they are ready. Export always uses the originals."
+              : "Previewing from the original footage.") +
+            (proxyFailures.length ? `\nCould not make proxies for ${proxyFailures.join("; ")}` : "")
+          }
+        >
+          Proxies{proxyFailures.length ? " ⚠" : ""}
+        </button>
         {exporting !== null && (
           <span className="exporting">
             <span className="meta">Exporting {Math.floor(exporting * 100)}%</span>

@@ -14,7 +14,7 @@ use tauri::{AppHandle, Emitter};
 use super::audio::{Audio, Volume};
 use super::decode;
 use super::timeline_audio::TimelineAudio;
-use super::timeline_video::TimelineVideo;
+use super::timeline_video::{MediaPaths, TimelineVideo};
 use super::{FrameSlot, RenderMsg, VideoFrame};
 use crate::project::Project;
 
@@ -27,6 +27,9 @@ pub enum PlayerCmd {
     Seek(f64),
     /// Loops playback over `[start, end)` timeline seconds, or stops looping.
     SetLoop(Option<(f64, f64)>),
+    /// Decodes the files this picks, such as proxies, instead of the media
+    /// files. Sent again when a proxy becomes ready.
+    SetMediaPaths(Option<MediaPaths>),
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -74,6 +77,7 @@ struct Player<R: tauri::Runtime> {
     backlog: VecDeque<PlayerCmd>,
     /// Playback goes back to the start of this range on reaching its end.
     looping: Option<(f64, f64)>,
+    paths: Option<MediaPaths>,
 }
 
 impl<R: tauri::Runtime> Player<R> {
@@ -173,6 +177,21 @@ impl<R: tauri::Runtime> Player<R> {
             PlayerCmd::SetLoop(range) => {
                 self.looping = range.filter(|(start, end)| end > start);
             }
+            PlayerCmd::SetMediaPaths(paths) => {
+                self.paths = paths;
+                // Reopen the media whose file changed, keeping the rest. The
+                // sound doesn't change, so it plays on undisturbed.
+                if let Some(video) = self.video.take() {
+                    let t = self.shown.unwrap_or(0.0);
+                    self.video = Some(TimelineVideo::reusing(video.project().clone(), Some(video), self.paths.clone()));
+                    self.pending = None;
+                    self.shown = None;
+                    self.seek_to(t, false);
+                    if self.playing && let Some(shown) = self.shown {
+                        self.anchor = (Instant::now(), shown);
+                    }
+                }
+            }
         }
     }
 
@@ -199,7 +218,7 @@ impl<R: tauri::Runtime> Player<R> {
             Box::new(TimelineAudio::new(project.clone(), rate, channels)) as Box<dyn super::audio::AudioSource>
         });
         self.audio.load(audio, t);
-        self.video = Some(TimelineVideo::reusing(project, self.video.take()));
+        self.video = Some(TimelineVideo::reusing(project, self.video.take(), self.paths.clone()));
         // What was on screen or decoded ahead may have changed.
         self.pending = None;
         self.shown = None;
@@ -346,6 +365,7 @@ pub fn run(
         last_position_event: Instant::now(),
         backlog: VecDeque::new(),
         looping: None,
+        paths: None,
     };
     player.run(rx);
 }
@@ -372,6 +392,7 @@ mod tests {
             last_position_event: Instant::now(),
             backlog: VecDeque::new(),
             looping: None,
+            paths: None,
         }
     }
 

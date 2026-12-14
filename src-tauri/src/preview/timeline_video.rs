@@ -5,7 +5,7 @@
 //! timeline frame shows the media frame covering its time.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
@@ -21,6 +21,10 @@ const MAX_OPEN_SOURCES: usize = 4;
 /// How far ahead playback looks for the next cut, to open and position the
 /// incoming clip's media before it is needed, seconds.
 const PREPARE_AHEAD_SECS: f64 = 1.0;
+
+/// Picks the file to decode for a media file, such as its proxy. `None`
+/// decodes the file itself.
+pub type MediaPaths = Arc<dyn Fn(&Path) -> Option<PathBuf> + Send + Sync>;
 
 /// One timeline frame, ready to show.
 pub struct Shown {
@@ -46,7 +50,9 @@ struct Current {
 pub struct TimelineVideo {
     project: Arc<Project>,
     rate: Rate,
-    sources: HashMap<MediaId, (FrameSource, u64)>,
+    /// Open media: the source, the file it decodes, and when it was last used.
+    sources: HashMap<MediaId, (FrameSource, PathBuf, u64)>,
+    paths: Option<MediaPaths>,
     tick: u64,
     current: Option<Current>,
     /// Index of the timeline frame last shown.
@@ -116,24 +122,25 @@ impl Preparer {
 }
 
 impl TimelineVideo {
+    /// Decodes the media files themselves.
     pub fn new(project: Arc<Project>) -> Self {
-        Self::reusing(project, None)
+        Self::reusing(project, None, None)
     }
 
-    /// Plays `project`, keeping `previous`'s open media (and their frame
-    /// caches) that it still uses, so an edit doesn't re-decode what is on
-    /// screen.
-    pub fn reusing(project: Arc<Project>, previous: Option<TimelineVideo>) -> Self {
+    /// Plays `project`, decoding the files `paths` picks, and keeping
+    /// `previous`'s open media (and their frame caches) that it still uses,
+    /// so an edit doesn't re-decode what is on screen.
+    pub fn reusing(project: Arc<Project>, previous: Option<TimelineVideo>, paths: Option<MediaPaths>) -> Self {
         let rate = project.settings.rate;
         let aspect = f64::from(project.settings.width) / f64::from(project.settings.height);
         let mut sources = HashMap::new();
         let mut preparer = None;
         if let Some(previous) = previous {
             preparer = Some(previous.preparer);
-            for (id, source) in previous.sources {
-                let same_file = project.media.get(&id).zip(previous.project.media.get(&id)).is_some_and(|(a, b)| a.path == b.path);
+            for (id, (source, path, used)) in previous.sources {
+                let same_file = project.media.get(&id).is_some_and(|m| decode_path(paths.as_ref(), &m.path) == path);
                 if same_file {
-                    sources.insert(id, source);
+                    sources.insert(id, (source, path, used));
                 }
             }
         }
@@ -141,6 +148,7 @@ impl TimelineVideo {
             project,
             rate,
             sources,
+            paths,
             tick: 0,
             current: None,
             index: None,
@@ -182,7 +190,7 @@ impl TimelineVideo {
             .sources
             .iter()
             .filter(|(id, _)| Some(**id) != current)
-            .min_by_key(|(_, (_, used))| *used)
+            .min_by_key(|(_, (_, _, used))| *used)
             .map(|(id, _)| *id);
         if let Some(id) = oldest {
             self.sources.remove(&id);
@@ -193,12 +201,13 @@ impl TimelineVideo {
         self.tick += 1;
         if !self.sources.contains_key(&media) {
             self.make_room();
-            let path = &self.project.media.get(&media).ok_or(Error::StreamNotFound)?.path;
-            let (source, _) = FrameSource::open(path)?;
-            self.sources.insert(media, (source, 0));
+            let original = &self.project.media.get(&media).ok_or(Error::StreamNotFound)?.path;
+            let path = decode_path(self.paths.as_ref(), original);
+            let (source, _) = FrameSource::open(&path)?;
+            self.sources.insert(media, (source, path, 0));
         }
         let entry = self.sources.get_mut(&media).expect("inserted above");
-        entry.1 = self.tick;
+        entry.2 = self.tick;
         Ok(&mut entry.0)
     }
 
@@ -253,7 +262,7 @@ impl TimelineVideo {
             if Some(clip.id) == on_screen {
                 continue;
             }
-            let path = self.project.media.get(&clip.media)?.path.clone();
+            let path = decode_path(self.paths.as_ref(), &self.project.media.get(&clip.media)?.path);
             let source_time = (clip.source_in + (t - clip.start)).as_secs_f64();
             return Some(Cut { index: at, clip, path, source_time });
         }
@@ -313,7 +322,7 @@ impl TimelineVideo {
             self.sources.remove(&clip.media);
             self.make_room();
             self.tick += 1;
-            self.sources.insert(clip.media, (source, self.tick));
+            self.sources.insert(clip.media, (source, cut.path, self.tick));
             self.current = Some(Current { clip: clip.id, frame: seek.frame.clone(), ahead: None, ended: false });
             return Ok(Some(Shown { frame: seek.frame, time, exact: true, decoded: seek.decoded, cached: false, prepared: true }));
         }
@@ -332,4 +341,8 @@ impl TimelineVideo {
 fn black_frame(display_aspect: f64) -> VideoFrame {
     let plane = |value: u8, size: u32| Plane { data: vec![value; (size * size) as usize], stride: size, width: size, height: size };
     VideoFrame { planes: [plane(16, 16), plane(128, 8), plane(128, 8)], pts: 0.0, display_aspect, matrix: 0, full_range: false }
+}
+
+fn decode_path(paths: Option<&MediaPaths>, original: &Path) -> PathBuf {
+    paths.and_then(|p| p(original)).unwrap_or_else(|| original.to_path_buf())
 }
