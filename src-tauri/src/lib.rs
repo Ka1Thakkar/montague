@@ -1,3 +1,4 @@
+pub mod export;
 pub mod preview;
 pub mod project;
 mod workspace;
@@ -28,6 +29,8 @@ pub fn run() {
             workspace::project_edit,
             workspace::project_undo,
             workspace::project_redo,
+            workspace::project_export,
+            workspace::export_cancel,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

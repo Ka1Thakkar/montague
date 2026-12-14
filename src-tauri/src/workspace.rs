@@ -4,11 +4,14 @@
 //! as `menu` events so menu and keyboard take the same path.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tauri::menu::{Menu, MenuItemBuilder, SubmenuBuilder};
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
+use crate::export::{self, ExportError};
 use crate::preview::{Preview, decode};
 use crate::project::session::{Edit, Probe, Session, Snapshot};
 
@@ -53,8 +56,24 @@ impl Inner {
     }
 }
 
+/// The export running in the background, if any: set its flag to cancel it.
+#[derive(Default)]
+pub struct Exports(Mutex<Option<Arc<AtomicBool>>>);
+
+impl Exports {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Arc<AtomicBool>>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+#[derive(Clone, serde::Serialize)]
+struct ExportProgress {
+    fraction: f64,
+}
+
 pub fn setup(app: &AppHandle) -> Result<(), String> {
     app.manage(Workspace::default());
+    app.manage(Exports::default());
     app.state::<Workspace>().lock().publish(app, true)?;
 
     // Dev hook: import a file at startup.
@@ -142,6 +161,56 @@ pub async fn project_save(
     Ok(save.dir)
 }
 
+/// Renders the project as it is now to an MP4 at `path`, in the background.
+/// Progress arrives as `export://progress`, then one of `export://done`,
+/// `export://cancelled` or `export://failed`. Editing carries on meanwhile;
+/// the export keeps the state it started from.
+#[tauri::command]
+pub fn project_export(
+    app: AppHandle,
+    workspace: State<'_, Workspace>,
+    exports: State<'_, Exports>,
+    path: PathBuf,
+) -> Result<(), String> {
+    let mut running = exports.lock();
+    if running.is_some() {
+        return Err("an export is already running".into());
+    }
+    let project = Arc::new(workspace.lock().session.project().clone());
+    let cancel = Arc::new(AtomicBool::new(false));
+    *running = Some(cancel.clone());
+    let thread_app = app.clone();
+    let spawned = std::thread::Builder::new().name("montague-export".into()).spawn(move || {
+        let app = thread_app;
+        let mut reported = Instant::now() - Duration::from_secs(1);
+        let result = export::export(project, &path, &mut |fraction| {
+            if reported.elapsed() >= Duration::from_millis(100) {
+                reported = Instant::now();
+                let _ = app.emit("export://progress", ExportProgress { fraction });
+            }
+            !cancel.load(Ordering::Relaxed)
+        });
+        app.state::<Exports>().lock().take();
+        let _ = match result {
+            Ok(exported) => app.emit("export://done", exported),
+            Err(ExportError::Cancelled) => app.emit("export://cancelled", ()),
+            Err(e) => app.emit("export://failed", format!("could not export: {e}")),
+        };
+    });
+    if let Err(e) = spawned {
+        running.take();
+        return Err(format!("could not start the export: {e}"));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn export_cancel(exports: State<'_, Exports>) {
+    if let Some(cancel) = exports.lock().as_ref() {
+        cancel.store(true, Ordering::Relaxed);
+    }
+}
+
 #[tauri::command]
 pub async fn project_import(app: AppHandle, paths: Vec<PathBuf>) -> Result<(), String> {
     import(&app, paths)
@@ -210,6 +279,7 @@ pub fn menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         .item(&item("save_as", "Save As…", Some("CmdOrCtrl+Shift+S"))?)
         .separator()
         .item(&item("import", "Import Media…", Some("CmdOrCtrl+I"))?)
+        .item(&item("export", "Export…", Some("CmdOrCtrl+E"))?)
         .separator()
         .close_window();
     #[cfg(not(target_os = "macos"))]

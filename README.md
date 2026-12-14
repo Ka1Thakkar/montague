@@ -41,10 +41,13 @@ volume control; recently decoded frames are cached so stepping and
 scrubbing backward stay fast on long-GOP footage.
 
 Basic editing works: import video and audio, a multi-track timeline, split,
-delete and ripple delete, detaching a clip's sound, undo and redo, and saving
-and opening `.montague` project folders. Trimming and moving clips, export,
-agent integration and transcription are not implemented yet, and preview on
-other operating systems is not implemented yet. Random seeks into long-GOP 4K footage are still slow;
+delete and ripple delete, trimming and moving clips by dragging (with
+snapping), detaching a clip's sound, undo and redo, and saving and opening
+`.montague` project folders. During playback the next clip is opened and
+positioned ahead of each cut. File → Export renders the timeline to an MP4
+(H.264 and AAC) in the background. Agent integration and transcription are
+not implemented yet, and preview on other operating systems is not
+implemented yet. Random seeks into long-GOP 4K footage are still slow;
 proxies are future work.
 
 ## Research basis and references

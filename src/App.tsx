@@ -4,11 +4,13 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ask, open, save } from "@tauri-apps/plugin-dialog";
+import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { duration as projectDuration, fps as rateFps, projectName, Snapshot, type Edit } from "./project";
 import { Timeline } from "./Timeline";
 import "./App.css";
 
 type Position = { time: number; playing: boolean };
+type Exported = { path: string; frames: number; width: number; height: number; encoder: string };
 type Stats = { fps: number; uploadMs: number; backend: string };
 type SeekTiming = {
   target: number;
@@ -53,6 +55,9 @@ function App() {
   const [stats, setStats] = useState<Stats | null>(null);
   const [seek, setSeek] = useState<SeekTiming | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /// Fraction done of the export running in the background, if any.
+  const [exporting, setExporting] = useState<number | null>(null);
+  const [exported, setExported] = useState<Exported | null>(null);
   const [audio, setAudio] = useState<AudioPrefs>(loadAudioPrefs);
 
   const project = snapshot?.project;
@@ -186,6 +191,22 @@ function App() {
     if (paths && paths.length) await importPaths(paths);
   }, [importPaths]);
 
+  const exportVideo = useCallback(async () => {
+    if (!latest.current.hasClips || latest.current.exporting !== null) return;
+    const path = await save({
+      title: "Export",
+      defaultPath: `${latest.current.name}.mp4`,
+      filters: [{ name: "MP4 video", extensions: ["mp4"] }],
+    });
+    if (!path) return;
+    setExported(null);
+    setExporting(0);
+    await invoke("project_export", { path: path.endsWith(".mp4") ? path : `${path}.mp4` }).catch((e) => {
+      setExporting(null);
+      fail(e);
+    });
+  }, [fail]);
+
   const edit = useCallback((edit: Edit) => invoke("project_edit", { edit }).catch(fail), [fail]);
   const selected = () => [...latest.current.selection];
   const split = () => edit({ kind: "split", at: latest.current.position.time, clips: selected() });
@@ -218,6 +239,7 @@ function App() {
     save: saveProject,
     save_as: saveAs,
     import: importMedia,
+    export: exportVideo,
     undo,
     redo,
     split,
@@ -225,8 +247,8 @@ function App() {
     ripple_delete: () => remove(true),
     detach_sound: detachSound,
   };
-  const latest = useRef({ snapshot, selection, position, duration, hasClips, fps, name, actions, togglePlay, seekTo, toggleMute, openProjectAt, importPaths });
-  latest.current = { snapshot, selection, position, duration, hasClips, fps, name, actions, togglePlay, seekTo, toggleMute, openProjectAt, importPaths };
+  const latest = useRef({ snapshot, selection, position, duration, hasClips, fps, name, actions, togglePlay, seekTo, toggleMute, openProjectAt, importPaths, exporting });
+  latest.current = { snapshot, selection, position, duration, hasClips, fps, name, actions, togglePlay, seekTo, toggleMute, openProjectAt, importPaths, exporting };
 
   useEffect(() => {
     const changes = listen<Snapshot>("project://changed", (e) => applySnapshot(e.payload));
@@ -239,6 +261,16 @@ function App() {
       listen<SeekTiming>("preview://seek", (e) => setSeek(e.payload)),
       listen<string>("preview://error", (e) => setError(e.payload)),
       listen<string>("menu", (e) => latest.current.actions[e.payload]?.()),
+      listen<{ fraction: number }>("export://progress", (e) => setExporting(e.payload.fraction)),
+      listen<Exported>("export://done", (e) => {
+        setExporting(null);
+        setExported(e.payload);
+      }),
+      listen("export://cancelled", () => setExporting(null)),
+      listen<string>("export://failed", (e) => {
+        setExporting(null);
+        setError(e.payload);
+      }),
       getCurrentWebview().onDragDropEvent((e) => {
         if (e.payload.type !== "drop") return;
         const paths = e.payload.paths;
@@ -337,6 +369,13 @@ function App() {
           </span>
         )}
         <span className="spacer" />
+        {exporting !== null && (
+          <span className="exporting">
+            <span className="meta">Exporting {Math.floor(exporting * 100)}%</span>
+            <progress max={1} value={exporting} />
+            <button onClick={() => invoke("export_cancel").catch(fail)}>Cancel</button>
+          </span>
+        )}
         {stats && (
           <span className="meta mono">
             {stats.backend} · {stats.fps} fps drawn · upload {stats.uploadMs.toFixed(2)} ms
@@ -359,6 +398,19 @@ function App() {
               Space play/pause · ←/→ frame · Shift+←/→ second · S split · ⌫ delete · Shift+⌫ ripple
               delete · M mute
             </p>
+          </div>
+        )}
+        {exported && (
+          <div className="notice">
+            <span>
+              Exported {exported.width}×{exported.height} to {exported.path.split(/[\\/]/).pop()}
+            </span>
+            <button onClick={() => revealItemInDir(exported.path).catch(fail)}>
+              {navigator.userAgent.includes("Mac") ? "Show in Finder" : "Show in Folder"}
+            </button>
+            <button onClick={() => setExported(null)} aria-label="Dismiss">
+              ×
+            </button>
           </div>
         )}
         {error && (

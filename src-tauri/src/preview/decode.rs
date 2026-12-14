@@ -17,7 +17,11 @@ pub use ffmpeg::Error;
 
 /// Initialises FFmpeg. Safe to call more than once.
 pub fn init() -> Result<(), Error> {
-    ffmpeg::init()
+    ffmpeg::init()?;
+    // Encoders and muxers report statistics at the default level; keep
+    // FFmpeg's own output to problems.
+    ffmpeg::log::set_level(ffmpeg::log::Level::Error);
+    Ok(())
 }
 
 #[derive(Clone, serde::Serialize)]
