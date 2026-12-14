@@ -25,6 +25,8 @@ pub enum PlayerCmd {
     Play,
     Pause,
     Seek(f64),
+    /// Loops playback over `[start, end)` timeline seconds, or stops looping.
+    SetLoop(Option<(f64, f64)>),
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -70,6 +72,8 @@ struct Player<R: tauri::Runtime> {
     last_position_event: Instant,
     /// Commands taken off the channel but not handled yet, in order.
     backlog: VecDeque<PlayerCmd>,
+    /// Playback goes back to the start of this range on reaching its end.
+    looping: Option<(f64, f64)>,
 }
 
 impl<R: tauri::Runtime> Player<R> {
@@ -133,6 +137,12 @@ impl<R: tauri::Runtime> Player<R> {
             PlayerCmd::SetProject(project) => self.set_project(project),
             PlayerCmd::Play => {
                 if self.video.is_some() && !self.playing {
+                    // Looping from outside the range starts at its start.
+                    if let Some((start, end)) = self.looping
+                        && self.shown.is_none_or(|t| t < start - 1e-6 || t >= end - 1e-6)
+                    {
+                        self.seek_to(start, false);
+                    }
                     self.playing = true;
                     self.anchor = (Instant::now(), self.shown.unwrap_or(0.0));
                     self.audio.play_from(self.shown.unwrap_or(0.0));
@@ -159,6 +169,26 @@ impl<R: tauri::Runtime> Player<R> {
                 // Paused seeks play a scrub snippet; during playback,
                 // audio just continues from the new position.
                 self.seek_to(t, !self.playing);
+            }
+            PlayerCmd::SetLoop(range) => {
+                self.looping = range.filter(|(start, end)| end > start);
+            }
+        }
+    }
+
+    /// While looping, whether a frame at `time` is past the range's end, so
+    /// playback should go back to its start instead.
+    fn loops_back(&self, time: f64) -> bool {
+        self.looping.is_some_and(|(start, end)| time >= end - 1e-6 && self.shown.is_some_and(|s| s >= start - 1e-6))
+    }
+
+    fn loop_back(&mut self) {
+        if let Some((start, _)) = self.looping {
+            self.pending = None;
+            self.seek_to(start, false);
+            if let Some(shown) = self.shown {
+                self.anchor = (Instant::now(), shown);
+                self.audio.play_from(shown);
             }
         }
     }
@@ -234,7 +264,15 @@ impl<R: tauri::Runtime> Player<R> {
                 let drop_before = audio_clock.then_some(now_t);
                 let next = self.video.as_mut().map(|v| v.next(drop_before));
                 match next {
+                    Some(Ok(Some(shown))) if self.loops_back(shown.time) => {
+                        self.loop_back();
+                        continue;
+                    }
                     Some(Ok(Some(shown))) => self.pending = Some((shown.frame, shown.time)),
+                    Some(Ok(None)) if self.looping.is_some() && self.shown.is_some() => {
+                        self.loop_back();
+                        continue;
+                    }
                     Some(Ok(None)) | None => {
                         self.playing = false;
                         self.audio.set_playing(false);
@@ -307,6 +345,7 @@ pub fn run(
         shown: None,
         last_position_event: Instant::now(),
         backlog: VecDeque::new(),
+        looping: None,
     };
     player.run(rx);
 }
@@ -332,7 +371,29 @@ mod tests {
             shown: None,
             last_position_event: Instant::now(),
             backlog: VecDeque::new(),
+            looping: None,
         }
+    }
+
+    #[test]
+    fn playback_loops_back_only_from_inside_the_range() {
+        let mut player = player();
+        let (_tx, rx) = mpsc::channel();
+        player.handle(PlayerCmd::SetLoop(Some((1.0, 1.0))), &rx);
+        assert_eq!(player.looping, None, "an empty range doesn't loop");
+        player.handle(PlayerCmd::SetLoop(Some((0.5, 1.0))), &rx);
+        player.shown = Some(0.9);
+        assert!(!player.loops_back(0.95), "still inside the range");
+        assert!(player.loops_back(1.0), "the end of the range is outside it");
+        // Seeked past the end while playing: back to the start.
+        player.shown = Some(3.0);
+        assert!(player.loops_back(3.1));
+        // Playing up to the range from before it: carry on into it.
+        player.shown = Some(0.2);
+        assert!(!player.loops_back(1.0));
+        player.handle(PlayerCmd::SetLoop(None), &rx);
+        player.shown = Some(0.9);
+        assert!(!player.loops_back(1.0));
     }
 
     #[test]

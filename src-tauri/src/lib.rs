@@ -20,6 +20,7 @@ pub fn run() {
             preview::preview_play,
             preview::preview_pause,
             preview::preview_seek,
+            preview::preview_set_loop,
             preview::preview_set_volume,
             workspace::project_snapshot,
             workspace::project_new,

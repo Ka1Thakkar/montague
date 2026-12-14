@@ -368,3 +368,50 @@ button:disabled {
   clip-path: polygon(0 0, 100% 0, 50% 100%);
   pointer-events: none;
 }
+
+/* The marked range: tinted over the ruler and tracks, edges marked. */
+.tl-range {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: rgba(251, 191, 36, 0.08);
+  border-top: 2px solid rgba(251, 191, 36, 0.8);
+  pointer-events: none;
+  z-index: 1;
+}
+
+.tl-mark {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: rgba(251, 191, 36, 0.6);
+}
+
+.tl-mark.in {
+  left: 0;
+}
+
+.tl-mark.out {
+  right: 0;
+}
+
+button.timecode {
+  font: inherit;
+  padding: 0 2px;
+  border: none;
+  background: none;
+  color: inherit;
+  cursor: text;
+}
+
+input.timecode {
+  font: inherit;
+  width: 80px;
+  padding: 0 2px;
+}
+
+button.on {
+  background: var(--accent);
+  color: #111;
+}

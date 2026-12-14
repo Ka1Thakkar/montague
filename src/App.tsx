@@ -47,6 +47,20 @@ function formatTime(t: number, fps: number) {
   return `${m}:${String(s).padStart(2, "0")}:${String(f).padStart(2, "0")}`;
 }
 
+/// A typed timecode as timeline seconds. Accepts the displayed form
+/// (`m:ss:ff`, or `h:mm:ss:ff`, `ss:ff`), plain seconds (`12.5`), and
+/// seconds relative to `now` (`+2`, `-0.5`). `null` if it doesn't parse.
+function parseTimecode(text: string, fps: number, now: number): number | null {
+  const t = text.trim();
+  if (/^[+-]\d+(\.\d+)?$/.test(t)) return now + Number(t);
+  if (/^\d+(\.\d+)?$/.test(t)) return Number(t);
+  if (!/^\d+(:\d+){1,3}$/.test(t)) return null;
+  const parts = t.split(":").map(Number).reverse();
+  const [frames, seconds = 0, minutes = 0, hours = 0] = parts;
+  if (frames >= Math.ceil(fps) || (parts.length > 2 && seconds >= 60) || (parts.length > 3 && minutes >= 60)) return null;
+  return hours * 3600 + minutes * 60 + seconds + frames / fps;
+}
+
 function App() {
   const holeRef = useRef<HTMLDivElement>(null);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
@@ -58,6 +72,11 @@ function App() {
   /// Fraction done of the export running in the background, if any.
   const [exporting, setExporting] = useState<number | null>(null);
   const [exported, setExported] = useState<Exported | null>(null);
+  /// Range marks (timeline seconds) and whether playback loops over them.
+  const [marks, setMarks] = useState<{ in: number | null; out: number | null }>({ in: null, out: null });
+  const [looping, setLooping] = useState(false);
+  /// The timecode being typed, while the time display is being edited.
+  const [typedTime, setTypedTime] = useState<string | null>(null);
   const [audio, setAudio] = useState<AudioPrefs>(loadAudioPrefs);
 
   const project = snapshot?.project;
@@ -79,7 +98,10 @@ function App() {
   const applySnapshot = useCallback((next: Snapshot) => {
     setSnapshot((current) => {
       if (current && next.seq < current.seq) return current;
-      if (!current || current.session !== next.session) setSelection(new Set());
+      if (!current || current.session !== next.session) {
+        setSelection(new Set());
+        setMarks({ in: null, out: null });
+      }
       return next;
     });
   }, []);
@@ -99,6 +121,14 @@ function App() {
       .setTitle(`${name}${snapshot?.dirty ? " (edited)" : ""} — Montague`)
       .catch(() => {});
   }, [name, snapshot?.dirty]);
+
+  // Loop over the marked range, or the whole timeline when unmarked.
+  useEffect(() => {
+    const start = marks.in ?? 0;
+    const end = Math.min(marks.out ?? duration, duration);
+    const range = looping && end > start ? [start, end] : null;
+    invoke("preview_set_loop", { range }).catch(fail);
+  }, [looping, marks, duration, fail]);
 
   // The backend only knows one number: mute is volume 0.
   useEffect(() => {
@@ -207,6 +237,32 @@ function App() {
     });
   }, [fail]);
 
+  // Marks snap to the frame on screen. A start after the end (or the
+  // reverse) clears the other mark, as in other editors.
+  const frameTime = () => Math.round(latest.current.position.time * latest.current.fps) / latest.current.fps;
+  const markIn = () => {
+    const t = frameTime();
+    setMarks((m) => ({ in: t, out: m.out !== null && m.out > t ? m.out : null }));
+  };
+  const markOut = () => {
+    const t = frameTime();
+    setMarks((m) => ({ out: t, in: m.in !== null && m.in < t ? m.in : null }));
+  };
+  const clearMarks = () => setMarks({ in: null, out: null });
+  const goToMark = (which: "in" | "out") => {
+    const t = latest.current.marks[which];
+    if (t !== null) latest.current.seekTo(t);
+  };
+
+  const commitTypedTime = () => {
+    const { typedTime, fps, position } = latest.current;
+    setTypedTime(null);
+    if (typedTime === null) return;
+    const t = parseTimecode(typedTime, fps, position.time);
+    if (t === null) setError(`"${typedTime}" isn't a timecode; try 1:23:12 or 83.4`);
+    else latest.current.seekTo(t);
+  };
+
   const edit = useCallback((edit: Edit) => invoke("project_edit", { edit }).catch(fail), [fail]);
   const selected = () => [...latest.current.selection];
   const split = () => edit({ kind: "split", at: latest.current.position.time, clips: selected() });
@@ -246,9 +302,15 @@ function App() {
     delete: () => remove(false),
     ripple_delete: () => remove(true),
     detach_sound: detachSound,
+    mark_in: markIn,
+    mark_out: markOut,
+    clear_marks: clearMarks,
+    go_in: () => goToMark("in"),
+    go_out: () => goToMark("out"),
+    toggle_loop: () => setLooping((l) => !l),
   };
-  const latest = useRef({ snapshot, selection, position, duration, hasClips, fps, name, actions, togglePlay, seekTo, toggleMute, openProjectAt, importPaths, exporting });
-  latest.current = { snapshot, selection, position, duration, hasClips, fps, name, actions, togglePlay, seekTo, toggleMute, openProjectAt, importPaths, exporting };
+  const latest = useRef({ snapshot, selection, position, duration, hasClips, fps, name, actions, togglePlay, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, typedTime });
+  latest.current = { snapshot, selection, position, duration, hasClips, fps, name, actions, togglePlay, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, typedTime };
 
   useEffect(() => {
     const changes = listen<Snapshot>("project://changed", (e) => applySnapshot(e.payload));
@@ -329,6 +391,12 @@ function App() {
         case "KeyS":
           if (!e.repeat && !e.shiftKey) actions.split();
           break;
+        case "KeyI":
+          if (!e.repeat) (e.shiftKey ? actions.go_in : actions.mark_in)();
+          break;
+        case "KeyO":
+          if (!e.repeat) (e.shiftKey ? actions.go_out : actions.mark_out)();
+          break;
         case "Backspace":
         case "Delete":
           e.preventDefault();
@@ -396,7 +464,7 @@ function App() {
             <p>Drop video or audio here, or import it.</p>
             <p className="hint">
               Space play/pause · ←/→ frame · Shift+←/→ second · S split · ⌫ delete · Shift+⌫ ripple
-              delete · M mute
+              delete · I/O mark range · ⌘L loop · M mute
             </p>
           </div>
         )}
@@ -425,7 +493,32 @@ function App() {
           {position.playing ? "Pause" : "Play"}
         </button>
         <span className="mono time">
-          {formatTime(position.time, fps)} / {formatTime(duration, fps)}
+          {typedTime === null ? (
+            <button
+              className="timecode"
+              disabled={!hasClips}
+              title="Type a timecode to jump to it"
+              onClick={() => setTypedTime(formatTime(position.time, fps))}
+            >
+              {formatTime(position.time, fps)}
+            </button>
+          ) : (
+            <input
+              className="timecode"
+              type="text"
+              autoFocus
+              aria-label="Go to timecode"
+              value={typedTime}
+              onFocus={(e) => e.currentTarget.select()}
+              onChange={(e) => setTypedTime(e.currentTarget.value)}
+              onBlur={() => setTypedTime(null)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") commitTypedTime();
+                else if (e.key === "Escape") setTypedTime(null);
+              }}
+            />
+          )}{" "}
+          / {formatTime(duration, fps)}
         </span>
         <span className="divider" />
         <button onClick={split} disabled={!hasClips} title="Split at the playhead (S)">
@@ -447,6 +540,17 @@ function App() {
           title="Move the clip's sound to an audio track"
         >
           Detach Sound
+        </button>
+        <button
+          onClick={() => setLooping((l) => !l)}
+          disabled={!hasClips}
+          aria-pressed={looping}
+          className={looping ? "on" : undefined}
+          title={`Loop playback over the marked range, or the whole timeline (⌘L)${
+            marks.in !== null || marks.out !== null ? "" : "; mark a range with I and O"
+          }`}
+        >
+          Loop
         </button>
         <span className="divider" />
         <button onClick={undo} disabled={!snapshot?.undo} title={snapshot?.undo ? `Undo ${snapshot.undo} (⌘Z)` : "Undo (⌘Z)"}>
@@ -482,6 +586,7 @@ function App() {
           onSelect={setSelection}
           onSeek={seekTo}
           onEdit={edit}
+          marks={marks}
           fitKey={snapshot?.path ?? ""}
         />
       )}

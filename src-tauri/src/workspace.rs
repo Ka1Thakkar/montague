@@ -302,6 +302,18 @@ pub fn menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         .build()?;
     menu.append(&edit)?;
 
+    let mark = SubmenuBuilder::new(app, "Mark")
+        .item(&item("mark_in", "Set Range Start (I)", None)?)
+        .item(&item("mark_out", "Set Range End (O)", None)?)
+        .item(&item("clear_marks", "Clear Range", Some("Alt+X"))?)
+        .separator()
+        .item(&item("go_in", "Go to Range Start (⇧I)", None)?)
+        .item(&item("go_out", "Go to Range End (⇧O)", None)?)
+        .separator()
+        .item(&item("toggle_loop", "Loop Playback", Some("CmdOrCtrl+L"))?)
+        .build()?;
+    menu.append(&mark)?;
+
     let window = SubmenuBuilder::new(app, "Window").minimize().fullscreen().build()?;
     menu.append(&window)?;
     Ok(menu)

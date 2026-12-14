@@ -199,3 +199,9 @@ pub fn preview_set_volume(preview: State<'_, Preview>, volume: f32) {
 pub fn preview_seek(preview: State<'_, Preview>, time: f64) -> Result<(), String> {
     preview.player(PlayerCmd::Seek(time))
 }
+
+/// Loops playback over `[start, end]` timeline seconds; `None` stops.
+#[tauri::command]
+pub fn preview_set_loop(preview: State<'_, Preview>, range: Option<(f64, f64)>) -> Result<(), String> {
+    preview.player(PlayerCmd::SetLoop(range))
+}

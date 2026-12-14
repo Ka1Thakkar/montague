@@ -31,6 +31,8 @@ type Props = {
   onSeek: (time: number) => void;
   /// Trims and moves made by dragging clips.
   onEdit: (edit: Edit) => void;
+  /// Range marks, timeline seconds.
+  marks: { in: number | null; out: number | null };
   /// Changes when a different project is loaded, to zoom it to fit.
   fitKey: string;
 };
@@ -97,7 +99,7 @@ const ClipBlock = memo(function ClipBlock({
   );
 });
 
-export function Timeline({ project, duration, fps, time, playing, selection, onSelect, onSeek, onEdit, fitKey }: Props) {
+export function Timeline({ project, duration, fps, time, playing, selection, onSelect, onSeek, onEdit, marks, fitKey }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const [pps, setPps] = useState(50);
@@ -449,6 +451,15 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
             <div className="tl-playhead-handle" style={{ left: time * pps }} />
           </div>
         </div>
+        {(marks.in !== null || marks.out !== null) && (
+          <div
+            className="tl-range"
+            style={{ left: HEAD + (marks.in ?? 0) * pps, width: Math.max(1, ((marks.out ?? duration) - (marks.in ?? 0)) * pps) }}
+          >
+            {marks.in !== null && <span className="tl-mark in" />}
+            {marks.out !== null && <span className="tl-mark out" />}
+          </div>
+        )}
         {lanes}
         <div className="tl-playhead" style={{ left: HEAD + time * pps }} />
         {drag?.snap != null && <div className="tl-snap" style={{ left: HEAD + drag.snap * pps }} />}
