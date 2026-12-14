@@ -167,6 +167,35 @@ pub struct Seek {
     pub cached: bool,
 }
 
+/// A media file opened and positioned on another thread, so playback can
+/// cut to it without waiting for the open and the seek. The decoder moves
+/// across threads; the pixel converter doesn't, so the first frame arrives
+/// converted and the [`FrameSource`] made from it starts a converter of its
+/// own.
+pub struct Prepared {
+    media: Media,
+    frame: Arc<VideoFrame>,
+    decoded: u32,
+}
+
+impl Prepared {
+    /// Opens `path` and seeks frame-accurately to `t` (media seconds). `None`
+    /// when the media has no frame there, or the seek was cancelled before
+    /// reaching it.
+    pub fn open(path: &Path, t: f64, cancelled: &dyn Fn() -> bool) -> Result<Option<Prepared>, Error> {
+        let (mut media, _) = Media::open(path)?;
+        let (result, decoded) = media.seek_cancellable(t, cancelled, &mut |_| {})?;
+        let SeekResult::Exact(d) = result else { return Ok(None) };
+        let frame = Arc::new(Converter::default().convert(&d)?);
+        Ok(Some(Prepared { media, frame, decoded }))
+    }
+
+    /// Start of the frame it is positioned on, media seconds.
+    pub fn time(&self) -> f64 {
+        self.frame.pts
+    }
+}
+
 pub struct FrameSource {
     media: Media,
     converter: Converter,
@@ -196,6 +225,15 @@ impl FrameSource {
             decoder_at: None,
             last_decoded: None,
         }
+    }
+
+    /// Takes over a decoder prepared elsewhere, positioned on its frame, so
+    /// [`FrameSource::next`] carries on from there.
+    pub fn prepared(p: Prepared) -> (Self, Seek) {
+        let mut source = Self::new(p.media);
+        source.position = Some(p.frame.pts);
+        source.decoder_at = Some(p.frame.pts);
+        (source, Seek { frame: p.frame, exact: true, decoded: p.decoded, cached: false })
     }
 
     pub fn media(&self) -> &Media {
@@ -385,3 +423,4 @@ mod tests {
         assert_eq!(cache.bytes, 6);
     }
 }
+

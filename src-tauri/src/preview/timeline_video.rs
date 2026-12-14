@@ -5,15 +5,22 @@
 //! timeline frame shows the media frame covering its time.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
 
 use super::decode::Error;
-use super::frames::FrameSource;
+use super::frames::{FrameSource, Prepared};
 use super::{Plane, VideoFrame};
 use crate::project::{Clip, ClipId, MediaId, Project, Rate, Time, TrackKind};
 
 /// Media files kept open at once. Each holds a decoder and a frame cache.
 const MAX_OPEN_SOURCES: usize = 4;
+
+/// How far ahead playback looks for the next cut, to open and position the
+/// incoming clip's media before it is needed, seconds.
+const PREPARE_AHEAD_SECS: f64 = 1.0;
 
 /// One timeline frame, ready to show.
 pub struct Shown {
@@ -24,6 +31,8 @@ pub struct Shown {
     /// Frames decoded to produce it; 0 when it came from a cache.
     pub decoded: u32,
     pub cached: bool,
+    /// The frame starts a clip that was opened and positioned ahead of time.
+    pub prepared: bool,
 }
 
 struct Current {
@@ -43,6 +52,67 @@ pub struct TimelineVideo {
     /// Index of the timeline frame last shown.
     index: Option<i64>,
     black: Arc<VideoFrame>,
+    preparer: Preparer,
+    /// The cut last asked of the preparer.
+    wanted: Option<Cut>,
+}
+
+/// A cut coming up in playback: the timeline frame where `clip` takes over,
+/// and where in its media that frame is. The whole clip is part of it, so an
+/// edit to the clip makes an earlier preparation not match.
+#[derive(Clone, Debug, PartialEq)]
+struct Cut {
+    index: i64,
+    clip: Clip,
+    path: PathBuf,
+    source_time: f64,
+}
+
+/// A thread that opens and positions upcoming clips. Only the latest request
+/// matters: a newer one cancels the one in progress.
+struct Preparer {
+    requests: Sender<Cut>,
+    latest: Arc<AtomicU64>,
+    ready: Arc<Mutex<Option<(Cut, Prepared)>>>,
+}
+
+impl Preparer {
+    fn new() -> Self {
+        let (requests, rx) = mpsc::channel::<Cut>();
+        let latest = Arc::new(AtomicU64::new(0));
+        let ready = Arc::new(Mutex::new(None));
+        let (latest_t, ready_t) = (latest.clone(), ready.clone());
+        std::thread::Builder::new()
+            .name("montague-prepare".into())
+            .spawn(move || {
+                // Ends when the TimelineVideo (and its sender) is dropped.
+                while let Ok(mut cut) = rx.recv() {
+                    while let Ok(newer) = rx.try_recv() {
+                        cut = newer;
+                    }
+                    let mine = latest_t.load(Ordering::Acquire);
+                    let cancelled = || latest_t.load(Ordering::Acquire) != mine;
+                    if let Ok(Some(p)) = Prepared::open(&cut.path, cut.source_time, &cancelled)
+                        && !cancelled()
+                    {
+                        *ready_t.lock().unwrap_or_else(|e| e.into_inner()) = Some((cut, p));
+                    }
+                }
+            })
+            .expect("spawn the clip preparer");
+        Self { requests, latest, ready }
+    }
+
+    fn request(&self, cut: Cut) {
+        self.latest.fetch_add(1, Ordering::AcqRel);
+        let _ = self.requests.send(cut);
+    }
+
+    /// The prepared media for `cut`, if it is ready.
+    fn take(&self, cut: &Cut) -> Option<Prepared> {
+        let mut ready = self.ready.lock().unwrap_or_else(|e| e.into_inner());
+        if ready.as_ref().is_some_and(|(c, _)| c == cut) { ready.take().map(|(_, p)| p) } else { None }
+    }
 }
 
 impl TimelineVideo {
@@ -57,7 +127,9 @@ impl TimelineVideo {
         let rate = project.settings.rate;
         let aspect = f64::from(project.settings.width) / f64::from(project.settings.height);
         let mut sources = HashMap::new();
+        let mut preparer = None;
         if let Some(previous) = previous {
+            preparer = Some(previous.preparer);
             for (id, source) in previous.sources {
                 let same_file = project.media.get(&id).zip(previous.project.media.get(&id)).is_some_and(|(a, b)| a.path == b.path);
                 if same_file {
@@ -73,6 +145,8 @@ impl TimelineVideo {
             current: None,
             index: None,
             black: Arc::new(black_frame(aspect)),
+            preparer: preparer.unwrap_or_else(Preparer::new),
+            wanted: None,
         }
     }
 
@@ -97,23 +171,28 @@ impl TimelineVideo {
             .cloned()
     }
 
+    /// Closes the least recently used media (other than the one on screen)
+    /// when as many are open as allowed.
+    fn make_room(&mut self) {
+        if self.sources.len() < MAX_OPEN_SOURCES {
+            return;
+        }
+        let current = self.current.as_ref().and_then(|c| self.project.clip(c.clip).map(|(_, clip)| clip.media));
+        let oldest = self
+            .sources
+            .iter()
+            .filter(|(id, _)| Some(**id) != current)
+            .min_by_key(|(_, (_, used))| *used)
+            .map(|(id, _)| *id);
+        if let Some(id) = oldest {
+            self.sources.remove(&id);
+        }
+    }
+
     fn source(&mut self, media: MediaId) -> Result<&mut FrameSource, Error> {
         self.tick += 1;
         if !self.sources.contains_key(&media) {
-            if self.sources.len() >= MAX_OPEN_SOURCES {
-                let current = self.current.as_ref().and_then(|c| {
-                    self.project.clip(c.clip).map(|(_, clip)| clip.media)
-                });
-                let oldest = self
-                    .sources
-                    .iter()
-                    .filter(|(id, _)| Some(**id) != current)
-                    .min_by_key(|(_, (_, used))| *used)
-                    .map(|(id, _)| *id);
-                if let Some(id) = oldest {
-                    self.sources.remove(&id);
-                }
-            }
+            self.make_room();
             let path = &self.project.media.get(&media).ok_or(Error::StreamNotFound)?.path;
             let (source, _) = FrameSource::open(path)?;
             self.sources.insert(media, (source, 0));
@@ -143,7 +222,50 @@ impl TimelineVideo {
         if Time::from_frames(index, self.rate) >= self.project.duration() {
             return Ok(None);
         }
-        self.frame_at(index, true, &|| false)
+        let shown = self.frame_at(index, true, &|| false)?;
+        self.prepare_next_cut(index);
+        Ok(shown)
+    }
+
+    /// The first cut within [`PREPARE_AHEAD_SECS`] after timeline frame
+    /// `index` where a different clip comes on screen, if any.
+    fn next_cut(&self, index: i64) -> Option<Cut> {
+        let frame = self.rate.frame();
+        let now = Time::from_frames(index, self.rate);
+        let horizon = now + Time::from_secs_f64(PREPARE_AHEAD_SECS);
+        let on_screen = self.current.as_ref().map(|c| c.clip);
+        // Where the picture can change: any video clip's start or end.
+        let mut edges: Vec<Time> = self
+            .project
+            .tracks
+            .iter()
+            .filter(|t| t.kind == TrackKind::Video)
+            .flat_map(|t| t.clips.iter().flat_map(|c| [c.start, c.end()]))
+            .filter(|&e| e > now && e <= horizon)
+            .collect();
+        edges.sort();
+        edges.dedup();
+        for edge in edges {
+            // The first timeline frame at or after the edge.
+            let at = (edge.0 + frame.0 - 1).div_euclid(frame.0);
+            let t = Time::from_frames(at, self.rate);
+            let Some(clip) = self.top_clip(t) else { continue };
+            if Some(clip.id) == on_screen {
+                continue;
+            }
+            let path = self.project.media.get(&clip.media)?.path.clone();
+            let source_time = (clip.source_in + (t - clip.start)).as_secs_f64();
+            return Some(Cut { index: at, clip, path, source_time });
+        }
+        None
+    }
+
+    fn prepare_next_cut(&mut self, index: i64) {
+        let Some(cut) = self.next_cut(index) else { return };
+        if self.wanted.as_ref() != Some(&cut) {
+            self.preparer.request(cut.clone());
+            self.wanted = Some(cut);
+        }
     }
 
     fn frame_at(&mut self, index: i64, playback: bool, cancelled: &dyn Fn() -> bool) -> Result<Option<Shown>, Error> {
@@ -152,7 +274,7 @@ impl TimelineVideo {
         self.index = Some(index);
         let Some(clip) = self.top_clip(t) else {
             self.current = None;
-            return Ok(Some(Shown { frame: self.black.clone(), time, exact: true, decoded: 0, cached: true }));
+            return Ok(Some(Shown { frame: self.black.clone(), time, exact: true, decoded: 0, cached: true, prepared: false }));
         };
         let source_time = (clip.source_in + (t - clip.start)).as_secs_f64();
 
@@ -179,16 +301,30 @@ impl TimelineVideo {
             }
             let frame = current.frame.clone();
             self.current = Some(current);
-            return Ok(Some(Shown { frame, time, exact: true, decoded: 0, cached: false }));
+            return Ok(Some(Shown { frame, time, exact: true, decoded: 0, cached: false, prepared: false }));
+        }
+
+        // A cut that was prepared ahead: take over its decoder.
+        if playback
+            && let Some(cut) = self.wanted.take_if(|c| c.index == index && c.clip == clip)
+            && let Some(prepared) = self.preparer.take(&cut)
+        {
+            let (source, seek) = FrameSource::prepared(prepared);
+            self.sources.remove(&clip.media);
+            self.make_room();
+            self.tick += 1;
+            self.sources.insert(clip.media, (source, self.tick));
+            self.current = Some(Current { clip: clip.id, frame: seek.frame.clone(), ahead: None, ended: false });
+            return Ok(Some(Shown { frame: seek.frame, time, exact: true, decoded: seek.decoded, cached: false, prepared: true }));
         }
 
         // A new clip (a cut), or a seek: position its media.
         let Some(seek) = self.source(clip.media)?.seek_cancellable(source_time, cancelled)? else {
             self.current = None;
-            return Ok(Some(Shown { frame: self.black.clone(), time, exact: true, decoded: 0, cached: true }));
+            return Ok(Some(Shown { frame: self.black.clone(), time, exact: true, decoded: 0, cached: true, prepared: false }));
         };
         self.current = Some(Current { clip: clip.id, frame: seek.frame.clone(), ahead: None, ended: false });
-        Ok(Some(Shown { frame: seek.frame, time, exact: seek.exact, decoded: seek.decoded, cached: seek.cached }))
+        Ok(Some(Shown { frame: seek.frame, time, exact: seek.exact, decoded: seek.decoded, cached: seek.cached, prepared: false }))
     }
 }
 

@@ -151,6 +151,33 @@ fn playback_shows_the_right_frame_across_cuts_gaps_and_tracks() {
 }
 
 #[test]
+fn cuts_are_prepared_ahead_and_show_the_right_frame() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let f = edited(&make_clip());
+    let project = Arc::new(f.project);
+    let mut video = TimelineVideo::new(project.clone());
+    video.seek(0.0, &|| false).unwrap();
+    let mut index = 0;
+    let mut prepared = Vec::new();
+    while let Some(shown) = video.next(None).unwrap() {
+        index += 1;
+        check_frame(&project, index, &shown.frame, "playback with preparation");
+        if shown.prepared {
+            prepared.push(index);
+        }
+        // Real playback leaves a frame's time between frames; this leaves
+        // the preparer enough of it even on a busy machine.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    // Clips come on screen at frames 12, 18, 30 and 60 (45 is the gap).
+    assert!(prepared.iter().all(|i| [12, 18, 30, 60].contains(i)), "prepared at {prepared:?}");
+    assert!(prepared.len() >= 3, "only {prepared:?} of the four cuts were prepared in time");
+}
+
+#[test]
 fn seeking_anywhere_shows_the_right_frame() {
     if !ffmpeg_available() {
         eprintln!("skipping: ffmpeg not installed");
