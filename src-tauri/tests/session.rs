@@ -471,3 +471,110 @@ fn moving_to_another_track_finds_room_and_checks_the_kind() {
     assert!(matches!(err, SessionError::Edit(EditError::WrongTrackKind { .. })), "{err}");
     assert_eq!(s.project(), &before);
 }
+
+fn media_id(p: &Project, name: &str) -> montague_lib::project::MediaId {
+    p.media.values().find(|m| m.path.to_string_lossy().contains(name)).expect("media").id
+}
+
+#[test]
+fn a_changeset_waits_for_the_user_and_applies_as_one_step() {
+    use montague_lib::project::changeset::Intent;
+    let mut s = Session::default();
+    s.import(&[video("talk", 10.0), music("song", 20.0)]).unwrap();
+    let before = s.project().clone();
+    let talk = media_id(&before, "talk");
+
+    let c = s.open_changeset("Cut the silences", "claude");
+    s.propose(c, "Cut 2–3 s", Intent::CutSource { media: talk, ranges: vec![(2.0, 3.0)] }).unwrap();
+    // The second proposal is in media time, so it needn't know the first
+    // already moved things up.
+    s.propose(c, "Cut 6–8 s", Intent::CutSource { media: talk, ranges: vec![(6.0, 8.0)] }).unwrap();
+    assert_eq!(s.project(), &before, "nothing changes until the user applies it");
+    assert_eq!(s.changesets()[0].proposals.len(), 2);
+    let staged = s.staged(c).unwrap().clone();
+    assert_eq!(track(&staged, TrackKind::Video, 0).clips.iter().map(|c| c.duration.0).sum::<i64>(), secs(7.0).0);
+    // Every track loses the same time, so the music stays in sync.
+    assert_eq!(track(&staged, TrackKind::Audio, 0).clips.iter().map(|c| c.duration.0).sum::<i64>(), secs(17.0).0);
+
+    // Proposing something that doesn't fit is refused.
+    let nowhere = s.propose(c, "Cut 30 s", Intent::CutSource { media: talk, ranges: vec![(30.0, 31.0)] });
+    assert!(matches!(nowhere, Err(SessionError::Nothing(_))), "{nowhere:?}");
+
+    s.apply_changeset(c, None).unwrap();
+    assert_eq!(s.project(), &staged);
+    assert!(s.changesets().is_empty());
+    assert_eq!(s.undo().as_deref(), Some("Cut the silences"));
+    assert_eq!(s.project(), &before);
+}
+
+#[test]
+fn applying_part_of_a_changeset_cuts_the_right_media_time() {
+    use montague_lib::project::changeset::Intent;
+    let mut s = Session::default();
+    s.import(&[video("talk", 10.0)]).unwrap();
+    let talk = media_id(s.project(), "talk");
+    let c = s.open_changeset("Tighten", "claude");
+    s.propose(c, "Cut 2–3 s", Intent::CutSource { media: talk, ranges: vec![(2.0, 3.0)] }).unwrap();
+    let second = s.propose(c, "Cut 6–8 s", Intent::CutSource { media: talk, ranges: vec![(6.0, 8.0)] }).unwrap();
+
+    // The user trims the first second off meanwhile, then applies only the
+    // second proposal: 6–8 s of the media goes, wherever it now sits.
+    let first = clip_ids(s.project(), TrackKind::Video)[0];
+    s.edit(&Edit::Trim { clip: first, edge: Edge::Start, to: 1.0 }).unwrap();
+    s.apply_changeset(c, Some(&[second])).unwrap();
+    let clips = &track(s.project(), TrackKind::Video, 0).clips;
+    let shown: Vec<(f64, f64)> =
+        clips.iter().map(|c| (c.source_in.as_secs_f64(), (c.source_in + c.duration).as_secs_f64())).collect();
+    assert_eq!(shown, vec![(1.0, 6.0), (8.0, 10.0)]);
+    assert_eq!(clips[0].start, secs(1.0));
+    assert_eq!(clips[1].start, clips[0].end());
+}
+
+#[test]
+fn a_proposal_that_no_longer_fits_blocks_the_whole_changeset() {
+    use montague_lib::project::changeset::Intent;
+    let mut s = Session::default();
+    s.import(&[video("a", 4.0), video("b", 4.0)]).unwrap();
+    let [a, b] = clip_ids(s.project(), TrackKind::Video)[..] else { panic!() };
+    let c = s.open_changeset("Rearrange", "claude");
+    s.propose(c, "Delete a", Intent::Edit { edit: Edit::Delete { clips: vec![a], ripple: false } }).unwrap();
+    s.propose(c, "Trim b", Intent::Edit { edit: Edit::Trim { clip: b, edge: Edge::End, to: 7.0 } }).unwrap();
+    let before = s.project().clone();
+
+    // The user deletes b; trimming it can't happen any more.
+    s.edit(&Edit::Delete { clips: vec![b], ripple: false }).unwrap();
+    let after_delete = s.project().clone();
+    let shown = &s.changesets()[0].proposals;
+    assert_eq!((shown[0].conflict.is_some(), shown[1].conflict.is_some()), (false, true), "the UI can show which");
+    let result = s.apply_changeset(c, None);
+    assert!(matches!(&result, Err(SessionError::Conflict { label, .. }) if label == "Trim b"), "{result:?}");
+    assert_eq!(s.project(), &after_delete, "nothing applied");
+    assert_eq!(s.changesets().len(), 1, "still open");
+
+    // Undoing the delete makes it fit again.
+    s.undo();
+    assert!(s.changesets()[0].proposals.iter().all(|p| p.conflict.is_none()));
+    s.redo();
+    s.reject_changeset(c).unwrap();
+    assert!(s.changesets().is_empty());
+    s.undo();
+    assert_eq!(s.project(), &before);
+    assert!(matches!(s.apply_changeset(c, None), Err(SessionError::UnknownChangeset(_))));
+}
+
+#[test]
+fn a_proposal_can_name_a_clip_an_earlier_one_made() {
+    use montague_lib::project::changeset::Intent;
+    let mut s = Session::default();
+    s.import(&[video("talk", 10.0)]).unwrap();
+    let talk = media_id(s.project(), "talk");
+    let c = s.open_changeset("Tighten", "claude");
+    s.propose(c, "Cut 4–5 s", Intent::CutSource { media: talk, ranges: vec![(4.0, 5.0)] }).unwrap();
+    // The cut made a new clip for the part after it; delete that.
+    let tail = track(s.staged(c).unwrap(), TrackKind::Video, 0).clips[1].id;
+    s.propose(c, "Drop the rest", Intent::Edit { edit: Edit::Delete { clips: vec![tail], ripple: false } }).unwrap();
+    let staged = s.staged(c).unwrap().clone();
+    assert_eq!(track(&staged, TrackKind::Video, 0).clips.len(), 1);
+    s.apply_changeset(c, None).unwrap();
+    assert_eq!(s.project(), &staged);
+}

@@ -3,6 +3,7 @@
 //! change is an [`Op`] with an inverse. Independent of Tauri, so it is tested
 //! headless.
 
+pub mod changeset;
 pub mod edit;
 pub mod model;
 pub mod session;

@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use super::changeset::{Changeset, Intent, Proposal, intent_ops};
 use super::edit;
 use super::model::{Clip, ClipId, EditError, History, MediaId, Op, Project, Settings, TrackId, TrackKind, Transaction};
 use super::store::{self, StoreError};
@@ -29,7 +30,7 @@ pub struct Probe {
 }
 
 /// An edit from the UI. Times are timeline seconds and snap to frames.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Edit {
     /// Splits `clips` at `at`, or when none are given, every clip on every
@@ -54,6 +55,9 @@ pub enum SessionError {
     Store(StoreError),
     /// The edit makes sense but has nothing to act on.
     Nothing(&'static str),
+    UnknownChangeset(u64),
+    /// A proposal no longer fits the project, so nothing was applied.
+    Conflict { label: String, error: Box<SessionError> },
 }
 
 impl std::fmt::Display for SessionError {
@@ -62,6 +66,8 @@ impl std::fmt::Display for SessionError {
             SessionError::Edit(e) => e.fmt(f),
             SessionError::Store(e) => e.fmt(f),
             SessionError::Nothing(why) => f.write_str(why),
+            SessionError::UnknownChangeset(id) => write!(f, "no changeset {id}"),
+            SessionError::Conflict { label, error } => write!(f, "\"{label}\" no longer fits the project: {error}"),
         }
     }
 }
@@ -92,6 +98,8 @@ pub struct Snapshot<'a> {
     pub dirty: bool,
     pub undo: Option<&'a str>,
     pub redo: Option<&'a str>,
+    /// Proposed changes waiting for the user.
+    pub changesets: &'a [Changeset],
 }
 
 /// Ops built up against a scratch copy, so later steps of one edit see the
@@ -141,7 +149,7 @@ fn next_track_name(project: &Project, kind: TrackKind) -> String {
 }
 
 /// `secs` on the nearest frame boundary.
-fn snap(secs: f64, rate: Rate) -> Time {
+pub(super) fn snap(secs: f64, rate: Rate) -> Time {
     let frames = (secs.max(0.0) * rate.fps()).round() as i64;
     Time::from_frames(frames, rate)
 }
@@ -195,6 +203,8 @@ pub struct Session {
     undo_states: Vec<u64>,
     redo_states: Vec<u64>,
     saved: Option<u64>,
+    changesets: Vec<Changeset>,
+    next_id: u64,
 }
 
 impl Default for Session {
@@ -216,6 +226,8 @@ impl Session {
             undo_states: Vec::new(),
             redo_states: Vec::new(),
             saved: Some(0),
+            changesets: Vec::new(),
+            next_id: 1,
         }
     }
 
@@ -239,6 +251,7 @@ impl Session {
             dirty: self.dirty(),
             undo: self.history.undo_label(),
             redo: self.history.redo_label(),
+            changesets: &self.changesets,
         }
     }
 
@@ -302,6 +315,7 @@ impl Session {
         self.redo_states.clear();
         self.state = self.next_state;
         self.next_state += 1;
+        self.rebase_changesets();
         Ok(())
     }
 
@@ -310,6 +324,7 @@ impl Session {
         let label = self.history.undo(&mut self.project)?;
         self.redo_states.push(self.state);
         self.state = self.undo_states.pop().expect("one state per undo step");
+        self.rebase_changesets();
         Some(label)
     }
 
@@ -317,6 +332,7 @@ impl Session {
         let label = self.history.redo(&mut self.project)?;
         self.undo_states.push(self.state);
         self.state = self.redo_states.pop().expect("one state per redo step");
+        self.rebase_changesets();
         Some(label)
     }
 
@@ -365,126 +381,211 @@ impl Session {
     }
 
     pub fn edit(&mut self, edit: &Edit) -> Result<(), SessionError> {
-        let (label, ops) = match edit {
-            Edit::Split { at, clips } => ("Split", self.split(*at, clips)?),
-            Edit::Delete { clips, ripple: false } => ("Delete", self.delete(clips)?),
-            Edit::Delete { clips, ripple: true } => ("Ripple Delete", self.ripple_delete(clips)?),
-            Edit::DetachSound { clips } => ("Detach Sound", self.detach_sound(clips)?),
-            Edit::Trim { clip, edge, to } => ("Trim", self.trim(*clip, *edge, *to)?),
-            Edit::Move { clips, by, track } => ("Move", self.move_clips(clips, *by, *track)?),
-        };
+        let (label, ops) = edit_ops(&self.project, edit)?;
         self.commit(label, ops)
     }
 
-    fn split(&self, at: f64, clips: &[ClipId]) -> Result<Vec<Op>, SessionError> {
-        let at = snap(at, self.project.settings.rate);
-        let inside = |c: &Clip| c.start < at && at < c.end();
-        let mut targets: Vec<ClipId> = if clips.is_empty() {
-            self.project.tracks.iter().flat_map(|t| t.clips.iter().filter(|c| inside(c)).map(|c| c.id)).collect()
+    pub fn changesets(&self) -> &[Changeset] {
+        &self.changesets
+    }
+
+    /// Starts a changeset for `author` to propose into.
+    pub fn open_changeset(&mut self, title: &str, author: &str) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.changesets.push(Changeset::new(id, title, author, &self.project, self.state));
+        id
+    }
+
+    fn changeset(&self, id: u64) -> Result<&Changeset, SessionError> {
+        self.changesets.iter().find(|c| c.id == id).ok_or(SessionError::UnknownChangeset(id))
+    }
+
+    /// The project as it would be with changeset `id` applied: what its
+    /// author sees and proposes against. Proposals that no longer fit are
+    /// left out.
+    pub fn staged(&self, id: u64) -> Result<&Project, SessionError> {
+        Ok(&self.changeset(id)?.staged)
+    }
+
+    /// Adds a proposal to changeset `id`, checked against the project with
+    /// the changeset's earlier proposals applied. Returns the proposal's id.
+    pub fn propose(&mut self, id: u64, label: &str, intent: Intent) -> Result<u64, SessionError> {
+        let proposal = self.next_id;
+        let changeset = self.changesets.iter_mut().find(|c| c.id == id).ok_or(SessionError::UnknownChangeset(id))?;
+        changeset.propose(proposal, label, intent)?;
+        self.next_id += 1;
+        Ok(proposal)
+    }
+
+    /// Applies changeset `id` as one undo step, all of it or only the
+    /// proposals in `only`, and closes it. If a chosen proposal no longer
+    /// fits the project, nothing is applied and the changeset stays open.
+    /// Proposals with nothing left to do (say, the user already cut that
+    /// part) are skipped.
+    pub fn apply_changeset(&mut self, id: u64, only: Option<&[u64]>) -> Result<(), SessionError> {
+        let changeset = self.changeset(id)?;
+        let chosen = |p: &&Proposal| only.is_none_or(|only| only.contains(&p.id));
+        if let Some(p) = changeset.proposals.iter().filter(chosen).find(|p| p.conflict.is_some()) {
+            let error = SessionError::Nothing("it no longer fits the project");
+            return Err(SessionError::Conflict { label: p.label.clone(), error: Box::new(error) });
+        }
+        let ops = if only.is_none() {
+            // Exactly what the author saw, new clip ids included.
+            changeset.proposals.iter().flat_map(|p| p.ops.iter().cloned()).collect()
         } else {
-            clips.iter().copied().filter(|&id| self.project.clip(id).is_some_and(|(_, c)| inside(c))).collect()
-        };
-        targets.sort();
-        targets.dedup();
-        if targets.is_empty() {
-            return Err(SessionError::Nothing("no clip to split at the playhead"));
-        }
-        let mut draft = Draft::new(&self.project);
-        for id in targets {
-            let ops = edit::split(&draft.project, id, at)?;
-            draft.apply(ops)?;
-        }
-        Ok(draft.ops)
-    }
-
-    fn trim(&self, clip: ClipId, edge: edit::Edge, to: f64) -> Result<Vec<Op>, SessionError> {
-        let rate = self.project.settings.rate;
-        let op = edit::trim(&self.project, clip, edge, snap(to, rate), rate.frame())?;
-        Ok(vec![op.ok_or(SessionError::Nothing("the clip can't be trimmed further"))?])
-    }
-
-    fn move_clips(&self, clips: &[ClipId], by: f64, track: Option<TrackId>) -> Result<Vec<Op>, SessionError> {
-        let found: Vec<(TrackId, Time)> =
-            clips.iter().filter_map(|&id| self.project.clip(id)).map(|(t, c)| (t.id, c.start)).collect();
-        let Some(&(first_track, first)) = found.iter().min_by_key(|(_, start)| *start) else {
-            return Err(SessionError::Nothing("nothing selected to move"));
-        };
-        if track.is_some() && found.iter().any(|(t, _)| *t != first_track) {
-            return Err(SessionError::Nothing("move clips from one track at a time to change track"));
-        }
-        // Land the earliest clip on a frame; the others keep their spacing.
-        let rate = self.project.settings.rate;
-        let by = snap(first.as_secs_f64() + by, rate) - first;
-        let ops = edit::move_clips(&self.project, clips, by, track)?;
-        if ops.is_empty() {
-            return Err(SessionError::Nothing("the clips can't move there"));
-        }
-        Ok(ops)
-    }
-
-    fn delete(&self, clips: &[ClipId]) -> Result<Vec<Op>, SessionError> {
-        let mut draft = Draft::new(&self.project);
-        for &id in clips {
-            if draft.project.clip(id).is_some() {
-                draft.apply([Op::RemoveClip { id }])?;
-            }
-        }
-        if draft.ops.is_empty() {
-            return Err(SessionError::Nothing("nothing selected to delete"));
-        }
-        Ok(draft.ops)
-    }
-
-    fn ripple_delete(&self, clips: &[ClipId]) -> Result<Vec<Op>, SessionError> {
-        let mut ranges: Vec<(Time, Time)> =
-            clips.iter().filter_map(|&id| self.project.clip(id)).map(|(_, c)| (c.start, c.end())).collect();
-        if ranges.is_empty() {
-            return Err(SessionError::Nothing("nothing selected to delete"));
-        }
-        // Merge overlapping or touching ranges, then remove the latest first
-        // so earlier ranges keep their times.
-        ranges.sort();
-        let mut merged: Vec<(Time, Time)> = Vec::new();
-        for (s, e) in ranges {
-            match merged.last_mut() {
-                Some(last) if s <= last.1 => last.1 = last.1.max(e),
-                _ => merged.push((s, e)),
-            }
-        }
-        let mut draft = Draft::new(&self.project);
-        for &(s, e) in merged.iter().rev() {
-            let ops = edit::ripple_delete(&draft.project, s, e)?;
-            draft.apply(ops)?;
-        }
-        Ok(draft.ops)
-    }
-
-    fn detach_sound(&self, clips: &[ClipId]) -> Result<Vec<Op>, SessionError> {
-        let mut draft = Draft::new(&self.project);
-        for &id in clips {
-            let Some((track, clip)) = draft.project.clip(id) else { continue };
-            let has_audio = draft.project.media.get(&clip.media).is_some_and(|m| m.has_audio);
-            if track.kind != TrackKind::Video || !clip.sound || !has_audio {
-                continue;
-            }
-            let (start, end) = (clip.start, clip.end());
-            let free = draft.project.tracks.iter().find(|t| {
-                t.kind == TrackKind::Audio && t.clips.iter().all(|c| c.end() <= start || c.start >= end)
-            });
-            let target = match free {
-                Some(t) => t.id,
-                None => {
-                    let name = next_track_name(&draft.project, TrackKind::Audio);
-                    let index = draft.project.tracks.len();
-                    draft.add_track(TrackKind::Audio, name, index)?
+            // Worked out again without the proposals left out.
+            let mut draft = Draft::new(&self.project);
+            for p in changeset.proposals.iter().filter(chosen) {
+                let conflict = |error: SessionError| SessionError::Conflict { label: p.label.clone(), error: Box::new(error) };
+                match intent_ops(&draft.project, &p.intent) {
+                    Ok(ops) => draft.apply(ops).map_err(|e| conflict(e.into()))?,
+                    Err(SessionError::Nothing(_)) => {}
+                    Err(e) => return Err(conflict(e)),
                 }
-            };
-            let ops = edit::detach_sound(&draft.project, id, target)?;
-            draft.apply(ops)?;
-        }
-        if draft.ops.is_empty() {
-            return Err(SessionError::Nothing("no selected video clip has sound to detach"));
-        }
-        Ok(draft.ops)
+            }
+            draft.ops
+        };
+        let title = changeset.title.clone();
+        self.changesets.retain(|c| c.id != id);
+        self.commit(&title, ops)
     }
+
+    /// Brings the changesets up to date with the project after it changed.
+    fn rebase_changesets(&mut self) {
+        for c in &mut self.changesets {
+            c.rebase(&self.project, self.state);
+        }
+    }
+
+    /// Drops changeset `id` without applying any of it.
+    pub fn reject_changeset(&mut self, id: u64) -> Result<(), SessionError> {
+        self.changeset(id)?;
+        self.changesets.retain(|c| c.id != id);
+        Ok(())
+    }
+}
+
+/// The ops for `edit` on `project`, and its undo label.
+pub(super) fn edit_ops(project: &Project, edit: &Edit) -> Result<(&'static str, Vec<Op>), SessionError> {
+    Ok(match edit {
+        Edit::Split { at, clips } => ("Split", split(project, *at, clips)?),
+        Edit::Delete { clips, ripple: false } => ("Delete", delete(project, clips)?),
+        Edit::Delete { clips, ripple: true } => ("Ripple Delete", ripple_delete(project, clips)?),
+        Edit::DetachSound { clips } => ("Detach Sound", detach_sound(project, clips)?),
+        Edit::Trim { clip, edge, to } => ("Trim", trim(project, *clip, *edge, *to)?),
+        Edit::Move { clips, by, track } => ("Move", move_clips(project, clips, *by, *track)?),
+    })
+}
+
+fn split(project: &Project, at: f64, clips: &[ClipId]) -> Result<Vec<Op>, SessionError> {
+    let at = snap(at, project.settings.rate);
+    let inside = |c: &Clip| c.start < at && at < c.end();
+    let mut targets: Vec<ClipId> = if clips.is_empty() {
+        project.tracks.iter().flat_map(|t| t.clips.iter().filter(|c| inside(c)).map(|c| c.id)).collect()
+    } else {
+        clips.iter().copied().filter(|&id| project.clip(id).is_some_and(|(_, c)| inside(c))).collect()
+    };
+    targets.sort();
+    targets.dedup();
+    if targets.is_empty() {
+        return Err(SessionError::Nothing("no clip to split at the playhead"));
+    }
+    let mut draft = Draft::new(project);
+    for id in targets {
+        let ops = edit::split(&draft.project, id, at)?;
+        draft.apply(ops)?;
+    }
+    Ok(draft.ops)
+}
+
+fn trim(project: &Project, clip: ClipId, edge: edit::Edge, to: f64) -> Result<Vec<Op>, SessionError> {
+    let rate = project.settings.rate;
+    let op = edit::trim(project, clip, edge, snap(to, rate), rate.frame())?;
+    Ok(vec![op.ok_or(SessionError::Nothing("the clip can't be trimmed further"))?])
+}
+
+fn move_clips(project: &Project, clips: &[ClipId], by: f64, track: Option<TrackId>) -> Result<Vec<Op>, SessionError> {
+    let found: Vec<(TrackId, Time)> =
+        clips.iter().filter_map(|&id| project.clip(id)).map(|(t, c)| (t.id, c.start)).collect();
+    let Some(&(first_track, first)) = found.iter().min_by_key(|(_, start)| *start) else {
+        return Err(SessionError::Nothing("nothing selected to move"));
+    };
+    if track.is_some() && found.iter().any(|(t, _)| *t != first_track) {
+        return Err(SessionError::Nothing("move clips from one track at a time to change track"));
+    }
+    // Land the earliest clip on a frame; the others keep their spacing.
+    let rate = project.settings.rate;
+    let by = snap(first.as_secs_f64() + by, rate) - first;
+    let ops = edit::move_clips(project, clips, by, track)?;
+    if ops.is_empty() {
+        return Err(SessionError::Nothing("the clips can't move there"));
+    }
+    Ok(ops)
+}
+
+fn delete(project: &Project, clips: &[ClipId]) -> Result<Vec<Op>, SessionError> {
+    let mut draft = Draft::new(project);
+    for &id in clips {
+        if draft.project.clip(id).is_some() {
+            draft.apply([Op::RemoveClip { id }])?;
+        }
+    }
+    if draft.ops.is_empty() {
+        return Err(SessionError::Nothing("nothing selected to delete"));
+    }
+    Ok(draft.ops)
+}
+
+fn ripple_delete(project: &Project, clips: &[ClipId]) -> Result<Vec<Op>, SessionError> {
+    let mut ranges: Vec<(Time, Time)> =
+        clips.iter().filter_map(|&id| project.clip(id)).map(|(_, c)| (c.start, c.end())).collect();
+    if ranges.is_empty() {
+        return Err(SessionError::Nothing("nothing selected to delete"));
+    }
+    // Merge overlapping or touching ranges, then remove the latest first
+    // so earlier ranges keep their times.
+    ranges.sort();
+    let mut merged: Vec<(Time, Time)> = Vec::new();
+    for (s, e) in ranges {
+        match merged.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => merged.push((s, e)),
+        }
+    }
+    let mut draft = Draft::new(project);
+    for &(s, e) in merged.iter().rev() {
+        let ops = edit::ripple_delete(&draft.project, s, e)?;
+        draft.apply(ops)?;
+    }
+    Ok(draft.ops)
+}
+
+fn detach_sound(project: &Project, clips: &[ClipId]) -> Result<Vec<Op>, SessionError> {
+    let mut draft = Draft::new(project);
+    for &id in clips {
+        let Some((track, clip)) = draft.project.clip(id) else { continue };
+        let has_audio = draft.project.media.get(&clip.media).is_some_and(|m| m.has_audio);
+        if track.kind != TrackKind::Video || !clip.sound || !has_audio {
+            continue;
+        }
+        let (start, end) = (clip.start, clip.end());
+        let free = draft.project.tracks.iter().find(|t| {
+            t.kind == TrackKind::Audio && t.clips.iter().all(|c| c.end() <= start || c.start >= end)
+        });
+        let target = match free {
+            Some(t) => t.id,
+            None => {
+                let name = next_track_name(&draft.project, TrackKind::Audio);
+                let index = draft.project.tracks.len();
+                draft.add_track(TrackKind::Audio, name, index)?
+            }
+        };
+        let ops = edit::detach_sound(&draft.project, id, target)?;
+        draft.apply(ops)?;
+    }
+    if draft.ops.is_empty() {
+        return Err(SessionError::Nothing("no selected video clip has sound to detach"));
+    }
+    Ok(draft.ops)
 }

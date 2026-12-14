@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::model::{Clip, ClipId, EditError, Media, MediaId, Op, Project, Track, TrackId, TrackKind};
 use super::time::Time;
@@ -119,7 +119,7 @@ pub fn detach_sound(project: &Project, clip: ClipId, audio_track: TrackId) -> Re
 }
 
 /// Which end of a clip a trim moves.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Edge {
     Start,

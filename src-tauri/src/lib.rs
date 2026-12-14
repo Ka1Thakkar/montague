@@ -1,4 +1,5 @@
 pub mod export;
+pub mod index;
 pub mod preview;
 pub mod project;
 pub mod proxy;
