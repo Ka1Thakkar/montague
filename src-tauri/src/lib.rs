@@ -1,5 +1,8 @@
+pub mod adapter;
+mod agents;
 pub mod export;
 pub mod index;
+pub mod mcp;
 pub mod preview;
 pub mod project;
 pub mod proxy;
@@ -15,6 +18,7 @@ pub fn run() {
         .setup(|app| {
             preview::setup(app.handle())?;
             workspace::setup(app.handle())?;
+            agents::setup(app.handle())?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -36,6 +40,12 @@ pub fn run() {
             workspace::export_cancel,
             workspace::proxy_statuses,
             workspace::proxy_set_enabled,
+            agents::agent_connection,
+            agents::changeset_apply,
+            agents::changeset_reject,
+            agents::agent_start,
+            agents::agent_stop,
+            agents::agent_new_conversation,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -33,6 +33,12 @@ bytemuck = { version = "1.25.2", features = ["derive"] }
 ffmpeg-next = { version = "9.1", default-features = false, features = ["codec", "format", "software-scaling", "software-resampling"] }
 tauri-plugin-dialog = "2.9.0"
 cpal = "0.18.2"
+rmcp = { version = "3.13", default-features = false, features = ["base64", "macros", "server", "transport-streamable-http-server"] }
+hyper = { version = "1", features = ["server", "http1"] }
+http = "1"
+http-body-util = "0.1"
+tokio = { version = "1", features = ["net", "rt", "macros", "sync"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "http1"] }
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

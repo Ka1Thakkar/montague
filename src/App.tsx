@@ -7,6 +7,7 @@ import { ask, open, save } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { duration as projectDuration, fps as rateFps, projectName, Snapshot, type Edit } from "./project";
 import { Timeline } from "./Timeline";
+import { AgentPanel } from "./AgentPanel";
 import "./App.css";
 
 type Position = { time: number; playing: boolean };
@@ -37,6 +38,16 @@ const PROXIES_KEY = "montague.proxies";
 function loadProxiesEnabled(): boolean {
   try {
     return localStorage.getItem(PROXIES_KEY) !== "off";
+  } catch {
+    return true;
+  }
+}
+
+const AGENT_KEY = "montague.agentPanel";
+
+function loadAgentShown(): boolean {
+  try {
+    return localStorage.getItem(AGENT_KEY) !== "off";
   } catch {
     return true;
   }
@@ -99,6 +110,16 @@ function App() {
   /// Proxy status by media file path, and whether the preview uses them.
   const [proxies, setProxies] = useState<Record<string, ProxyStatus>>({});
   const [useProxies, setUseProxies] = useState(loadProxiesEnabled);
+  const [agentShown, setAgentShown] = useState(loadAgentShown);
+  const changesets = snapshot?.changesets ?? [];
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(AGENT_KEY, agentShown ? "on" : "off");
+    } catch {
+      // Not saved; the panel still toggles.
+    }
+  }, [agentShown]);
 
   const project = snapshot?.project;
   const fps = project ? rateFps(project.settings.rate) : 30;
@@ -520,6 +541,14 @@ function App() {
         >
           Proxies{proxyFailures.length ? " ⚠" : ""}
         </button>
+        <button
+          onClick={() => setAgentShown((a) => !a)}
+          aria-pressed={agentShown}
+          className={agentShown ? "on" : undefined}
+          title="Show or hide the agent panel"
+        >
+          Agent{!agentShown && changesets.length ? ` · ${changesets.length}` : ""}
+        </button>
         {exporting !== null && (
           <span className="exporting">
             <span className="meta">Exporting {Math.floor(exporting * 100)}%</span>
@@ -540,35 +569,38 @@ function App() {
         )}
       </header>
 
-      {/* Transparent: the wgpu view below the webview shows through here. */}
-      <div className="preview-hole" ref={holeRef}>
-        {snapshot && !hasClips && (
-          <div className="empty">
-            <p>Drop video or audio here, or import it.</p>
-            <p className="hint">
-              Space play/pause · ←/→ frame · Shift+←/→ second · S split · ⌫ delete · Shift+⌫ ripple
-              delete · I/O mark range · ⌘L loop · M mute
-            </p>
-          </div>
-        )}
-        {exported && (
-          <div className="notice">
-            <span>
-              Exported {exported.width}×{exported.height} to {exported.path.split(/[\\/]/).pop()}
-            </span>
-            <button onClick={() => revealItemInDir(exported.path).catch(fail)}>
-              {navigator.userAgent.includes("Mac") ? "Show in Finder" : "Show in Folder"}
-            </button>
-            <button onClick={() => setExported(null)} aria-label="Dismiss">
-              ×
-            </button>
-          </div>
-        )}
-        {error && (
-          <div className="error" onClick={() => setError(null)}>
-            {error}
-          </div>
-        )}
+      <div className="stage">
+        {/* Transparent: the wgpu view below the webview shows through here. */}
+        <div className="preview-hole" ref={holeRef}>
+          {snapshot && !hasClips && (
+            <div className="empty">
+              <p>Drop video or audio here, or import it.</p>
+              <p className="hint">
+                Space play/pause · ←/→ frame · Shift+←/→ second · S split · ⌫ delete · Shift+⌫ ripple
+                delete · I/O mark range · ⌘L loop · M mute
+              </p>
+            </div>
+          )}
+          {exported && (
+            <div className="notice">
+              <span>
+                Exported {exported.width}×{exported.height} to {exported.path.split(/[\\/]/).pop()}
+              </span>
+              <button onClick={() => revealItemInDir(exported.path).catch(fail)}>
+                {navigator.userAgent.includes("Mac") ? "Show in Finder" : "Show in Folder"}
+              </button>
+              <button onClick={() => setExported(null)} aria-label="Dismiss">
+                ×
+              </button>
+            </div>
+          )}
+          {error && (
+            <div className="error" onClick={() => setError(null)}>
+              {error}
+            </div>
+          )}
+        </div>
+        {agentShown && <AgentPanel changesets={changesets} onError={fail} />}
       </div>
 
       <div className="bar controls">

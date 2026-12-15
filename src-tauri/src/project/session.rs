@@ -458,6 +458,12 @@ impl Session {
         }
     }
 
+    pub fn rename_changeset(&mut self, id: u64, title: &str) -> Result<(), SessionError> {
+        let changeset = self.changesets.iter_mut().find(|c| c.id == id).ok_or(SessionError::UnknownChangeset(id))?;
+        changeset.title = title.into();
+        Ok(())
+    }
+
     /// Drops changeset `id` without applying any of it.
     pub fn reject_changeset(&mut self, id: u64) -> Result<(), SessionError> {
         self.changeset(id)?;

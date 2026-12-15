@@ -39,7 +39,22 @@ export type Snapshot = {
   dirty: boolean;
   undo: string | null;
   redo: string | null;
+  /// Changes agents have proposed, waiting for the user.
+  changesets: Changeset[];
 };
+
+/// What a proposal does (see `Intent` in changeset.rs).
+export type Intent =
+  | { kind: "cutSource"; media: number; ranges: [number, number][] }
+  | { kind: "edit"; edit: Edit };
+export type Proposal = {
+  id: number;
+  label: string;
+  intent: Intent;
+  /// Why it no longer fits the project, if it doesn't.
+  conflict: string | null;
+};
+export type Changeset = { id: number; title: string; author: string; proposals: Proposal[] };
 
 /// An edit the UI asks the backend for (see `Edit` in session.rs). Times are
 /// timeline seconds; the backend snaps them to frames.

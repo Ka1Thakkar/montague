@@ -20,8 +20,8 @@ use crate::proxy::{self, Proxies};
 pub struct Workspace(Mutex<Inner>);
 
 #[derive(Default)]
-struct Inner {
-    session: Session,
+pub(crate) struct Inner {
+    pub(crate) session: Session,
     /// Counts snapshots sent, so the UI can tell a newer one from an older.
     seq: u64,
 }
@@ -35,7 +35,7 @@ struct Published<'a> {
 }
 
 impl Workspace {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         // A panic mid-edit can't leave the session half-changed (ops are all
         // or nothing), so carry on with it.
         self.0.lock().unwrap_or_else(|e| e.into_inner())
@@ -46,7 +46,7 @@ impl Inner {
     /// Tells the UI (and, when the project changed, the player) about the
     /// session's current state. Called with the session locked, so they hear
     /// about changes in order.
-    fn publish(&mut self, app: &AppHandle, project_changed: bool) -> Result<(), String> {
+    pub(crate) fn publish(&mut self, app: &AppHandle, project_changed: bool) -> Result<(), String> {
         self.seq += 1;
         let published = Published { seq: self.seq, snapshot: self.session.snapshot() };
         app.emit("project://changed", published).map_err(|e| e.to_string())?;
