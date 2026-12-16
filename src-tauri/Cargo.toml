@@ -57,3 +57,7 @@ objc2-app-kit = { version = "0.3.2", features = ["NSView", "NSResponder", "NSWin
 objc2-foundation = { version = "0.3.2", features = ["NSGeometry"] }
 # Transcribe on the GPU on Macs.
 whisper-rs = { version = "0.16", features = ["metal"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The preview's drawing area under the webview. The version Tauri uses.
+gtk = "0.19"

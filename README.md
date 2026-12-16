@@ -32,8 +32,9 @@ Montague supplies the editor, the tools, and the taste.
 
 ## Status
 
-Milestone 0 preview spike: macOS video preview using FFmpeg decoding and a
-native wgpu surface beneath the Tauri webview. Frames stay in Rust; the UI
+Video preview on macOS and Linux using FFmpeg decoding and wgpu, shown
+beneath the Tauri webview: on macOS a native surface, on Linux a GTK drawing
+area that the renderer draws into offscreen. Frames stay in Rust; the UI
 receives playback state and timing statistics. Includes open/drop, play/pause,
 scrubbing, and frame stepping. Audio plays through the default output device
 and drives playback timing, with short audio snippets while scrubbing and a
@@ -94,7 +95,9 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 Decoder integration tests generate temporary footage with the FFmpeg CLI and
 skip when it is unavailable. The transcription test also needs macOS's `say`
 and a whisper.cpp model: set `MONTAGUE_WHISPER_MODEL` to a GGML file (the tiny
-one is enough), or it is skipped. To benchmark decoding and seeking without a window:
+one is enough), or it is skipped. The renderer tests need a GPU, or a software
+one such as Mesa's lavapipe on Linux. The Linux drawing-area test needs a
+display (`xvfb-run` will do) and is skipped without one. To benchmark decoding and seeking without a window:
 
 ```sh
 cargo run --release --manifest-path src-tauri/Cargo.toml --bin preview-bench -- /path/to/clip.mp4

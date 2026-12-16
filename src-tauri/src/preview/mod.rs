@@ -1,12 +1,14 @@
-//! Milestone 0 preview spike: decode with FFmpeg, draw with wgpu into a native
-//! view layered beneath the transparent webview.
+//! The preview: decode with FFmpeg, draw with wgpu, and show the picture
+//! beneath the transparent webview, through a hole the UI leaves for it.
+//! On macOS that is a native view under the webview (`macos.rs`); on Linux, a
+//! GTK drawing area under it (`linux.rs`).
 //!
 //! Threads:
-//! - main: owns the `NSView` (AppKit is main-thread-only).
+//! - main: owns the native view (AppKit and GTK are main-thread-only).
 //! - player: demux, decode, playback clock. Sends frames to the renderer.
 //! - audio: decodes the audio track and owns the output device stream; its
 //!   playback position is the clock video follows.
-//! - render: owns the wgpu device and surface; draws the latest frame.
+//! - render: owns the wgpu device; draws the latest frame.
 
 pub mod audio;
 pub mod decode;
@@ -14,8 +16,10 @@ pub mod frames;
 pub mod timeline_audio;
 pub mod timeline_video;
 mod player;
-mod renderer;
+pub mod renderer;
 
+#[cfg(target_os = "linux")]
+pub mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 
@@ -157,22 +161,42 @@ pub fn setup(app: &AppHandle) -> Result<(), String> {
                 };
                 // SAFETY: the view outlives the surface; it is kept for the
                 // lifetime of the app in a main-thread thread-local.
-                let surface = match unsafe { instance.create_surface_unsafe(target) } {
+                let output = renderer::Output::Surface(match unsafe { instance.create_surface_unsafe(target) } {
                     Ok(s) => s,
                     Err(e) => return eprintln!("[preview] surface: {e}"),
-                };
+                });
                 native.install();
                 std::thread::Builder::new()
                     .name("preview-render".into())
-                    .spawn(move || renderer::run(instance, surface, render_rx, slot, render_app))
+                    .spawn(move || renderer::run(instance, output, render_rx, slot, render_app))
                     .expect("spawn render thread");
             })
             .map_err(|e| e.to_string())?;
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::prelude::Cast;
+
+        let window = app.get_webview_window("main").ok_or("no main window")?;
+        window
+            .with_webview(|webview| {
+                if let Err(e) = linux::install(webview.inner().upcast(), "main") {
+                    eprintln!("[preview] drawing area: {e}");
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let output = renderer::Output::Offscreen(Box::new(linux::show));
+        let render_app = app.clone();
+        std::thread::Builder::new()
+            .name("preview-render".into())
+            .spawn(move || renderer::run(instance, output, render_rx, slot, render_app))
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (render_rx, slot);
-        eprintln!("[preview] the preview spike only supports macOS so far");
+        eprintln!("[preview] the preview only supports macOS and Linux");
     }
     Ok(())
 }
@@ -203,7 +227,22 @@ pub fn host_in(app: &AppHandle, label: &str) -> Result<(), String> {
             })
             .map_err(|e| e.to_string())?;
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::prelude::Cast;
+
+        let window = app.get_webview_window(&label).ok_or_else(|| format!("no window {label}"))?;
+        window
+            .with_webview(move |webview| match linux::install(webview.inner().upcast(), &label) {
+                Ok(()) => {
+                    linux::host(&label);
+                    announce(label);
+                }
+                Err(e) => eprintln!("[preview] couldn't move the picture: {e}"),
+            })
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     announce(label);
     Ok(())
 }
@@ -300,7 +339,7 @@ pub fn preview_set_rect(
     if *preview.host.lock().unwrap() != window.label() {
         return Ok(());
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let (app, label) = (window.app_handle().clone(), window.label().to_string());
         window
@@ -308,12 +347,15 @@ pub fn preview_set_rect(
                 // Checked again here, where moves happen: a rect sent just
                 // before the picture moved belongs to the old window.
                 if *app.state::<Preview>().host.lock().unwrap() == label {
+                    #[cfg(target_os = "macos")]
                     macos::NativeView::with(|v| v.set_rect(x, y, width, height));
+                    #[cfg(target_os = "linux")]
+                    linux::set_rect(x, y, width, height);
                 }
             })
             .map_err(|e| e.to_string())?;
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let _ = (x, y);
 
     let msg = RenderMsg::Resize {

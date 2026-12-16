@@ -1,8 +1,9 @@
-//! Render thread: owns the wgpu device and surface, uploads YUV planes as three
-//! R8 textures and draws them with a YUV→RGB shader.
+//! Render thread: owns the wgpu device, uploads YUV planes as three R8
+//! textures and draws them with a YUV→RGB shader.
 //!
-//! Only macOS makes a surface for it so far; the Linux preview comes later.
-#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+//! On macOS it draws into a surface on the native view under the webview. On
+//! Linux it draws offscreen and hands each picture to a GTK widget under the
+//! webview (see `linux.rs`), which works the same on X11 and Wayland.
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
@@ -20,6 +21,35 @@ struct Params {
     full_range: u32,
 }
 
+/// A drawn picture: BGRA, 8 bits a channel, rows `width * 4` bytes apart.
+/// That is Cairo's `ARGB32` on little-endian machines.
+pub struct Image {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+}
+
+/// Where the renderer's pictures go.
+pub enum Output {
+    /// A surface on a native view: presented directly.
+    Surface(wgpu::Surface<'static>),
+    /// Drawn offscreen, read back and handed to this function.
+    Offscreen(Box<dyn FnMut(Image) + Send>),
+}
+
+enum Target {
+    Surface { surface: wgpu::Surface<'static>, config: wgpu::SurfaceConfiguration },
+    Offscreen {
+        sink: Box<dyn FnMut(Image) + Send>,
+        /// The texture drawn into and the buffer it is copied to, for the
+        /// current size.
+        texture: Option<(wgpu::Texture, wgpu::Buffer)>,
+    },
+}
+
+/// Offscreen pictures are BGRA so they need no swizzle on the way to Cairo.
+const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
+
 struct Planes {
     size: (u32, u32),
     textures: [wgpu::Texture; 3],
@@ -27,17 +57,19 @@ struct Planes {
 }
 
 pub struct Renderer {
-    surface: wgpu::Surface<'static>,
+    target: Target,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    config: wgpu::SurfaceConfiguration,
+    /// The size drawn at, in pixels.
+    size: (u32, u32),
+    backend: wgpu::Backend,
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     params: wgpu::Buffer,
     planes: Option<Planes>,
     frame: Option<Arc<VideoFrame>>,
-    /// The surface can't be drawn to until the UI has sent its first size.
+    /// Nothing can be drawn until the UI has sent its first size.
     configured: bool,
 }
 
@@ -53,14 +85,24 @@ struct Stats {
 }
 
 impl Renderer {
-    pub fn new(instance: wgpu::Instance, surface: wgpu::Surface<'static>) -> Result<Self, String> {
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-            ..Default::default()
-        }))
-        .map_err(|e| format!("no GPU adapter: {e}"))?;
+    pub fn new(instance: wgpu::Instance, output: Output) -> Result<Self, String> {
+        let surface = match &output {
+            Output::Surface(surface) => Some(surface),
+            Output::Offscreen(_) => None,
+        };
+        let request = |force_fallback_adapter| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: surface,
+                force_fallback_adapter,
+                ..Default::default()
+            }))
+        };
+        // A software adapter (such as Mesa's lavapipe) is slow but better
+        // than no picture, so it is the fallback.
+        let adapter = request(false)
+            .or_else(|_| request(true))
+            .map_err(|e| format!("no GPU adapter: {e}"))?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("montague-preview"),
             required_limits: adapter.limits(),
@@ -70,23 +112,29 @@ impl Renderer {
 
         // Video samples are already gamma-encoded, so draw into a non-sRGB
         // target and pass values through unchanged.
-        let caps = surface.get_capabilities(&adapter);
-        let format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|f| !f.has_srgb_suffix())
-            .unwrap_or(caps.formats[0]);
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
-            width: 1,
-            height: 1,
-            present_mode: wgpu::PresentMode::Fifo,
-            desired_maximum_frame_latency: 2,
-            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
-            view_formats: vec![],
-            color_space: wgpu::SurfaceColorSpace::Auto,
+        let (target, format) = match output {
+            Output::Surface(surface) => {
+                let caps = surface.get_capabilities(&adapter);
+                let format = caps
+                    .formats
+                    .iter()
+                    .copied()
+                    .find(|f| !f.has_srgb_suffix())
+                    .unwrap_or(caps.formats[0]);
+                let config = wgpu::SurfaceConfiguration {
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    format,
+                    width: 1,
+                    height: 1,
+                    present_mode: wgpu::PresentMode::Fifo,
+                    desired_maximum_frame_latency: 2,
+                    alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+                    view_formats: vec![],
+                    color_space: wgpu::SurfaceColorSpace::Auto,
+                };
+                (Target::Surface { surface, config }, format)
+            }
+            Output::Offscreen(sink) => (Target::Offscreen { sink, texture: None }, OFFSCREEN_FORMAT),
         };
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -174,10 +222,11 @@ impl Renderer {
         });
 
         Ok(Self {
-            surface,
+            target,
             device,
             queue,
-            config,
+            size: (1, 1),
+            backend: adapter.get_info().backend,
             pipeline,
             layout,
             sampler,
@@ -188,13 +237,40 @@ impl Renderer {
         })
     }
 
-    fn resize(&mut self, width: u32, height: u32) {
-        let (width, height) = (width.max(1), height.max(1));
-        if !self.configured || (width, height) != (self.config.width, self.config.height) {
-            self.config.width = width;
-            self.config.height = height;
-            self.surface.configure(&self.device, &self.config);
-            self.configured = true;
+    pub fn resize(&mut self, width: u32, height: u32) {
+        let max = self.device.limits().max_texture_dimension_2d;
+        let (width, height) = (width.clamp(1, max), height.clamp(1, max));
+        if self.configured && (width, height) == self.size {
+            return;
+        }
+        self.size = (width, height);
+        self.configured = true;
+        match &mut self.target {
+            Target::Surface { surface, config } => {
+                config.width = width;
+                config.height = height;
+                surface.configure(&self.device, config);
+            }
+            Target::Offscreen { texture, .. } => {
+                let drawn = self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("offscreen"),
+                    size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: OFFSCREEN_FORMAT,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                });
+                let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("readback"),
+                    size: padded_row(width) as u64 * height as u64,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                *texture = Some((drawn, readback));
+            }
         }
     }
 
@@ -259,29 +335,23 @@ impl Renderer {
         Ok(())
     }
 
-    /// Draws the current frame (or black). Returns whether a frame was presented.
-    fn draw(&mut self) -> bool {
-        if !self.configured {
-            return false;
-        }
-        let surface_texture = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(&self.device, &self.config);
-                return false;
-            }
-            _ => return false,
-        };
-        let view = surface_texture.texture.create_view(&Default::default());
+    /// Shows `frame` from the next draw on. Uploads it first.
+    pub fn show(&mut self, frame: Arc<VideoFrame>) -> Result<(), String> {
+        self.upload(&frame)?;
+        self.frame = Some(frame);
+        Ok(())
+    }
 
+    /// Records drawing the current frame (or black) into `view`.
+    fn encode(&self, view: &wgpu::TextureView) -> wgpu::CommandEncoder {
         if let Some(frame) = &self.frame {
-            // Letterbox: fit the display aspect inside the surface.
+            // Letterbox: fit the display aspect inside the target.
             let video_aspect = frame.display_aspect;
-            let surface_aspect = self.config.width as f64 / self.config.height as f64;
-            let scale = if video_aspect > surface_aspect {
-                [1.0, (surface_aspect / video_aspect) as f32]
+            let target_aspect = self.size.0 as f64 / self.size.1 as f64;
+            let scale = if video_aspect > target_aspect {
+                [1.0, (target_aspect / video_aspect) as f32]
             } else {
-                [(video_aspect / surface_aspect) as f32, 1.0]
+                [(video_aspect / target_aspect) as f32, 1.0]
             };
             let params = Params { scale, matrix: frame.matrix, full_range: frame.full_range as u32 };
             self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
@@ -292,7 +362,7 @@ impl Renderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("preview"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -308,20 +378,100 @@ impl Renderer {
                 pass.draw(0..4, 0..1);
             }
         }
-        self.queue.submit([encoder.finish()]);
-        self.queue.present(surface_texture);
-        true
+        encoder
     }
+
+    /// Draws the current frame (or black). Returns whether a picture was
+    /// presented, or handed over when drawing offscreen.
+    pub fn draw(&mut self) -> bool {
+        if !self.configured {
+            return false;
+        }
+        match &self.target {
+            Target::Surface { surface, config } => {
+                let surface_texture = match surface.get_current_texture() {
+                    wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
+                    wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                        surface.configure(&self.device, config);
+                        return false;
+                    }
+                    _ => return false,
+                };
+                let view = surface_texture.texture.create_view(&Default::default());
+                let encoder = self.encode(&view);
+                self.queue.submit([encoder.finish()]);
+                self.queue.present(surface_texture);
+                true
+            }
+            Target::Offscreen { texture: Some((drawn, readback)), .. } => {
+                let image = match self.draw_offscreen(drawn, readback) {
+                    Ok(image) => image,
+                    Err(e) => {
+                        eprintln!("[preview] offscreen draw: {e}");
+                        return false;
+                    }
+                };
+                if let Target::Offscreen { sink, .. } = &mut self.target {
+                    sink(image);
+                }
+                true
+            }
+            Target::Offscreen { texture: None, .. } => false,
+        }
+    }
+
+    fn draw_offscreen(&self, drawn: &wgpu::Texture, readback: &wgpu::Buffer) -> Result<Image, String> {
+        let (width, height) = self.size;
+        let row = padded_row(width);
+        let mut encoder = self.encode(&drawn.create_view(&Default::default()));
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: drawn,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: readback,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(height) },
+            },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        self.queue.submit([encoder.finish()]);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        readback.map_async(wgpu::MapMode::Read, .., move |result| {
+            let _ = tx.send(result);
+        });
+        self.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| e.to_string())?;
+        rx.recv().map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+
+        let tight = width as usize * 4;
+        let mut data = Vec::with_capacity(tight * height as usize);
+        {
+            let mapped = readback.get_mapped_range(..).map_err(|e| e.to_string())?;
+            for line in mapped.chunks(row as usize).take(height as usize) {
+                data.extend_from_slice(&line[..tight]);
+            }
+        }
+        readback.unmap();
+        Ok(Image { width, height, data })
+    }
+}
+
+/// Bytes per row in a readback buffer: wgpu copies whole rows of 256 bytes.
+fn padded_row(width: u32) -> u32 {
+    (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
 }
 
 pub fn run(
     instance: wgpu::Instance,
-    surface: wgpu::Surface<'static>,
+    output: Output,
     rx: Receiver<RenderMsg>,
     slot: Arc<FrameSlot>,
     app: AppHandle,
 ) {
-    let mut renderer = match Renderer::new(instance, surface) {
+    let mut renderer = match Renderer::new(instance, output) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("[preview] renderer init failed: {e}");
@@ -329,7 +479,7 @@ pub fn run(
             return;
         }
     };
-    let backend = "Metal".to_string();
+    let backend = renderer.backend.to_str().to_string();
     let log_stats = std::env::var_os("MONTAGUE_PREVIEW_STATS").is_some();
     let mut window_start = Instant::now();
     let (mut presented, mut upload_total, mut uploads) = (0u32, Duration::ZERO, 0u32);
@@ -358,11 +508,10 @@ pub fn run(
         }
         if let Some(frame) = slot.take() {
             let t = Instant::now();
-            match renderer.upload(&frame) {
+            match renderer.show(frame) {
                 Ok(()) => {
                     upload_total += t.elapsed();
                     uploads += 1;
-                    renderer.frame = Some(frame);
                     dirty = true;
                 }
                 Err(e) if !size_error_reported => {
@@ -382,8 +531,8 @@ pub fn run(
             let upload_ms = if uploads > 0 { upload_total.as_secs_f64() * 1000.0 / uploads as f64 } else { 0.0 };
             if log_stats && presented > 0 {
                 eprintln!(
-                    "[render] {presented} presents/s, upload {upload_ms:.2} ms, surface {}x{}",
-                    renderer.config.width, renderer.config.height
+                    "[render] {presented} presents/s, upload {upload_ms:.2} ms, at {}x{}",
+                    renderer.size.0, renderer.size.1
                 );
             }
             let _ = app.emit("preview://stats", Stats { fps: presented, upload_ms, backend: backend.clone() });

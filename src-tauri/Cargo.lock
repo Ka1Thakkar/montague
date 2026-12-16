@@ -2532,6 +2532,7 @@ dependencies = [
  "bytemuck",
  "cpal",
  "ffmpeg-next",
+ "gtk",
  "http",
  "http-body-util",
  "hyper",
