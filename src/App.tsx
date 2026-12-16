@@ -91,6 +91,32 @@ function parseTimecode(text: string, fps: number, now: number): number | null {
   return hours * 3600 + minutes * 60 + seconds + frames / fps;
 }
 
+type RecoverySlot = { id: string; origin: string | null; written: number };
+
+/// Asked once per launch (StrictMode runs effects twice in development).
+let recoveryOffered = false;
+
+/// Offers the copies of unsaved work that earlier runs left behind, newest
+/// first, until one is restored. Declined copies are thrown away.
+async function offerRecovery() {
+  if (recoveryOffered) return;
+  recoveryOffered = true;
+  const slots = await invoke<RecoverySlot[]>("recovery_list");
+  for (const slot of slots) {
+    const name = slot.origin ? (slot.origin.split("/").pop() ?? slot.origin).replace(/\.montague\/?$/, "") : "an unsaved project";
+    const when = new Date(slot.written).toLocaleString();
+    const restore = await ask(
+      `Montague closed unexpectedly with unsaved changes to ${slot.origin ? `“${name}”` : name} (copied ${when}). Restore them?`,
+      { title: "Restore unsaved changes", kind: "warning", okLabel: "Restore", cancelLabel: "Discard" },
+    );
+    if (restore) {
+      await invoke("recovery_restore", { id: slot.id });
+      return;
+    }
+    await invoke("recovery_discard", { id: slot.id });
+  }
+}
+
 function App() {
   const holeRef = useRef<HTMLDivElement>(null);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
@@ -368,7 +394,11 @@ function App() {
   useEffect(() => {
     const changes = listen<Snapshot>("project://changed", (e) => applySnapshot(e.payload));
     // Fetch once listening, so no change falls between the two.
-    changes.then(() => invoke<Snapshot>("project_snapshot")).then(applySnapshot).catch(fail);
+    changes
+      .then(() => invoke<Snapshot>("project_snapshot"))
+      .then(applySnapshot)
+      .then(offerRecovery)
+      .catch(fail);
     const proxyEvents = listen<ProxyEvent>("proxy://status", (e) => {
       const { original, ...status } = e.payload;
       setProxies((p) => ({ ...p, [original]: status }));

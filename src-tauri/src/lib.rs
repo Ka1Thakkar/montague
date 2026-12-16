@@ -6,6 +6,7 @@ pub mod mcp;
 pub mod preview;
 pub mod project;
 pub mod proxy;
+mod recovery;
 mod speech;
 mod workspace;
 
@@ -20,6 +21,7 @@ pub fn run() {
             preview::setup(app.handle())?;
             speech::setup(app.handle())?;
             workspace::setup(app.handle())?;
+            recovery::setup(app.handle())?;
             agents::setup(app.handle())?;
             Ok(())
         })
@@ -54,6 +56,9 @@ pub fn run() {
             speech::speech_model_use,
             speech::speech_model_download,
             speech::speech_model_cancel,
+            recovery::recovery_list,
+            recovery::recovery_restore,
+            recovery::recovery_discard,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
@@ -64,6 +69,9 @@ pub fn run() {
                 }
                 if let Some(exports) = tauri::Manager::try_state::<workspace::Exports>(app) {
                     exports.stop();
+                }
+                if let Some(recoveries) = tauri::Manager::try_state::<recovery::Recoveries>(app) {
+                    recovery::clear(&recoveries);
                 }
             }
         });

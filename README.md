@@ -43,7 +43,8 @@ scrubbing backward stay fast on long-GOP footage.
 Basic editing works: import video and audio, a multi-track timeline, split,
 delete and ripple delete, trimming and moving clips by dragging (with
 snapping), detaching a clip's sound, undo and redo, and saving and opening
-`.montague` project folders. During playback the next clip is opened and
+`.montague` project folders. Unsaved changes are copied aside every couple
+of seconds, and offered back after a crash. During playback the next clip is opened and
 positioned ahead of each cut. File → Export renders the timeline to an MP4
 (H.264 and AAC) in the background. Video taller than 540 pixels gets a
 small all-keyframe proxy in the background, and the preview switches to it

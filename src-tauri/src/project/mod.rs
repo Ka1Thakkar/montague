@@ -6,6 +6,7 @@
 pub mod changeset;
 pub mod edit;
 pub mod model;
+pub mod recovery;
 pub mod session;
 pub mod store;
 pub mod time;

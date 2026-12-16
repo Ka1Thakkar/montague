@@ -45,7 +45,14 @@ fn ffmpeg_available() -> bool {
 }
 
 /// 6 s: a tone, quiet from 2 to 3.5 s, a tone, quiet from 5 s.
+/// Made once and shared: tests run in parallel, and rewriting the file under
+/// another test changes it as far as the index is concerned.
 fn footage() -> std::path::PathBuf {
+    static MADE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    MADE.get_or_init(make_footage).clone()
+}
+
+fn make_footage() -> std::path::PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("montague-mcp-tests-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("talk.mp4");

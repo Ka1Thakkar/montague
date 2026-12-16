@@ -266,6 +266,14 @@ impl Session {
         Ok(Self::with_project(project, Some(dir.to_path_buf())))
     }
 
+    /// A project brought back from a recovered copy. It belongs at `origin`
+    /// but hasn't been saved there, so it starts out with unsaved changes.
+    pub fn recovered(project: Project, origin: Option<PathBuf>) -> Self {
+        let mut session = Self::with_project(project, origin);
+        session.saved = None;
+        session
+    }
+
     /// Which session this is. A new or opened project is a new session.
     pub fn id(&self) -> u64 {
         self.id
