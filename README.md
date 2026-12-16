@@ -55,7 +55,9 @@ Agents edit through an MCP server on localhost: they read the timeline,
 transcripts, silences and shots, look at frames as pictures (and note down
 what they saw, so later sessions search their notes instead of looking again),
 and their changes arrive as changesets you apply or reject. Claude Code runs
-from the agent panel, and other MCP apps can connect with a token. Speech is
+from the agent panel, which can pop out into a window of its own (as can the
+preview, full screen on any display); Montague notifies you when the agent
+finishes in the background. Other MCP apps can connect with a token. Speech is
 transcribed on the Mac with whisper.cpp, with word-level times, once you
 download a speech model from the Speech dialog; agents can read and search the
 transcripts. Preview on other operating systems is not implemented yet.
