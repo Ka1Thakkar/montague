@@ -39,6 +39,7 @@ http = "1"
 http-body-util = "0.1"
 tokio = { version = "1", features = ["net", "rt", "macros", "sync"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "http1"] }
+whisper-rs = "0.16"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
@@ -53,3 +54,5 @@ strip = true
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", features = ["NSView", "NSResponder", "NSWindow"] }
 objc2-foundation = { version = "0.3.2", features = ["NSGeometry"] }
+# Transcribe on the GPU on Macs.
+whisper-rs = { version = "0.16", features = ["metal"] }

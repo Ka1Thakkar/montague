@@ -13,6 +13,8 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::adapter::{self, AgentEvent};
 
 use crate::index::Index;
+use crate::index::transcript::Transcripts;
+use crate::speech::Speech;
 use crate::mcp::{self, Callers, Changed, Desk};
 use crate::project::session::Session;
 use crate::workspace::Workspace;
@@ -40,6 +42,10 @@ impl Desk for AppDesk {
 
     fn index(&self) -> &Index {
         &self.index
+    }
+
+    fn transcripts(&self) -> Option<&Transcripts> {
+        self.app.try_state::<Speech>().map(|s| &*s.inner().transcripts)
     }
 }
 

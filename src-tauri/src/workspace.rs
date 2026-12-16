@@ -58,6 +58,9 @@ impl Inner {
                     proxies.proxies.request(&media.path);
                 }
             }
+            if let Some(speech) = app.try_state::<crate::speech::Speech>() {
+                speech.request_project(project);
+            }
         }
         Ok(())
     }

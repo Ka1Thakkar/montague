@@ -31,6 +31,7 @@ use serde_json::json;
 use tokio::net::TcpListener;
 
 use crate::index::Index;
+use crate::index::transcript::{Status as TranscriptStatus, Transcripts};
 use crate::project::changeset::Intent;
 use crate::project::edit::Edge;
 use crate::project::session::{Edit, Session};
@@ -50,6 +51,8 @@ pub trait Desk: Send + Sync + 'static {
     /// about what it changed.
     fn with_session(&self, f: &mut dyn FnMut(&mut Session) -> Changed);
     fn index(&self) -> &Index;
+    /// Transcripts of the media, when the app transcribes.
+    fn transcripts(&self) -> Option<&Transcripts>;
 }
 
 /// Who is calling, from their token.
@@ -190,6 +193,26 @@ pub struct FindSilences {
     /// Room tone to keep next to the sound on each side, seconds. Default
     /// 0.1. Each reported silence is already shrunk by this much.
     padding: Option<f64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct GetTranscript {
+    /// The media file's id, from get_timeline.
+    media: u64,
+    /// Only speech from here on, seconds of media time. Default the start.
+    start: Option<f64>,
+    /// Only speech before here, seconds of media time. Default the end.
+    end: Option<f64>,
+    /// Include each word's own times. Default false: segments only.
+    words: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SearchTranscript {
+    /// Words to find, said in this order. Case and punctuation don't matter.
+    phrase: String,
+    /// Only this media file. Default all of the project's media.
+    media: Option<u64>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -358,6 +381,38 @@ impl Tools {
     }
 }
 
+impl Tools {
+    fn media_path(&self, media: u64) -> Option<std::path::PathBuf> {
+        let mut path = None;
+        self.desk.with_session(&mut |session| {
+            path = session.project().media.get(&MediaId(media)).map(|m| m.path.clone());
+            Changed::Nothing
+        });
+        path
+    }
+
+    /// `path`'s transcript, or why there isn't one (asking for it if it
+    /// hasn't been yet).
+    fn transcript(&self, path: &std::path::Path) -> Result<Arc<crate::index::transcript::Transcript>, String> {
+        let Some(transcripts) = self.desk.transcripts() else { return Err("transcription isn't available here".into()) };
+        if let Some(t) = transcripts.get(path) {
+            return Ok(t);
+        }
+        transcripts.request(path);
+        Err(match transcripts.status(path) {
+            Some(TranscriptStatus::NeedsModel) => {
+                "no speech model is downloaded yet; ask the user to choose one in Montague's Speech settings".into()
+            }
+            Some(TranscriptStatus::NoSound) => "that file has no sound".into(),
+            Some(TranscriptStatus::Failed { error }) => format!("transcribing failed: {error}"),
+            Some(TranscriptStatus::Working { fraction }) => {
+                format!("still transcribing ({}% done); try again shortly", (fraction * 100.0).floor())
+            }
+            _ => "queued for transcription; try again shortly".into(),
+        })
+    }
+}
+
 #[tool_router]
 impl Tools {
     #[tool(description = "The timeline as it would be with your proposed changes applied: settings, media files (ids, names, durations) and tracks with their clips. Times are seconds; a clip shows its media from sourceIn to sourceOut, placed from start to end on the timeline. Also lists your open changeset.")]
@@ -414,6 +469,59 @@ impl Tools {
             })).collect::<Vec<_>>(),
             "total": (total * 1000.0).round() / 1000.0,
         }))
+    }
+
+    #[tool(description = "What is said in a media file: sentences (and optionally each word) with their times in the media's own seconds. Transcribed in the background; if it isn't ready yet this says so.")]
+    fn get_transcript(&self, Parameters(p): Parameters<GetTranscript>) -> Result<CallToolResult, ErrorData> {
+        let Some(path) = self.media_path(p.media) else { return refuse(format!("no media {}; get_timeline lists them", p.media)) };
+        let transcript = match self.transcript(&path) {
+            Ok(t) => t,
+            Err(why) => return refuse(why),
+        };
+        let (start, end) = (p.start.unwrap_or(0.0), p.end.unwrap_or(f64::INFINITY));
+        let with_words = p.words.unwrap_or(false);
+        let segments: Vec<_> = transcript
+            .between(start, end)
+            .map(|s| {
+                let mut value = json!({ "start": s.start, "end": s.end, "text": s.text.trim() });
+                if with_words {
+                    value["words"] = s.words.iter().map(|w| json!({ "start": w.start, "end": w.end, "text": w.text.trim() })).collect();
+                }
+                value
+            })
+            .collect();
+        ok(json!({ "media": p.media, "language": transcript.language, "segments": segments }))
+    }
+
+    #[tool(description = "Find where a phrase is said in the project's media, as whole words in order. Returns each place in media time with its sentence. Media not transcribed yet are listed separately.")]
+    fn search_transcript(&self, Parameters(p): Parameters<SearchTranscript>) -> Result<CallToolResult, ErrorData> {
+        let mut media: Vec<(u64, std::path::PathBuf)> = Vec::new();
+        self.desk.with_session(&mut |session| {
+            media = session
+                .project()
+                .media
+                .values()
+                .filter(|m| m.has_audio && p.media.is_none_or(|id| id == m.id.0))
+                .map(|m| (m.id.0, m.path.clone()))
+                .collect();
+            Changed::Nothing
+        });
+        if let Some(id) = p.media
+            && media.is_empty()
+        {
+            return refuse(format!("no media {id} with sound; get_timeline lists them"));
+        }
+        let mut matches = Vec::new();
+        let mut pending = Vec::new();
+        for (id, path) in media {
+            match self.transcript(&path) {
+                Ok(t) => matches.extend(t.search(&p.phrase).into_iter().map(|m| {
+                    json!({ "media": id, "start": m.start, "end": m.end, "text": m.text, "sentence": m.context })
+                })),
+                Err(why) => pending.push(json!({ "media": id, "why": why })),
+            }
+        }
+        ok(json!({ "matches": matches, "notTranscribed": pending }))
     }
 
     #[tool(description = "Propose taking stretches of a media file's own time out of the timeline, wherever clips show them, closing the gaps on every track so they stay in sync. Use this for silences, filler and retakes: media time stays right however the timeline changes. Goes into your changeset for the user to review.")]
@@ -473,7 +581,7 @@ impl ServerHandler for Tools {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("montague", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-                "Montague is a video editor. Read the timeline with get_timeline and the media with find_silences. \
+                "Montague is a video editor. Read the timeline with get_timeline, what is said with get_transcript and search_transcript, and quiet parts with find_silences. \
                  Changes you ask for are proposals: they go into your changeset, which the user reviews and applies in \
                  Montague. Prefer cut_media_ranges for removing material, since media time stays right as the timeline changes.",
             )

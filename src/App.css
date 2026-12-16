@@ -645,3 +645,38 @@ button.primary:hover:not(:disabled) {
   word-break: break-all;
   user-select: text;
 }
+
+/* Speech models and transcripts. */
+button.warn {
+  border-color: #a16207;
+}
+
+.dialog h3 {
+  margin: 14px 0 6px;
+  font-size: 13px;
+}
+
+.model-list,
+.transcript-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.model-list li,
+.transcript-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.transcript-list li {
+  padding: 5px 0;
+}
+
+.model-list li.current strong {
+  color: var(--accent);
+}

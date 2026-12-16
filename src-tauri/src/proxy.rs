@@ -9,7 +9,6 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -62,17 +61,7 @@ impl From<std::io::Error> for ProxyError {
 /// The proxy's file name for `original`: its stem plus a hash of its path,
 /// size and modification time. `None` if the file can't be read.
 pub fn cache_name(original: &Path) -> Option<String> {
-    let meta = std::fs::metadata(original).ok()?;
-    let canonical = original.canonicalize().unwrap_or_else(|_| original.to_path_buf());
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    canonical.hash(&mut h);
-    meta.len().hash(&mut h);
-    meta.modified().ok().hash(&mut h);
-    let stem: String = original
-        .file_stem()
-        .map(|s| s.to_string_lossy().chars().filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_')).take(40).collect())
-        .unwrap_or_default();
-    Some(format!("{stem}-{:016x}.mp4", h.finish()))
+    Some(format!("{}.mp4", crate::index::cache_key(original)?))
 }
 
 /// Writes an all-intra proxy of `original`'s picture to `out`, at most

@@ -8,6 +8,7 @@ import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { duration as projectDuration, fps as rateFps, projectName, Snapshot, type Edit } from "./project";
 import { Timeline } from "./Timeline";
 import { AgentPanel } from "./AgentPanel";
+import { Speech } from "./Speech";
 import "./App.css";
 
 type Position = { time: number; playing: boolean };
@@ -494,6 +495,8 @@ function App() {
     [project, proxies],
   );
 
+  const speechMedia = useMemo(() => Object.values(project?.media ?? {}), [project]);
+
   const selectedVideoWithSound = useMemo(() => {
     if (!project) return false;
     return project.tracks.some(
@@ -541,6 +544,7 @@ function App() {
         >
           Proxies{proxyFailures.length ? " ⚠" : ""}
         </button>
+        <Speech media={speechMedia} onError={fail} />
         <button
           onClick={() => setAgentShown((a) => !a)}
           aria-pressed={agentShown}

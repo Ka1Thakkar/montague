@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use montague_lib::index::Index;
+use montague_lib::index::transcript::{Segment, Status, Transcript, Transcripts, Word};
 use montague_lib::mcp::{self, Callers, Changed, Desk};
 use montague_lib::preview::decode;
 use montague_lib::project::session::Session;
@@ -19,6 +20,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 struct TestDesk {
     session: Mutex<Session>,
     index: Index,
+    transcripts: Option<Arc<Transcripts>>,
     changes: AtomicUsize,
 }
 
@@ -31,6 +33,10 @@ impl Desk for TestDesk {
 
     fn index(&self) -> &Index {
         &self.index
+    }
+
+    fn transcripts(&self) -> Option<&Transcripts> {
+        self.transcripts.as_deref()
     }
 }
 
@@ -172,4 +178,70 @@ async fn an_agent_reads_finds_silences_and_proposes_cuts() {
     callers.revoke("secret-a");
     assert_eq!(post(addr, Some("secret-a"), &[], json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})).await.0, 401);
     server.stop();
+}
+
+fn word(start: f64, end: f64, text: &str) -> Word {
+    Word { start, end, text: text.into(), p: 0.9 }
+}
+
+#[tokio::test]
+async fn an_agent_reads_and_searches_what_is_said() {
+    if !ffmpeg_available() {
+        return;
+    }
+    decode::init().unwrap();
+    let path = footage();
+    // A transcript already on disk, so no speech model is needed.
+    let cache = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("montague-mcp-transcripts-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache);
+    std::fs::create_dir_all(&cache).unwrap();
+    let transcript = Transcript {
+        language: "en".into(),
+        model: "cached".into(),
+        segments: vec![
+            Segment { start: 0.2, end: 1.8, text: " Hello there, welcome.".into(), words: vec![word(0.2, 0.6, " Hello"), word(0.6, 1.0, " there,"), word(1.1, 1.8, " welcome.")] },
+            Segment { start: 3.6, end: 4.9, text: " Welcome back.".into(), words: vec![word(3.6, 4.1, " Welcome"), word(4.2, 4.9, " back.")] },
+        ],
+    };
+    let key = montague_lib::index::cache_key(&path).unwrap();
+    std::fs::write(cache.join(format!("{key}.cached.json")), serde_json::to_vec(&Some(&transcript)).unwrap()).unwrap();
+    let transcripts = Transcripts::start(cache.clone(), |_| {});
+
+    let desk = Arc::new(TestDesk { transcripts: Some(transcripts.clone()), ..TestDesk::default() });
+    desk.session.lock().unwrap().import(&[decode::probe(&path).unwrap()]).unwrap();
+    let callers = Arc::new(Callers::default());
+    callers.allow("secret", "Claude Code");
+    let server = mcp::serve(desk.clone(), callers, 0).await.unwrap();
+    let addr = server.addr;
+    let media = call(addr, "secret", "get_timeline", json!({})).await.unwrap()["media"][0]["id"].as_u64().unwrap();
+
+    // Without a model, the agent hears why and what to tell the user.
+    let refused = call(addr, "secret", "get_transcript", json!({"media": media})).await.unwrap_err();
+    assert!(refused.contains("speech model"), "{refused}");
+    let searched = call(addr, "secret", "search_transcript", json!({"phrase": "welcome"})).await.unwrap();
+    assert_eq!(searched["matches"], json!([]));
+    assert_eq!(searched["notTranscribed"][0]["media"], media);
+
+    // With one, it's read from disk.
+    transcripts.set_model(Some(("cached".into(), "/nowhere/model.bin".into())));
+    assert_eq!(transcripts.wait(&path, std::time::Duration::from_secs(10)), Some(Status::Ready));
+
+    let got = call(addr, "secret", "get_transcript", json!({"media": media, "start": 3.0})).await.unwrap();
+    assert_eq!(got["language"], "en");
+    assert_eq!(got["segments"], json!([{ "start": 3.6, "end": 4.9, "text": "Welcome back." }]));
+    let with_words = call(addr, "secret", "get_transcript", json!({"media": media, "words": true})).await.unwrap();
+    assert_eq!(with_words["segments"][0]["words"][1], json!({ "start": 0.6, "end": 1.0, "text": "there," }));
+
+    let found = call(addr, "secret", "search_transcript", json!({"phrase": "WELCOME"})).await.unwrap();
+    let starts: Vec<f64> = found["matches"].as_array().unwrap().iter().map(|m| m["start"].as_f64().unwrap()).collect();
+    assert_eq!(starts, vec![1.1, 3.6], "{found}");
+    assert_eq!(found["matches"][1]["sentence"], "Welcome back.");
+    assert_eq!(found["notTranscribed"], json!([]));
+    let phrase = call(addr, "secret", "search_transcript", json!({"phrase": "there welcome", "media": media})).await.unwrap();
+    assert_eq!(phrase["matches"][0]["text"], "there, welcome.");
+    assert!(call(addr, "secret", "search_transcript", json!({"phrase": "hi", "media": 12345})).await.is_err());
+
+    server.stop();
+    transcripts.stop();
+    let _ = std::fs::remove_dir_all(&cache);
 }

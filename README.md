@@ -48,22 +48,30 @@ positioned ahead of each cut. File → Export renders the timeline to an MP4
 (H.264 and AAC) in the background. Video taller than 540 pixels gets a
 small all-keyframe proxy in the background, and the preview switches to it
 when it is ready, so seeking into long-GOP 4K footage stays quick; export
-always reads the originals. Agent integration and transcription are not
-implemented yet, and preview on other operating systems is not implemented
-yet.
+always reads the originals.
+
+Agents edit through an MCP server on localhost: they read the timeline,
+transcripts and silences, and their changes arrive as changesets you apply or
+reject. Claude Code runs from the agent panel, and other MCP apps can connect
+with a token. Speech is transcribed on the Mac with whisper.cpp, with
+word-level times, once you download a speech model from the Speech dialog;
+agents can read and search the transcripts. Preview on other operating systems
+is not implemented yet.
 
 ## Research basis and references
 
-Planned local transcription, captions, and transcript editing will use
-[whisper.cpp](https://github.com/ggml-org/whisper.cpp), a C/C++ implementation
-of OpenAI's Whisper model described in Radford et al.,
+Local transcription uses
+[whisper.cpp](https://github.com/ggml-org/whisper.cpp) (through the
+`whisper-rs` crate), a C/C++ implementation of OpenAI's Whisper model described
+in Radford et al.,
 [Robust Speech Recognition via Large-Scale Weak Supervision (2022)](https://arxiv.org/abs/2212.04356).
-This integration is not implemented yet. Montague plans to use Whisper through
-that dependency, rather than implement the paper itself.
+Montague uses Whisper through that dependency rather than implementing the
+paper itself. Captions and transcript editing are planned.
 
 ## Development
 
-Prerequisites: [Rust](https://rustup.rs), Node 22+, and FFmpeg, plus the
+Prerequisites: [Rust](https://rustup.rs), Node 22+, FFmpeg, and CMake (to
+build whisper.cpp), plus the
 [Tauri prerequisites](https://tauri.app/start/prerequisites/) for your OS.
 
 ```sh
@@ -80,7 +88,9 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 ```
 
 Decoder integration tests generate temporary footage with the FFmpeg CLI and
-skip when it is unavailable. To benchmark decoding and seeking without a window:
+skip when it is unavailable. The transcription test also needs macOS's `say`
+and a whisper.cpp model: set `MONTAGUE_WHISPER_MODEL` to a GGML file (the tiny
+one is enough), or it is skipped. To benchmark decoding and seeking without a window:
 
 ```sh
 cargo run --release --manifest-path src-tauri/Cargo.toml --bin preview-bench -- /path/to/clip.mp4

@@ -39,3 +39,72 @@ fn silences_are_found_on_the_media_clock() {
     assert!((s[1].start - 3.0).abs() < 0.05 && s[1].end > 3.9, "{s:?}");
     assert!(s.iter().all(|s| s.peak_db < -40.0));
 }
+
+/// Speech from the system's text-to-speech, after `lead` seconds of quiet,
+/// with a picture so the sound is on the video's clock. `None` where there's
+/// no `say` (macOS's) or no ffmpeg.
+fn speech(dir: &Path, text: &str, lead: f64) -> Option<std::path::PathBuf> {
+    if !ffmpeg_available() || Command::new("say").arg("--version").output().is_err() {
+        return None;
+    }
+    let voice = dir.join("voice.aiff");
+    assert!(Command::new("say").arg("-o").arg(&voice).arg(text).status().ok()?.success());
+    let path = dir.join("speech.mp4");
+    let delay = format!("adelay={}:all=1,apad=pad_dur=1", (lead * 1000.0) as u64);
+    let status = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-f", "lavfi", "-i", "testsrc=size=160x120:rate=25"])
+        .arg("-i")
+        .arg(&voice)
+        .args(["-filter:a", &delay, "-shortest"])
+        .args(["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+        .arg(&path)
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success());
+    Some(path)
+}
+
+/// Needs a whisper.cpp model: set `MONTAGUE_WHISPER_MODEL` to a GGML file
+/// (the tiny one is enough). Skipped without one.
+#[test]
+fn speech_is_transcribed_with_word_times_on_the_media_clock() {
+    use montague_lib::index::transcript::{Model, Status, Transcripts};
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    let Some(model_file) = std::env::var_os("MONTAGUE_WHISPER_MODEL") else { return };
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("montague-transcript-tests-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let Some(path) = speech(&dir, "The quick brown fox jumps over the lazy dog.", 2.0) else { return };
+
+    let model = Model::load("test", Path::new(&model_file)).unwrap();
+    let mut progress = Vec::new();
+    let transcript = model.transcribe(&path, &mut |f| progress.push(f), &AtomicBool::new(false)).unwrap().expect("it has sound");
+    let words: Vec<_> = transcript.words().collect();
+    assert!(transcript.search("lazy dog").len() == 1, "{transcript:?}");
+    assert_eq!(transcript.language, "en");
+    // The speech starts after two seconds of quiet.
+    let fox = &transcript.search("fox")[0];
+    assert!(words[0].start >= 1.7, "{words:?}");
+    assert!(fox.start > words[0].start && fox.end > fox.start && fox.end < 6.0, "{fox:?}");
+    assert!(words.windows(2).all(|w| w[0].start <= w[1].start), "{words:?}");
+
+    // The worker: needs a model, then makes it, then finds it on disk.
+    let cache = dir.join("transcripts");
+    let transcripts = Transcripts::start(cache.clone(), |_| {});
+    transcripts.request(&path);
+    assert_eq!(transcripts.status(&path), Some(Status::NeedsModel));
+    transcripts.set_model(Some(("test".into(), model_file.clone().into())));
+    assert_eq!(transcripts.wait(&path, Duration::from_secs(120)), Some(Status::Ready));
+    assert_eq!(transcripts.get(&path).unwrap().segments, transcript.segments);
+    transcripts.stop();
+    assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 1);
+
+    let again = Transcripts::start(cache, |_| {});
+    again.set_model(Some(("test".into(), "/nowhere/model.bin".into())));
+    again.request(&path);
+    assert_eq!(again.wait(&path, Duration::from_secs(10)), Some(Status::Ready), "read back from disk without loading the model");
+    again.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}

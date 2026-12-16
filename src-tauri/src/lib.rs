@@ -6,6 +6,7 @@ pub mod mcp;
 pub mod preview;
 pub mod project;
 pub mod proxy;
+mod speech;
 mod workspace;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -17,6 +18,7 @@ pub fn run() {
         .on_menu_event(|app, event| workspace::on_menu_event(app, event.id().as_ref()))
         .setup(|app| {
             preview::setup(app.handle())?;
+            speech::setup(app.handle())?;
             workspace::setup(app.handle())?;
             agents::setup(app.handle())?;
             Ok(())
@@ -46,6 +48,12 @@ pub fn run() {
             agents::agent_start,
             agents::agent_stop,
             agents::agent_new_conversation,
+            speech::transcript_statuses,
+            speech::transcript_get,
+            speech::speech_models,
+            speech::speech_model_use,
+            speech::speech_model_download,
+            speech::speech_model_cancel,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
