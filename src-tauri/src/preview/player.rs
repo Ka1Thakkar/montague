@@ -631,14 +631,16 @@ mod tests {
         let before = seeks.load(Ordering::SeqCst);
         let driver = std::thread::spawn(move || {
             tx.send(PlayerCmd::Play).unwrap();
-            std::thread::sleep(Duration::from_millis(400));
+            std::thread::sleep(Duration::from_millis(1000));
             tx.send(PlayerCmd::Pause).unwrap();
         });
         player.run(rx);
         driver.join().unwrap();
-        // About ten frames' time: about ten trips back to the start.
+        // About 25 frames' time: about 25 trips back to the start. A stalled
+        // loop makes one or none; a slow machine (a debug build on CI) fewer
+        // than 25 but still several.
         let loops = seeks.load(Ordering::SeqCst) - before;
-        assert!((4..=20).contains(&loops), "{loops} loops in 400 ms");
+        assert!((5..=50).contains(&loops), "{loops} loops in 1 s");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

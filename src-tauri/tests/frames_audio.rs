@@ -217,8 +217,21 @@ fn resampled_audio_keeps_its_tail() {
     let mut out = Vec::new();
     while audio.read(&mut out).unwrap() {}
     let secs = out.len() as f64 / 2.0 / 44_100.0;
-    // The tone runs to the end; the last 5 ms must still be there.
     assert!((secs - 4.0).abs() < 0.03, "decoded {secs:.4} s of a 4 s track");
-    let tail = &out[out.len() - 2 * 220..];
-    assert!(tail.iter().any(|s| s.abs() > 0.1), "the tail is silent");
+    // The tone runs to the end, so the sound must last as long as FFmpeg's
+    // own decoding of the file says. (Encoders differ in how they end the
+    // track, so the file, not a fixed time, is the reference.)
+    let reference = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(&path)
+        .args(["-map", "0:a", "-f", "f32le", "-ac", "2", "-ar", "44100", "-"])
+        .output()
+        .expect("run ffmpeg");
+    assert!(reference.status.success());
+    let theirs: Vec<f32> = reference.stdout.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+    let last_sound = |samples: &[f32]| samples.iter().rposition(|s| s.abs() > 0.1).map(|i| i / 2).unwrap_or(0);
+    let (ours, theirs) = (last_sound(&out), last_sound(&theirs));
+    // Within 5 ms: a resampler that keeps its last samples would lose more.
+    assert!(ours.abs_diff(theirs) <= 220, "our sound ends at sample {ours}, FFmpeg's at {theirs}");
+    assert!(theirs as f64 / 44_100.0 > 3.9, "the reference ends early ({theirs})");
 }
