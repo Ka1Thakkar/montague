@@ -55,10 +55,10 @@ pub fn install(webview: gtk::Widget, label: &str) -> Result<(), String> {
     area.connect_draw(move |_, cr| {
         // `try_with` and `try_borrow`: a draw during teardown finds nothing.
         let _ = VIEWS.try_with(|v| {
-            if let Ok(v) = v.try_borrow() {
-                if v.host == name {
-                    paint(cr, v.rect, v.picture.as_ref());
-                }
+            if let Ok(v) = v.try_borrow()
+                && v.host == name
+            {
+                paint(cr, v.rect, v.picture.as_ref());
             }
         });
         glib::Propagation::Proceed
