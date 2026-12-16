@@ -10,7 +10,9 @@
 use serde::{Deserialize, Serialize};
 
 use super::edit;
-use super::model::{EditError, MediaId, Op, Project};
+use std::collections::HashMap;
+
+use super::model::{ClipId, EditError, MediaId, Op, Project};
 use super::session::{Edit, SessionError, edit_ops, snap};
 use super::time::Time;
 
@@ -38,6 +40,10 @@ pub struct Proposal {
     /// Its ops against the project as it is, after the proposals before it.
     #[serde(skip)]
     pub(super) ops: Vec<Op>,
+    /// Ids of what it made when first proposed. Worked out again, it makes
+    /// the same ids, so later proposals naming them still find them.
+    #[serde(skip)]
+    pub(super) made: Vec<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -79,7 +85,7 @@ impl Changeset {
         let mut staged = project.clone();
         for p in &mut self.proposals {
             p.ops.clear();
-            p.conflict = match staged_ops(&staged, &p.intent) {
+            p.conflict = match staged_ops(&staged, &p.intent, &p.made) {
                 Ok((ops, next)) => {
                     p.ops = ops;
                     staged = next;
@@ -96,27 +102,57 @@ impl Changeset {
 
     /// Adds a proposal on top of the others.
     pub(super) fn propose(&mut self, id: u64, label: &str, intent: Intent) -> Result<(), SessionError> {
-        let (ops, staged) = staged_ops(&self.staged, &intent)?;
-        self.proposals.push(Proposal { id, label: label.into(), intent, conflict: None, ops });
+        let (ops, staged) = staged_ops(&self.staged, &intent, &[])?;
+        let made = ops.iter().flat_map(Op::created_ids).collect();
+        self.proposals.push(Proposal { id, label: label.into(), intent, conflict: None, ops, made });
         self.staged = staged;
         Ok(())
     }
 }
 
-/// The ops for `intent` on `project`, and the project with them applied.
-fn staged_ops(project: &Project, intent: &Intent) -> Result<(Vec<Op>, Project), SessionError> {
-    let ops = intent_ops(project, intent)?;
+/// The ops for `intent` on `project`, making the ids in `made` where it
+/// makes as many things as before, and the project with them applied.
+fn staged_ops(project: &Project, intent: &Intent, made: &[u64]) -> Result<(Vec<Op>, Project), SessionError> {
+    let ops = intent_ops(project, intent, made)?;
     let mut next = project.clone();
     next.apply_all(ops.clone())?;
     Ok((ops, next))
 }
 
-/// The ops for `intent` on `project`.
-pub(super) fn intent_ops(project: &Project, intent: &Intent) -> Result<Vec<Op>, SessionError> {
-    match intent {
-        Intent::Edit { edit } => Ok(edit_ops(project, edit)?.1),
-        Intent::CutSource { media, ranges } => cut_source(project, *media, ranges),
+/// The ops for `intent` on `project`, giving what they make the ids in
+/// `made` where they make as many things as when first proposed.
+pub(super) fn intent_ops(project: &Project, intent: &Intent, made: &[u64]) -> Result<Vec<Op>, SessionError> {
+    let ops = match intent {
+        Intent::Edit { edit } => {
+            // A clip it names that is gone is a conflict to show the user,
+            // not nothing to do.
+            if let Some(&missing) = named_clips(edit).iter().find(|&&c| project.clip(c).is_none()) {
+                return Err(EditError::UnknownClip(missing).into());
+            }
+            edit_ops(project, edit)?.1
+        }
+        Intent::CutSource { media, ranges } => cut_source(project, *media, ranges)?,
+    };
+    Ok(keep_ids(ops, made))
+}
+
+fn named_clips(edit: &Edit) -> Vec<ClipId> {
+    match edit {
+        Edit::Split { clips, .. } | Edit::Delete { clips, .. } | Edit::DetachSound { clips } | Edit::Move { clips, .. } => {
+            clips.clone()
+        }
+        Edit::Trim { clip, .. } => vec![*clip],
     }
+}
+
+/// `ops` with the ids they make renamed to `made`, when they make as many.
+fn keep_ids(ops: Vec<Op>, made: &[u64]) -> Vec<Op> {
+    let now: Vec<u64> = ops.iter().flat_map(Op::created_ids).collect();
+    if made.is_empty() || now.len() != made.len() || now == made {
+        return ops;
+    }
+    let map: HashMap<u64, u64> = now.into_iter().zip(made.iter().copied()).collect();
+    ops.into_iter().map(|op| op.map_ids(&|id| map.get(&id).copied().unwrap_or(id))).collect()
 }
 
 fn cut_source(project: &Project, media: MediaId, ranges: &[(f64, f64)]) -> Result<Vec<Op>, SessionError> {

@@ -578,3 +578,46 @@ fn a_proposal_can_name_a_clip_an_earlier_one_made() {
     s.apply_changeset(c, None).unwrap();
     assert_eq!(s.project(), &staged);
 }
+
+/// The same, when the proposals are worked out again: some left out, or the
+/// user edited first. The later proposal still finds the clip it names.
+#[test]
+fn a_dependent_proposal_survives_partial_apply_and_user_edits() {
+    use montague_lib::project::changeset::Intent;
+    for edit_first in [false, true] {
+        let mut s = Session::default();
+        s.import(&[video("talk", 10.0), music("song", 20.0)]).unwrap();
+        let talk = media_id(s.project(), "talk");
+        let c = s.open_changeset("Tighten", "claude");
+        let cut = s.propose(c, "Cut 4–5 s", Intent::CutSource { media: talk, ranges: vec![(4.0, 5.0)] }).unwrap();
+        let tail = track(s.staged(c).unwrap(), TrackKind::Video, 0).clips[1].id;
+        let drop = s.propose(c, "Drop the rest", Intent::Edit { edit: Edit::Delete { clips: vec![tail], ripple: false } }).unwrap();
+        let song = clip_ids(s.project(), TrackKind::Audio)[0];
+        let other = s.propose(c, "Split the music", Intent::Edit { edit: Edit::Split { at: 2.0, clips: vec![song] } }).unwrap();
+        if edit_first {
+            // Unrelated: split the music after everything else.
+            s.edit(&Edit::Split { at: 18.0, clips: vec![] }).unwrap();
+            assert!(s.changesets()[0].proposals.iter().all(|p| p.conflict.is_none()), "{:?}", s.changesets()[0].proposals);
+        }
+        s.apply_changeset(c, Some(&[cut, drop])).unwrap();
+        let v = &track(s.project(), TrackKind::Video, 0).clips;
+        assert_eq!(v.len(), 1, "the tail was dropped (edit first: {edit_first})");
+        assert_eq!(v[0].duration, secs(4.0));
+        let _ = other;
+    }
+}
+
+/// A proposal naming a clip the user has since deleted is shown as a
+/// conflict rather than quietly doing nothing.
+#[test]
+fn a_proposal_whose_clip_is_gone_is_a_conflict() {
+    use montague_lib::project::changeset::Intent;
+    let mut s = Session::default();
+    s.import(&[video("talk", 10.0)]).unwrap();
+    let clip = clip_ids(s.project(), TrackKind::Video)[0];
+    let c = s.open_changeset("Tidy", "claude");
+    s.propose(c, "Split", Intent::Edit { edit: Edit::Split { at: 2.0, clips: vec![clip] } }).unwrap();
+    s.edit(&Edit::Delete { clips: vec![clip], ripple: false }).unwrap();
+    assert!(s.changesets()[0].proposals[0].conflict.is_some());
+    assert!(s.apply_changeset(c, None).is_err());
+}

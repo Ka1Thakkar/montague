@@ -425,6 +425,8 @@ impl Session {
     /// part) are skipped.
     pub fn apply_changeset(&mut self, id: u64, only: Option<&[u64]>) -> Result<(), SessionError> {
         let changeset = self.changeset(id)?;
+        // Naming every proposal is the same as naming none.
+        let only = only.filter(|only| !changeset.proposals.iter().all(|p| only.contains(&p.id)));
         let chosen = |p: &&Proposal| only.is_none_or(|only| only.contains(&p.id));
         if let Some(p) = changeset.proposals.iter().filter(chosen).find(|p| p.conflict.is_some()) {
             let error = SessionError::Nothing("it no longer fits the project");
@@ -438,7 +440,7 @@ impl Session {
             let mut draft = Draft::new(&self.project);
             for p in changeset.proposals.iter().filter(chosen) {
                 let conflict = |error: SessionError| SessionError::Conflict { label: p.label.clone(), error: Box::new(error) };
-                match intent_ops(&draft.project, &p.intent) {
+                match intent_ops(&draft.project, &p.intent, &p.made) {
                     Ok(ops) => draft.apply(ops).map_err(|e| conflict(e.into()))?,
                     Err(SessionError::Nothing(_)) => {}
                     Err(e) => return Err(conflict(e)),

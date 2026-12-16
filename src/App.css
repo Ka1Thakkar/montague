@@ -428,6 +428,10 @@ button.on {
 }
 
 /* Agent panel: a conversation, the changes it proposes, and the prompt. */
+.agent[hidden] {
+  display: none;
+}
+
 .agent {
   flex: none;
   width: 340px;

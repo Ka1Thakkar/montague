@@ -52,7 +52,7 @@ impl Desk for AppDesk {
 pub struct Agents {
     callers: Arc<Callers>,
     /// The token agent apps connect with, kept across launches.
-    token: String,
+    token: Mutex<String>,
     url: Mutex<Option<String>>,
     /// The agent running now, to stop it.
     running: Mutex<Option<Arc<Mutex<Option<Child>>>>>,
@@ -74,19 +74,25 @@ fn install_token(dir: &Path) -> Result<String, String> {
     {
         return Ok(token.trim().to_string());
     }
+    new_install_token(dir)
+}
+
+/// Makes and keeps a new install token, replacing any old one.
+fn new_install_token(dir: &Path) -> Result<String, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let token = mcp::new_token().map_err(|e| e.to_string())?;
-    write_private(&path, token.as_bytes())?;
+    write_private(&dir.join("mcp-token"), token.as_bytes())?;
     Ok(token)
 }
 
 pub fn setup(app: &AppHandle) -> Result<(), String> {
-    let token = install_token(&app.path().app_config_dir().map_err(|e| e.to_string())?)?;
+    let config = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    let token = install_token(&config)?;
     let callers = Arc::new(Callers::default());
     callers.allow(&token, EXTERNAL);
     app.manage(Agents {
         callers: callers.clone(),
-        token,
+        token: Mutex::new(token),
         url: Mutex::new(None),
         running: Mutex::new(None),
         conversation: Mutex::new(None),
@@ -98,7 +104,26 @@ pub fn setup(app: &AppHandle) -> Result<(), String> {
     tauri::async_runtime::spawn(async move {
         let server = match mcp::serve(desk.clone(), callers.clone(), PORT).await {
             Ok(s) => Ok(s),
-            Err(_) => mcp::serve(desk, callers, 0).await,
+            Err(_) => {
+                // Something else has the port, and agent apps set up for it
+                // will send it the token. Make that token worthless: they
+                // reconnect with a new one, on the port used instead.
+                let agents = app.state::<Agents>();
+                let rotated = new_install_token(&config).map(|new| {
+                    let old = std::mem::replace(&mut *lock(&agents.token), new.clone());
+                    callers.revoke(&old);
+                    callers.allow(&new, EXTERNAL);
+                });
+                let message = match rotated {
+                    Ok(()) => format!(
+                        "Port {PORT} is in use by another program, so Montague is using another port and a new token. \
+                         Reconnect agent apps from the agent panel's Connect…"
+                    ),
+                    Err(e) => format!("Port {PORT} is in use by another program, and a new agent token couldn't be saved: {e}"),
+                };
+                let _ = app.emit("preview://error", message);
+                mcp::serve(desk, callers, 0).await
+            }
         };
         match server {
             Ok(server) => {
@@ -122,7 +147,7 @@ pub struct Connection {
 
 #[tauri::command]
 pub fn agent_connection(agents: State<'_, Agents>) -> Connection {
-    Connection { url: lock(&agents.url).clone(), token: agents.token.clone() }
+    Connection { url: lock(&agents.url).clone(), token: lock(&agents.token).clone() }
 }
 
 /// Applies changeset `id`, all of it or only the proposals in `only`.
@@ -241,6 +266,12 @@ pub fn agent_start(app: AppHandle, agents: State<'_, Agents>, prompt: String) ->
 /// Stops the agent's run, if one is going.
 #[tauri::command]
 pub fn agent_stop(agents: State<'_, Agents>) {
+    stop(&agents);
+}
+
+/// Stops the agent's run and waits for its process to end; also used when
+/// Montague quits, so no agent carries on without it.
+pub fn stop(agents: &Agents) {
     if let Some(child) = lock(&agents.running).as_ref()
         && let Some(mut c) = lock(child).take()
     {

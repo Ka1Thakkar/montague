@@ -108,3 +108,46 @@ fn speech_is_transcribed_with_word_times_on_the_media_clock() {
     again.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Choosing another model does the finished files again with it, keeping the
+/// old transcript readable until then. Uses transcripts already on disk, so
+/// no model is loaded.
+#[test]
+fn a_new_model_transcribes_finished_files_again() {
+    use montague_lib::index::transcript::{Status, Transcript, Transcripts};
+    use std::time::Duration;
+
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("montague-model-switch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let media = dir.join("talk.mp4");
+    std::fs::write(&media, b"not really a video").unwrap();
+    let key = montague_lib::index::cache_key(&media).unwrap();
+    for model in ["small", "large"] {
+        let t = Transcript { language: "en".into(), model: model.into(), segments: vec![] };
+        std::fs::write(dir.join(format!("{key}.{model}.json")), serde_json::to_vec(&Some(t)).unwrap()).unwrap();
+    }
+
+    let transcripts = Transcripts::start(dir.clone(), |_| {});
+    transcripts.set_model(Some(("small".into(), "/nowhere/small.bin".into())));
+    transcripts.request(&media);
+    assert_eq!(transcripts.wait(&media, Duration::from_secs(10)), Some(Status::Ready));
+    assert_eq!(transcripts.get(&media).unwrap().model, "small");
+
+    transcripts.set_model(Some(("large".into(), "/nowhere/large.bin".into())));
+    assert_eq!(transcripts.wait(&media, Duration::from_secs(10)), Some(Status::Ready));
+    assert_eq!(transcripts.get(&media).unwrap().model, "large");
+    transcripts.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_file_has_the_known_checksum() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("montague-sha-tests-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("abc");
+    std::fs::write(&file, b"abc").unwrap();
+    let sum = montague_lib::index::models::sha256(&file);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(sum.unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+}

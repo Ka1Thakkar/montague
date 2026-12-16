@@ -16,14 +16,18 @@ pub struct Model {
     pub label: &'static str,
     /// The file's size, to show progress and check the download.
     pub bytes: u64,
+    /// The file's SHA-256, as the repository publishes it, so a download
+    /// that isn't the file Montague expects is never used.
+    #[serde(skip)]
+    pub sha256: &'static str,
     pub note: &'static str,
 }
 
 /// Smallest to best. All speak many languages and detect which one is used.
 pub const MODELS: &[Model] = &[
-    Model { name: "base", label: "Base", bytes: 147_951_465, note: "Quick, good for clear speech" },
-    Model { name: "small", label: "Small", bytes: 487_601_967, note: "Slower, more accurate" },
-    Model { name: "large-v3-turbo-q5_0", label: "Large Turbo", bytes: 574_041_195, note: "Most accurate; best with a GPU" },
+    Model { name: "base", label: "Base", bytes: 147_951_465, sha256: "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe", note: "Quick, good for clear speech" },
+    Model { name: "small", label: "Small", bytes: 487_601_967, sha256: "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b", note: "Slower, more accurate" },
+    Model { name: "large-v3-turbo-q5_0", label: "Large Turbo", bytes: 574_041_195, sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2", note: "Most accurate; best with a GPU" },
 ];
 
 pub fn find(name: &str) -> Option<Model> {
@@ -96,7 +100,50 @@ pub fn download(model: Model, dir: &Path, progress: &mut dyn FnMut(f64), cancel:
         let _ = std::fs::remove_file(&partial);
         return Err(format!("the download came to {got} bytes, not {}", model.bytes));
     }
+    match sha256(&partial) {
+        Ok(sum) if sum == model.sha256 => {}
+        Ok(_) => {
+            let _ = std::fs::remove_file(&partial);
+            return Err("the download isn't the expected file (its checksum differs)".into());
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&partial);
+            return Err(e);
+        }
+    }
     std::fs::rename(&partial, &out).map_err(|e| e.to_string())?;
     progress(1.0);
     Ok(out)
+}
+
+/// The SHA-256 of a file in lowercase hex, worked out by the system's
+/// `shasum`, as the download is made by its `curl`.
+pub fn sha256(path: &Path) -> Result<String, String> {
+    let out = Command::new("shasum")
+        .args(["--algorithm", "256", "--"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("couldn't run shasum: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let sum = text.split_whitespace().next().unwrap_or("");
+    if sum.len() != 64 || !sum.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("shasum gave {text:?}"));
+    }
+    Ok(sum.to_ascii_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_model_has_a_checksum() {
+        for m in MODELS {
+            assert!(m.sha256.len() == 64 && m.sha256.bytes().all(|b| b.is_ascii_hexdigit()), "{}", m.name);
+        }
+    }
 }

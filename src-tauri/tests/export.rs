@@ -160,3 +160,73 @@ fn an_empty_timeline_is_refused() {
     assert!(matches!(err, ExportError::Empty), "{err}");
     assert!(!out.exists());
 }
+
+#[test]
+fn an_export_never_replaces_a_source() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let source = source();
+    let before = std::fs::metadata(&source).unwrap().len();
+    // The same file by another spelling of its path.
+    let out = source.parent().unwrap().join(".").join(source.file_name().unwrap());
+    let err = export(Arc::new(project(&source)), &out, &mut |_| true).unwrap_err();
+    assert!(matches!(err, ExportError::WouldOverwriteSource(_)), "{err}");
+    assert_eq!(std::fs::metadata(&source).unwrap().len(), before);
+}
+
+/// The middle pixel of `path`'s first frame as RGB, decoded by the FFmpeg CLI
+/// with the file's own colour matrix.
+fn middle_rgb(path: &Path, width: usize, height: usize) -> [i32; 3] {
+    let out = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(path)
+        .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+        .output()
+        .expect("run ffmpeg");
+    assert!(out.status.success());
+    let i = (height / 2 * width + width / 2) * 3;
+    [i32::from(out.stdout[i]), i32::from(out.stdout[i + 1]), i32::from(out.stdout[i + 2])]
+}
+
+#[test]
+fn an_sd_source_keeps_its_colours_in_the_bt709_export() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    decode::init().unwrap();
+    // A saturated orange, SD and untagged, so it is read as BT.601.
+    let sd = dir().join("orange-sd.mp4");
+    let status = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-f", "lavfi", "-i", "color=c=0xE06010:size=320x240:rate=30", "-t", "0.5"])
+        .args(["-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-pix_fmt", "yuv420p"])
+        .arg(&sd)
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success());
+
+    let (_, info) = decode::Media::open(&sd).unwrap();
+    let mut p = Project::default();
+    let settings = Settings { width: 320, height: 240, rate: Rate { num: 30, den: 1 }, ..Settings::default() };
+    p.apply(Op::SetSettings { settings }).unwrap();
+    let op = edit::add_media(&p, sd.clone(), secs(info.duration), true, false);
+    let Op::AddMedia { media: ref m } = op else { unreachable!() };
+    let media = m.id;
+    p.apply(op).unwrap();
+    let op = edit::add_track(&p, TrackKind::Video, "V1", 0);
+    let Op::AddTrack { track: ref t, .. } = op else { unreachable!() };
+    let track = t.id;
+    p.apply(op).unwrap();
+    let clip = Clip { id: ClipId(p.new_id()), media, start: Time::ZERO, source_in: Time::ZERO, duration: secs(0.3), sound: true };
+    p.apply(Op::AddClip { track, clip }).unwrap();
+
+    let out = dir().join("orange-export.mp4");
+    export(Arc::new(p), &out, &mut |_| true).unwrap();
+    let (before, after) = (middle_rgb(&sd, 320, 240), middle_rgb(&out, 320, 240));
+    for (a, b) in before.iter().zip(&after) {
+        assert!((a - b).abs() <= 6, "{before:?} became {after:?}");
+    }
+}

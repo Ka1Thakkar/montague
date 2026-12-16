@@ -435,8 +435,9 @@ impl Transcripts {
         (self.on_event)(Event { media: media.to_path_buf(), status });
     }
 
-    /// Uses `model` (a name and its file) from now on, and starts on the
-    /// files that were waiting for one.
+    /// Uses `model` (a name and its file) from now on: starts on the files
+    /// that were waiting for one, and does the finished and failed ones
+    /// again with it. Their old transcripts stay readable meanwhile.
     pub fn set_model(&self, model: Option<(String, PathBuf)>) {
         let waiting: Vec<PathBuf> = {
             let mut state = self.lock();
@@ -447,7 +448,12 @@ impl Transcripts {
             if state.model.is_none() {
                 return;
             }
-            state.status.iter().filter(|(_, s)| **s == Status::NeedsModel).map(|(p, _)| p.clone()).collect()
+            state
+                .status
+                .iter()
+                .filter(|(_, s)| matches!(s, Status::NeedsModel | Status::Ready | Status::Failed { .. }))
+                .map(|(p, _)| p.clone())
+                .collect()
         };
         for media in waiting {
             self.lock().status.remove(&media);

@@ -69,7 +69,7 @@ pub fn mcp_config(url: &str, token: &str) -> Value {
 pub fn claude_command(cli: &Path, prompt: &str, mcp_config: &Path, resume: Option<&str>, workdir: &Path) -> Command {
     let mut c = Command::new(cli);
     c.current_dir(workdir)
-        .args(["-p", prompt, "--output-format", "stream-json", "--verbose"])
+        .args(["-p", "--output-format", "stream-json", "--verbose"])
         .args(["--tools", ""])
         .arg("--strict-mcp-config")
         .arg("--mcp-config")
@@ -84,6 +84,8 @@ pub fn claude_command(cli: &Path, prompt: &str, mcp_config: &Path, resume: Optio
     if let Some(session) = resume {
         c.args(["--resume", session]);
     }
+    // Last, after `--`, so a prompt starting with "-" isn't read as an option.
+    c.arg("--").arg(prompt);
     c
 }
 
@@ -183,6 +185,14 @@ mod tests {
 
         assert!(claude_events("not json").is_empty());
         assert!(claude_events(r#"{"type":"stream_event"}"#).is_empty());
+    }
+
+    #[test]
+    fn the_prompt_is_never_read_as_an_option() {
+        let c = claude_command(Path::new("/bin/claude"), "-remove the ums", Path::new("/tmp/c.json"), Some("abc"), Path::new("/tmp"));
+        let args: Vec<_> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(&args[args.len() - 2..], ["--", "-remove the ums"]);
+        assert_eq!(args.iter().filter(|a| *a == "-remove the ums").count(), 1);
     }
 
     #[test]

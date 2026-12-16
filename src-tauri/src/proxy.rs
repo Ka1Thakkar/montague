@@ -86,6 +86,12 @@ fn write(original: &Path, path: &Path, progress: &mut dyn FnMut(f64) -> bool) ->
     let height = PROXY_HEIGHT.min(info.height) & !1;
     let width = ((f64::from(info.width) * f64::from(height) / f64::from(info.height)).round() as u32 & !1).max(2);
     let nominal = (media.frame_duration() * f64::from(TIME_BASE)).round().max(1.0) as i64;
+    // The first frame says how the picture's colours and pixels are meant,
+    // which the proxy must say too: it is smaller, so a player's guess from
+    // its size would pick another colour matrix.
+    let mut pending = media.next_frame()?;
+    let Some(first) = pending.as_ref() else { return Err(ProxyError::Ffmpeg(ffmpeg::Error::StreamNotFound)) };
+    let look = Look::of(&first.frame);
 
     let codec = encoder::find_by_name("libx264").or_else(|| encoder::find(codec::Id::H264)).ok_or(ProxyError::NoEncoder)?;
     let mut octx = format::output_as(path, "mp4")?;
@@ -99,6 +105,11 @@ fn write(original: &Path, path: &Path, progress: &mut dyn FnMut(f64) -> bool) ->
     // Every frame a keyframe, none reordered.
     video.set_gop(1);
     video.set_max_b_frames(0);
+    video.set_colorspace(look.space);
+    video.set_color_range(look.range);
+    if let Some(sar) = look.sar {
+        video.set_aspect_ratio(sar);
+    }
     if global_header {
         video.set_flags(codec::Flags::GLOBAL_HEADER);
     }
@@ -127,7 +138,10 @@ fn write(original: &Path, path: &Path, progress: &mut dyn FnMut(f64) -> bool) ->
     let mut scaler: Option<(Pixel, u32, u32, scaling::Context)> = None;
     let mut out = frame::Video::new(Pixel::YUV420P, width, height);
     let mut last_pts = i64::MIN;
-    while let Some(d) = media.next_frame()? {
+    while let Some(d) = match pending.take() {
+        Some(d) => Some(d),
+        None => media.next_frame()?,
+    } {
         let (format, w, h) = (d.frame.format(), d.frame.width(), d.frame.height());
         if !matches!(&scaler, Some((f, a, b, _)) if *f == format && *a == w && *b == h) {
             let ctx = scaling::Context::get(format, w, h, Pixel::YUV420P, width, height, scaling::Flags::BICUBIC)?;
@@ -140,6 +154,8 @@ fn write(original: &Path, path: &Path, progress: &mut dyn FnMut(f64) -> bool) ->
         let pts = ((d.time * f64::from(TIME_BASE)).round() as i64).max(last_pts.saturating_add(1));
         last_pts = pts;
         out.set_pts(Some(pts));
+        out.set_color_space(look.space);
+        out.set_color_range(look.range);
         video.send_frame(&out)?;
         drain(&mut video, &mut octx)?;
         if !progress((d.time / media.duration.max(1e-9)).clamp(0.0, 1.0)) {
@@ -150,6 +166,32 @@ fn write(original: &Path, path: &Path, progress: &mut dyn FnMut(f64) -> bool) ->
     drain(&mut video, &mut octx)?;
     octx.write_trailer()?;
     Ok(())
+}
+
+/// How a picture's colours and pixels are to be read.
+struct Look {
+    space: ffmpeg::color::Space,
+    range: ffmpeg::color::Range,
+    /// Pixel aspect ratio, when not square.
+    sar: Option<Rational>,
+}
+
+impl Look {
+    fn of(frame: &frame::Video) -> Look {
+        use ffmpeg::color::{Range, Space};
+        let space = match frame.color_space() {
+            s @ (Space::BT709 | Space::BT470BG | Space::SMPTE170M) => s,
+            // Unspecified: the guess the preview makes for the original.
+            _ if frame.height() < 720 => Space::SMPTE170M,
+            _ => Space::BT709,
+        };
+        // Scaling a full-range "J" format to plain 4:2:0 converts it to
+        // limited range; other full-range pictures keep their values.
+        let full = frame.color_range() == Range::JPEG && !matches!(frame.format(), Pixel::YUVJ420P | Pixel::YUVJ422P | Pixel::YUVJ444P);
+        let sar = frame.aspect_ratio();
+        let sar = (sar.numerator() > 0 && sar.denominator() > 0 && sar.numerator() != sar.denominator()).then_some(sar);
+        Look { space, range: if full { Range::JPEG } else { Range::MPEG }, sar }
+    }
 }
 
 /// Where a file's proxy stands.

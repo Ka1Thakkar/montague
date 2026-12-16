@@ -193,6 +193,36 @@ pub enum Op {
     SetSettings { settings: Settings },
 }
 
+impl Op {
+    /// Ids of the things this op brings into being, in order.
+    pub fn created_ids(&self) -> Vec<u64> {
+        match self {
+            Op::AddMedia { media } => vec![media.id.0],
+            Op::AddTrack { track, .. } => std::iter::once(track.id.0).chain(track.clips.iter().map(|c| c.id.0)).collect(),
+            Op::AddClip { clip, .. } => vec![clip.id.0],
+            _ => Vec::new(),
+        }
+    }
+
+    /// The op with every id it mentions passed through `f`.
+    pub fn map_ids(self, f: &dyn Fn(u64) -> u64) -> Op {
+        let clip = |c: Clip| Clip { id: ClipId(f(c.id.0)), media: MediaId(f(c.media.0)), ..c };
+        match self {
+            Op::AddMedia { media } => Op::AddMedia { media: Media { id: MediaId(f(media.id.0)), ..media } },
+            Op::RemoveMedia { id } => Op::RemoveMedia { id: MediaId(f(id.0)) },
+            Op::AddTrack { index, track } => Op::AddTrack {
+                index,
+                track: Track { id: TrackId(f(track.id.0)), clips: track.clips.into_iter().map(clip).collect(), ..track },
+            },
+            Op::RemoveTrack { id } => Op::RemoveTrack { id: TrackId(f(id.0)) },
+            Op::AddClip { track, clip: c } => Op::AddClip { track: TrackId(f(track.0)), clip: clip(c) },
+            Op::RemoveClip { id } => Op::RemoveClip { id: ClipId(f(id.0)) },
+            Op::SetClip { track, clip: c } => Op::SetClip { track: TrackId(f(track.0)), clip: clip(c) },
+            Op::SetSettings { settings } => Op::SetSettings { settings },
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EditError {
     UnknownMedia(MediaId),

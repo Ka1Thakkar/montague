@@ -88,11 +88,17 @@ impl Preview {
     /// Decodes the files `paths` picks, such as proxies, instead of the
     /// media files; `None` goes back to the media files.
     pub fn set_media_paths(&self, paths: Option<timeline_video::MediaPaths>) -> Result<(), String> {
-        self.player(PlayerCmd::SetMediaPaths(paths))
+        self.send(PlayerCmd::SetMediaPaths(paths))
     }
 
+    /// Sends a command that supersedes any seek underway.
     fn player(&self, cmd: PlayerCmd) -> Result<(), String> {
         self.generation.fetch_add(1, Ordering::AcqRel);
+        self.send(cmd)
+    }
+
+    /// Sends a command that leaves a seek underway to finish.
+    fn send(&self, cmd: PlayerCmd) -> Result<(), String> {
         self.player.lock().unwrap().send(cmd).map_err(|_| "player thread stopped".to_string())
     }
 }
@@ -209,5 +215,5 @@ pub fn preview_seek(preview: State<'_, Preview>, time: f64) -> Result<(), String
 /// Loops playback over `[start, end]` timeline seconds; `None` stops.
 #[tauri::command]
 pub fn preview_set_loop(preview: State<'_, Preview>, range: Option<(f64, f64)>) -> Result<(), String> {
-    preview.player(PlayerCmd::SetLoop(range))
+    preview.send(PlayerCmd::SetLoop(range))
 }

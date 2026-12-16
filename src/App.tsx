@@ -283,7 +283,7 @@ function App() {
     if (!path) return;
     setExported(null);
     setExporting(0);
-    await invoke("project_export", { path: path.endsWith(".mp4") ? path : `${path}.mp4` }).catch((e) => {
+    await invoke("project_export", { path: /\.mp4$/i.test(path) ? path : `${path}.mp4` }).catch((e) => {
       setExporting(null);
       fail(e);
     });
@@ -604,7 +604,7 @@ function App() {
             </div>
           )}
         </div>
-        {agentShown && <AgentPanel changesets={changesets} onError={fail} />}
+        <AgentPanel changesets={changesets} session={snapshot?.session ?? null} shown={agentShown} onError={fail} />
       </div>
 
       <div className="bar controls">

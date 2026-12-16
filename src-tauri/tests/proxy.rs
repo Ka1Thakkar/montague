@@ -203,3 +203,43 @@ fn the_timeline_shows_the_proxy_with_the_original_timing() {
     let mut back = TimelineVideo::reusing(project, Some(with_proxy), None);
     assert_eq!(back.seek(0.25, &|| false).unwrap().unwrap().frame.planes[0].width, 1280);
 }
+
+/// How the preview would show `path`'s first frame: its colour matrix (0 is
+/// BT.709) and display aspect.
+fn shown(path: &Path) -> (u32, f64) {
+    let (mut source, _) = montague_lib::preview::frames::FrameSource::open(path).unwrap();
+    let frame = source.seek(0.0).unwrap().unwrap().frame;
+    (frame.matrix, frame.display_aspect)
+}
+
+#[test]
+fn a_proxy_shows_the_colours_and_shape_of_the_original() {
+    if !ffmpeg_available() {
+        return;
+    }
+    decode::init().unwrap();
+    // Untagged HD is read as BT.709; its 540-line proxy must say so rather
+    // than be guessed BT.601 from its size.
+    let hd = large();
+    let out = dir().join("hd-proxy.mp4");
+    proxy::make(&hd, &out, &mut |_| true).unwrap();
+    assert_eq!(shown(&hd).0, 0);
+    assert_eq!(shown(&out), shown(&hd));
+
+    // Anamorphic: 1440×1080 pixels shown 16:9.
+    let wide = dir().join("anamorphic.mp4");
+    let status = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-f", "lavfi", "-i", "testsrc=size=1440x1080:rate=25", "-t", "0.4"])
+        .args(["-vf", "setsar=4/3", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"])
+        .arg(&wide)
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success());
+    let out = dir().join("anamorphic-proxy.mp4");
+    proxy::make(&wide, &out, &mut |_| true).unwrap();
+    let (matrix, aspect) = shown(&out);
+    assert!((shown(&wide).1 - 16.0 / 9.0).abs() < 0.01);
+    assert!((aspect - 16.0 / 9.0).abs() < 0.01, "{aspect}");
+    assert_eq!(matrix, 0);
+}

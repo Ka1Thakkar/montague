@@ -138,7 +138,12 @@ pub async fn serve(desk: Arc<dyn Desk>, callers: Arc<Callers>, port: u16) -> std
             let (stream, _) = tokio::select! {
                 accepted = listener.accept() => match accepted {
                     Ok(a) => a,
-                    Err(_) => continue,
+                    // Usually out of file descriptors: give some time back
+                    // rather than spin.
+                    Err(_) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        continue;
+                    }
                 },
                 _ = stopped.changed() => return,
             };
@@ -398,7 +403,11 @@ impl Tools {
         if let Some(t) = transcripts.get(path) {
             return Ok(t);
         }
-        transcripts.request(path);
+        // Ask for it only if it was never asked for: asking again would
+        // queue a failed file afresh and hide why it failed.
+        if transcripts.status(path).is_none() {
+            transcripts.request(path);
+        }
         Err(match transcripts.status(path) {
             Some(TranscriptStatus::NeedsModel) => {
                 "no speech model is downloaded yet; ask the user to choose one in Montague's Speech settings".into()
@@ -479,6 +488,9 @@ impl Tools {
             Err(why) => return refuse(why),
         };
         let (start, end) = (p.start.unwrap_or(0.0), p.end.unwrap_or(f64::INFINITY));
+        if start.is_nan() || end.is_nan() || end < start {
+            return refuse("start must come before end");
+        }
         let with_words = p.words.unwrap_or(false);
         let segments: Vec<_> = transcript
             .between(start, end)
@@ -528,6 +540,9 @@ impl Tools {
     fn cut_media_ranges(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<CutMedia>) -> Result<CallToolResult, ErrorData> {
         if p.ranges.is_empty() {
             return refuse("give at least one range");
+        }
+        if let Some(r) = p.ranges.iter().find(|r| !(r.start.is_finite() && r.end.is_finite() && r.start >= 0.0 && r.end > r.start)) {
+            return refuse(format!("{}–{} isn't a stretch of the media: each range needs 0 ≤ start < end", r.start, r.end));
         }
         let n = p.ranges.len();
         let label = p.label.unwrap_or_else(|| format!("Cut {n} range{}", if n == 1 { "" } else { "s" }));

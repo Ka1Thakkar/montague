@@ -76,6 +76,12 @@ struct Player<R: tauri::Runtime> {
     /// Decoded and converted, waiting for its timeline time.
     pending: Option<(Arc<VideoFrame>, f64)>,
     shown: Option<f64>,
+    /// Where the playhead is meant to be: the frame on screen, or where the
+    /// last seek was going if it was cut short.
+    wanted: f64,
+    /// While looping: the timeline time at which to go back to the range's
+    /// start (when the frame past its end would have been shown).
+    loop_due: Option<f64>,
     last_position_event: Instant,
     /// Commands taken off the channel but not handled yet, in order.
     backlog: VecDeque<PlayerCmd>,
@@ -93,6 +99,7 @@ struct Player<R: tauri::Runtime> {
 impl<R: tauri::Runtime> Player<R> {
     fn show(&mut self, frame: Arc<VideoFrame>, time: f64, report: bool) {
         self.shown = Some(time);
+        self.wanted = time;
         self.upgrade = self.video.as_ref().is_some_and(|v| v.substituted_at(time)).then_some(time);
         self.slot.put(frame);
         let _ = self.render.send(RenderMsg::FrameReady);
@@ -103,7 +110,7 @@ impl<R: tauri::Runtime> Player<R> {
 
     fn report_position(&mut self) {
         self.last_position_event = Instant::now();
-        let time = self.shown.unwrap_or(0.0);
+        let time = self.at();
         let _ = self.app.emit("preview://position", Position { time, playing: self.playing });
     }
 
@@ -147,7 +154,15 @@ impl<R: tauri::Runtime> Player<R> {
         }
     }
 
+    /// The playhead: the frame on screen, or where it was meant to go.
+    fn at(&self) -> f64 {
+        self.shown.unwrap_or(self.wanted)
+    }
+
     fn handle(&mut self, cmd: PlayerCmd, rx: &Receiver<PlayerCmd>) {
+        // Any command can move or stop playback; a loop still due is worked
+        // out again from where it leaves things.
+        self.loop_due = None;
         match cmd {
             PlayerCmd::SetProject(project) => self.set_project(project),
             PlayerCmd::Play => {
@@ -160,8 +175,8 @@ impl<R: tauri::Runtime> Player<R> {
                     }
                     self.playing = true;
                     self.originals = None;
-                    self.anchor = (Instant::now(), self.shown.unwrap_or(0.0));
-                    self.audio.play_from(self.shown.unwrap_or(0.0));
+                    self.anchor = (Instant::now(), self.at());
+                    self.audio.play_from(self.at());
                     self.report_position();
                 }
             }
@@ -194,7 +209,7 @@ impl<R: tauri::Runtime> Player<R> {
                 // Reopen the media whose file changed, keeping the rest. The
                 // sound doesn't change, so it plays on undisturbed.
                 if let Some(video) = self.video.take() {
-                    let t = self.shown.unwrap_or(0.0);
+                    let t = self.at();
                     self.video = Some(TimelineVideo::reusing(video.project().clone(), Some(video), self.paths.clone()));
                     self.pending = None;
                     self.shown = None;
@@ -216,6 +231,9 @@ impl<R: tauri::Runtime> Player<R> {
     fn loop_back(&mut self) {
         if let Some((start, _)) = self.looping {
             self.pending = None;
+            // Seek even when the start is the frame on screen (a range one
+            // frame long), so the decoder and sound go back too.
+            self.shown = None;
             self.seek_to(start, false);
             if let Some(shown) = self.shown {
                 self.anchor = (Instant::now(), shown);
@@ -225,7 +243,7 @@ impl<R: tauri::Runtime> Player<R> {
     }
 
     fn set_project(&mut self, project: Arc<Project>) {
-        let t = self.shown.unwrap_or(0.0);
+        let t = self.at();
         let audio = self.audio.format().map(|(rate, channels)| {
             Box::new(TimelineAudio::new(project.clone(), rate, channels)) as Box<dyn super::audio::AudioSource>
         });
@@ -251,6 +269,7 @@ impl<R: tauri::Runtime> Player<R> {
             return;
         }
         self.pending = None;
+        self.wanted = t;
         let start = Instant::now();
         let generation = self.generation.load(Ordering::Acquire);
         let cancelled = || self.generation.load(Ordering::Acquire) != generation;
@@ -325,20 +344,19 @@ impl<R: tauri::Runtime> Player<R> {
                 Err(()) => return,
             }
 
-            if self.pending.is_none() {
+            if self.pending.is_none() && self.loop_due.is_none() {
                 // Behind the audio clock: skip frames rather than drift.
                 let (now_t, audio_clock) = self.clock(Instant::now());
                 let drop_before = audio_clock.then_some(now_t);
                 let next = self.video.as_mut().map(|v| v.next(drop_before));
                 match next {
-                    Some(Ok(Some(shown))) if self.loops_back(shown.time) => {
-                        self.loop_back();
-                        continue;
-                    }
+                    // Past the loop's end: go back when that frame is due,
+                    // not straight away, so a short range still takes its
+                    // time.
+                    Some(Ok(Some(shown))) if self.loops_back(shown.time) => self.loop_due = Some(shown.time),
                     Some(Ok(Some(shown))) => self.pending = Some((shown.frame, shown.time)),
                     Some(Ok(None)) if self.looping.is_some() && self.shown.is_some() => {
-                        self.loop_back();
-                        continue;
+                        self.loop_due = Some(self.video.as_ref().map_or(0.0, TimelineVideo::duration));
                     }
                     Some(Ok(None)) | None => {
                         self.playing = false;
@@ -355,7 +373,11 @@ impl<R: tauri::Runtime> Player<R> {
                     }
                 }
             }
-            let Some((frame, time)) = self.pending.clone() else { continue };
+            let (frame, time) = match (self.pending.clone(), self.loop_due) {
+                (Some((frame, time)), _) => (Some(frame), time),
+                (None, Some(time)) => (None, time),
+                (None, None) => continue,
+            };
 
             let now = Instant::now();
             let (now_t, audio_clock) = self.clock(now);
@@ -382,7 +404,13 @@ impl<R: tauri::Runtime> Player<R> {
                 self.anchor = (now, time);
             }
             self.pending = None;
-            self.show(frame, time, false);
+            match frame {
+                Some(frame) => self.show(frame, time, false),
+                None => {
+                    self.loop_due = None;
+                    self.loop_back();
+                }
+            }
         }
     }
 }
@@ -410,6 +438,8 @@ pub fn run(
         anchor: (Instant::now(), 0.0),
         pending: None,
         shown: None,
+        wanted: 0.0,
+        loop_due: None,
         last_position_event: Instant::now(),
         backlog: VecDeque::new(),
         looping: None,
@@ -439,6 +469,8 @@ mod tests {
             anchor: (Instant::now(), 0.0),
             pending: None,
             shown: None,
+            wanted: 0.0,
+            loop_due: None,
             last_position_event: Instant::now(),
             backlog: VecDeque::new(),
             looping: None,
@@ -546,6 +578,67 @@ mod tests {
         player.handle(PlayerCmd::SetMediaPaths(None), &rx);
         assert_eq!(width(&player), Some(1280));
         assert_eq!(player.upgrade, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A loop one frame long goes back once per frame, rather than spinning
+    /// or never going back.
+    #[test]
+    fn a_one_frame_loop_takes_a_frame_each_time() {
+        use crate::project::{Clip, ClipId, Op, Project, Time, TrackKind, edit};
+        use std::path::Path;
+        use std::process::Command;
+        use std::sync::atomic::AtomicUsize;
+        use tauri::Listener;
+
+        if !Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success()) {
+            return;
+        }
+        decode::init().unwrap();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("player-loop-tests-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip_path = dir.join("clip.mp4");
+        let status = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=25", "-t", "1"])
+            .args(["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"])
+            .arg(&clip_path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let mut p = Project::default();
+        p.apply(Op::SetSettings { settings: crate::project::Settings { rate: crate::project::Rate { num: 25, den: 1 }, ..Default::default() } }).unwrap();
+        let op = edit::add_media(&p, clip_path, Time::from_secs_f64(1.0), true, false);
+        let Op::AddMedia { media: ref m } = op else { unreachable!() };
+        let media = m.id;
+        p.apply(op).unwrap();
+        let op = edit::add_track(&p, TrackKind::Video, "V1", 0);
+        let Op::AddTrack { track: ref t, .. } = op else { unreachable!() };
+        let track = t.id;
+        p.apply(op).unwrap();
+        let clip = Clip { id: ClipId(p.new_id()), media, start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_secs_f64(1.0), sound: false };
+        p.apply(Op::AddClip { track, clip }).unwrap();
+
+        let mut player = player();
+        let seeks = Arc::new(AtomicUsize::new(0));
+        let counter = seeks.clone();
+        player.app.listen_any("preview://seek", move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        let (tx, rx) = mpsc::channel();
+        player.handle(PlayerCmd::SetProject(Arc::new(p)), &rx);
+        player.handle(PlayerCmd::SetLoop(Some((0.4, 0.44))), &rx);
+        player.handle(PlayerCmd::Seek(0.4), &rx);
+        let before = seeks.load(Ordering::SeqCst);
+        let driver = std::thread::spawn(move || {
+            tx.send(PlayerCmd::Play).unwrap();
+            std::thread::sleep(Duration::from_millis(400));
+            tx.send(PlayerCmd::Pause).unwrap();
+        });
+        player.run(rx);
+        driver.join().unwrap();
+        // About ten frames' time: about ten trips back to the start.
+        let loops = seeks.load(Ordering::SeqCst) - before;
+        assert!((4..=20).contains(&loops), "{loops} loops in 400 ms");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

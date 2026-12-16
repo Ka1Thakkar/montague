@@ -31,9 +31,15 @@ function brief(input: unknown) {
 
 export function AgentPanel({
   changesets,
+  session,
+  shown,
   onError,
 }: {
   changesets: Changeset[];
+  /// The open project's session; ticks belong to it.
+  session: number | null;
+  /// Hidden rather than unmounted, so a run and its log carry on.
+  shown: boolean;
   onError: (e: unknown) => void;
 }) {
   const [entries, setEntries] = useState<Entry[]>([]);
@@ -43,6 +49,8 @@ export function AgentPanel({
   /// Proposals left unticked, by id; everything else is applied.
   const [skipped, setSkipped] = useState<Set<number>>(new Set());
   const logRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => setSkipped(new Set()), [session]);
 
   useEffect(() => {
     const unlisten = listen<RunEvent>("agent://event", ({ payload: e }) => {
@@ -69,7 +77,7 @@ export function AgentPanel({
 
   useEffect(() => {
     logRef.current?.scrollTo({ top: logRef.current.scrollHeight });
-  }, [entries]);
+  }, [entries, shown]);
 
   const send = async () => {
     const text = prompt.trim();
@@ -89,9 +97,10 @@ export function AgentPanel({
   };
 
   const apply = (c: Changeset) => {
-    const chosen = c.proposals.filter((p) => !skipped.has(p.id)).map((p) => p.id);
-    const only = chosen.length === c.proposals.length ? null : chosen;
-    if (only && !only.length) return;
+    // Always the ids shown ticked: the changeset may gain proposals between
+    // this render and the apply, and those weren't chosen.
+    const only = c.proposals.filter((p) => !skipped.has(p.id)).map((p) => p.id);
+    if (!only.length) return;
     invoke("changeset_apply", { id: c.id, only }).catch(onError);
   };
 
@@ -104,7 +113,7 @@ export function AgentPanel({
     });
 
   return (
-    <aside className="agent">
+    <aside className="agent" hidden={!shown}>
       <div className="agent-head">
         <span className="agent-title">Agent</span>
         <span className="spacer" />

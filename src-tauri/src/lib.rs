@@ -55,6 +55,13 @@ pub fn run() {
             speech::speech_model_download,
             speech::speech_model_cancel,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event
+                && let Some(agents) = tauri::Manager::try_state::<agents::Agents>(app)
+            {
+                agents::stop(&agents);
+            }
+        });
 }

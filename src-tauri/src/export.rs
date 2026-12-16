@@ -33,6 +33,8 @@ pub enum ExportError {
     Empty,
     /// No H.264 or AAC encoder in this FFmpeg build.
     NoEncoder(&'static str),
+    /// The output is one of the project's own media files.
+    WouldOverwriteSource(PathBuf),
     Cancelled,
     Ffmpeg(ffmpeg::Error),
     Io(std::io::Error),
@@ -43,6 +45,9 @@ impl fmt::Display for ExportError {
         match self {
             ExportError::Empty => f.write_str("the timeline is empty"),
             ExportError::NoEncoder(what) => write!(f, "FFmpeg has no {what} encoder"),
+            ExportError::WouldOverwriteSource(p) => {
+                write!(f, "{} is used in the project, so the export can't replace it", p.display())
+            }
             ExportError::Cancelled => f.write_str("export cancelled"),
             ExportError::Ffmpeg(e) => write!(f, "FFmpeg: {e}"),
             ExportError::Io(e) => e.fmt(f),
@@ -83,6 +88,13 @@ pub fn export(project: Arc<Project>, out: &Path, progress: &mut dyn FnMut(f64) -
     let duration = project.duration();
     if duration.0 <= 0 {
         return Err(ExportError::Empty);
+    }
+    let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    };
+    if let Some(m) = project.media.values().find(|m| same(&m.path, out)) {
+        return Err(ExportError::WouldOverwriteSource(m.path.clone()));
     }
     let partial = partial_path(out);
     let result = write(project, &partial, progress);
@@ -313,6 +325,11 @@ impl Scaler {
             }
         }
 
+        // The output is BT.709; swscale won't convert between YUV matrices.
+        if src.matrix == 1 {
+            bt601_to_bt709(source, src.full_range);
+        }
+
         let stale = !matches!(&self.context, Some((f, a, b, c, d, _)) if *f == format && *a == sw && *b == sh && *c == fw && *d == fh);
         if stale {
             let ctx = scaling::Context::get(format, sw, sh, Pixel::YUV420P, fw, fh, scaling::Flags::BICUBIC)?;
@@ -346,5 +363,44 @@ impl Scaler {
             }
         }
         Ok(())
+    }
+}
+
+/// Converts a 4:2:0 picture's colours from the BT.601 matrix to BT.709 in
+/// place, so they look the same once the file is tagged BT.709.
+fn bt601_to_bt709(picture: &mut frame::Video, full_range: bool) {
+    // YCbCr to YCbCr (Y in 0..1, chroma in -0.5..0.5), from the two
+    // standards' RGB matrices.
+    const Y_CB: f32 = -0.115_549_75;
+    const Y_CR: f32 = -0.207_937_64;
+    const CB_CB: f32 = 1.018_639_7;
+    const CB_CR: f32 = 0.114_617_95;
+    const CR_CB: f32 = 0.075_049_45;
+    const CR_CR: f32 = 1.025_327_1;
+    // Chroma codes span 224 steps and luma 219 in limited range; both 255
+    // in full range.
+    let luma_per_chroma = if full_range { 1.0 } else { 219.0 / 224.0 };
+    let (w, h) = (picture.width() as usize, picture.height() as usize);
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    let (ys, cbs, crs) = (picture.stride(0), picture.stride(1), picture.stride(2));
+    let cb: Vec<u8> = picture.data(1).to_vec();
+    let cr: Vec<u8> = picture.data(2).to_vec();
+    let clamp = |v: f32| v.round().clamp(0.0, 255.0) as u8;
+
+    let luma = picture.data_mut(0);
+    for row in 0..h {
+        for col in 0..w {
+            let c = (row / 2) * cbs + col / 2;
+            let (b, r) = (f32::from(cb[c]) - 128.0, f32::from(cr[(row / 2) * crs + col / 2]) - 128.0);
+            let y = &mut luma[row * ys + col];
+            *y = clamp(f32::from(*y) + luma_per_chroma * (Y_CB * b + Y_CR * r));
+        }
+    }
+    for row in 0..ch {
+        for col in 0..cw {
+            let (b, r) = (f32::from(cb[row * cbs + col]) - 128.0, f32::from(cr[row * crs + col]) - 128.0);
+            picture.data_mut(1)[row * cbs + col] = clamp(128.0 + CB_CB * b + CB_CR * r);
+            picture.data_mut(2)[row * crs + col] = clamp(128.0 + CR_CB * b + CR_CR * r);
+        }
     }
 }

@@ -37,7 +37,7 @@ rmcp = { version = "3.13", default-features = false, features = ["base64", "macr
 hyper = { version = "1", features = ["server", "http1"] }
 http = "1"
 http-body-util = "0.1"
-tokio = { version = "1", features = ["net", "rt", "macros", "sync"] }
+tokio = { version = "1", features = ["net", "rt", "macros", "sync", "time"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "http1"] }
 whisper-rs = "0.16"
 
