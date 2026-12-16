@@ -1,5 +1,8 @@
 //! Render thread: owns the wgpu device and surface, uploads YUV planes as three
 //! R8 textures and draws them with a YUV→RGB shader.
+//!
+//! Only macOS makes a surface for it so far; the Linux preview comes later.
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
