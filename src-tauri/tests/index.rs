@@ -259,3 +259,40 @@ fn a_still_is_a_jpeg_in_the_display_shape_with_true_colours() {
         assert!((got - want).abs() <= 8, "{rgb:?}");
     }
 }
+
+#[test]
+fn descriptions_are_kept_searched_and_replaced() {
+    use montague_lib::index::descriptions::{DescribeError, Descriptions};
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("montague-descriptions-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // Any file will do: descriptions are keyed by the file, not read from it.
+    let media = dir.join("talk.mp4");
+    std::fs::write(&media, b"not really video").unwrap();
+    let store = dir.join("store");
+
+    let d = Descriptions::in_dir(store.clone());
+    d.describe(&media, 0.0, 4.0, "Wide shot of a kitchen, a woman at the counter", "Claude Code").unwrap();
+    d.describe(&media, 4.0, 9.5, "Close-up: hands chopping onions", "Claude Code").unwrap();
+    assert_eq!(d.describe(&media, 5.0, 5.0, "nothing", "Claude Code"), Err(DescribeError::BadSpan));
+    assert_eq!(d.describe(&media, 1.0, 2.0, "  ", "Claude Code"), Err(DescribeError::Empty));
+
+    // Kept on disk: a new store (a later session) finds them.
+    let later = Descriptions::in_dir(store.clone());
+    let found = later.search(&media, "KITCHEN woman");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].start, 0.0);
+    assert!(later.search(&media, "kitchen onions").is_empty(), "every word must appear");
+    assert_eq!(later.between(&media, 5.0, 6.0).len(), 1);
+
+    // The same stretch by the same author is a correction.
+    later.describe(&media, 4.0, 9.5, "Close-up: hands chopping garlic", "Claude Code").unwrap();
+    let all = later.between(&media, 0.0, f64::INFINITY);
+    assert_eq!(all.len(), 2);
+    assert!(all[1].text.contains("garlic"));
+
+    // An edited file is a different file.
+    std::fs::write(&media, b"something else entirely").unwrap();
+    assert!(Descriptions::in_dir(store).between(&media, 0.0, f64::INFINITY).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}

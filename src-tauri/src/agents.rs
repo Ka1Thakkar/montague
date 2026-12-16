@@ -99,7 +99,8 @@ pub fn setup(app: &AppHandle) -> Result<(), String> {
         runs: AtomicU64::new(1),
     });
 
-    let desk: Arc<dyn Desk> = Arc::new(AppDesk { app: app.clone(), index: Index::default() });
+    let descriptions = app.path().app_data_dir().map_err(|e| e.to_string())?.join("descriptions");
+    let desk: Arc<dyn Desk> = Arc::new(AppDesk { app: app.clone(), index: Index::with_descriptions_in(descriptions) });
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let server = match mcp::serve(desk.clone(), callers.clone(), PORT).await {

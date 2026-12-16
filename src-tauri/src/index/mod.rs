@@ -1,6 +1,8 @@
 //! What Montague knows about each media file, worked out once and then
-//! queried cheaply: loudness (for silences), shots and transcripts.
+//! queried cheaply: loudness (for silences), shots, transcripts, and what
+//! agents saw.
 
+pub mod descriptions;
 pub mod loudness;
 pub mod models;
 pub mod shots;
@@ -38,9 +40,16 @@ pub fn cache_key(original: &Path) -> Option<String> {
 pub struct Index {
     loudness: Mutex<HashMap<String, Option<Arc<Loudness>>>>,
     shots: Mutex<HashMap<String, Option<Arc<Shots>>>>,
+    /// What agents saw in each file.
+    pub descriptions: descriptions::Descriptions,
 }
 
 impl Index {
+    /// An index that keeps agents' descriptions in `dir`.
+    pub fn with_descriptions_in(dir: std::path::PathBuf) -> Index {
+        Index { descriptions: descriptions::Descriptions::in_dir(dir), ..Index::default() }
+    }
+
     /// `path`'s loudness, measured the first time it is asked for. `None`
     /// when the file has no sound.
     pub fn loudness(&self, path: &Path) -> Result<Option<Arc<Loudness>>, String> {

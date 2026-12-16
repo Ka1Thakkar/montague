@@ -203,6 +203,36 @@ pub struct GetFrames {
     width: Option<u32>,
 }
 
+#[derive(Deserialize, JsonSchema)]
+pub struct DescribeMedia {
+    /// The media file's id.
+    media: u64,
+    /// Seconds of the media file's own time.
+    start: f64,
+    end: f64,
+    /// What is on screen: people, places, objects, text, shot type, action.
+    /// Plain words that someone might later search for.
+    text: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct GetDescriptions {
+    /// The media file's id.
+    media: u64,
+    /// Only from here on, seconds of media time. Default the start.
+    start: Option<f64>,
+    /// Only before here. Default the end.
+    end: Option<f64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SearchDescriptions {
+    /// Words that must all appear, in any order. Case doesn't matter.
+    words: String,
+    /// Only this media file. Default all of the project's video.
+    media: Option<u64>,
+}
+
 /// At most this many pictures per get_frames call.
 const MAX_FRAMES: usize = 6;
 
@@ -576,6 +606,53 @@ impl Tools {
         Ok(CallToolResult::success(content))
     }
 
+    #[tool(description = "Write down what you saw in a stretch of a media file (from get_frames), so you and later sessions can search it with search_descriptions instead of looking again. Describing exactly the same stretch again replaces your earlier words. Doesn't change the edit.")]
+    fn describe_media(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<DescribeMedia>) -> Result<CallToolResult, ErrorData> {
+        let Some(path) = self.media_path(p.media) else { return refuse(format!("no media {}; get_timeline lists them", p.media)) };
+        match self.desk.index().descriptions.describe(&path, p.start, p.end, &p.text, &caller(&context).name) {
+            Ok(()) => ok(json!({ "media": p.media, "start": p.start, "end": p.end, "kept": true })),
+            Err(e) => refuse(e.to_string()),
+        }
+    }
+
+    #[tool(description = "What has been written about a media file's picture with describe_media, in media time order.")]
+    fn get_descriptions(&self, Parameters(p): Parameters<GetDescriptions>) -> Result<CallToolResult, ErrorData> {
+        let Some(path) = self.media_path(p.media) else { return refuse(format!("no media {}; get_timeline lists them", p.media)) };
+        let (start, end) = (p.start.unwrap_or(0.0), p.end.unwrap_or(f64::INFINITY));
+        if start.is_nan() || end.is_nan() || end < start {
+            return refuse("start must come before end");
+        }
+        let found = self.desk.index().descriptions.between(&path, start, end);
+        ok(json!({ "media": p.media, "descriptions": found }))
+    }
+
+    #[tool(description = "Find stretches of footage by what was written about their picture with describe_media. Every word must appear.")]
+    fn search_descriptions(&self, Parameters(p): Parameters<SearchDescriptions>) -> Result<CallToolResult, ErrorData> {
+        let mut media: Vec<(u64, std::path::PathBuf)> = Vec::new();
+        self.desk.with_session(&mut |session| {
+            media = session
+                .project()
+                .media
+                .values()
+                .filter(|m| m.has_video && p.media.is_none_or(|id| id == m.id.0))
+                .map(|m| (m.id.0, m.path.clone()))
+                .collect();
+            Changed::Nothing
+        });
+        if let Some(id) = p.media
+            && media.is_empty()
+        {
+            return refuse(format!("no video media {id}; get_timeline lists them"));
+        }
+        let mut matches = Vec::new();
+        for (id, path) in media {
+            for d in self.desk.index().descriptions.search(&path, &p.words) {
+                matches.push(json!({ "media": id, "start": d.start, "end": d.end, "text": d.text, "author": d.author }));
+            }
+        }
+        ok(json!({ "matches": matches }))
+    }
+
     #[tool(description = "What is said in a media file: sentences (and optionally each word) with their times in the media's own seconds. Transcribed in the background; if it isn't ready yet this says so.")]
     fn get_transcript(&self, Parameters(p): Parameters<GetTranscript>) -> Result<CallToolResult, ErrorData> {
         let Some(path) = self.media_path(p.media) else { return refuse(format!("no media {}; get_timeline lists them", p.media)) };
@@ -693,7 +770,8 @@ impl ServerHandler for Tools {
             .with_server_info(Implementation::new("montague", env!("CARGO_PKG_VERSION")))
             .with_instructions(
                 "Montague is a video editor. Read the timeline with get_timeline, what is said with get_transcript and search_transcript, quiet parts with find_silences, \
-                 shots with find_shots, and look at the picture with get_frames. \
+                 shots with find_shots, and look at the picture with get_frames. Write down what you see with describe_media, and \
+                 check search_descriptions before looking again. \
                  Changes you ask for are proposals: they go into your changeset, which the user reviews and applies in \
                  Montague. Prefer cut_media_ranges for removing material, since media time stays right as the timeline changes.",
             )

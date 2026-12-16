@@ -301,4 +301,15 @@ async fn an_agent_finds_shots_and_looks_at_frames() {
     let too_many = call(addr, "secret", "get_frames", json!({"times": [0, 1, 2, 3, 4, 5, 5.5]})).await.unwrap_err();
     assert!(too_many.contains("between 1 and 6"), "{too_many}");
     assert!(call(addr, "secret", "get_frames", json!({"times": [-1]})).await.is_err());
+
+    // What it saw, written down and found again.
+    call(addr, "secret", "describe_media", json!({"media": media, "start": 0.0, "end": 6.0, "text": "A colourful test pattern with a moving counter"}))
+        .await
+        .unwrap();
+    let found = call(addr, "secret", "search_descriptions", json!({"words": "test pattern"})).await.unwrap();
+    assert_eq!(found["matches"][0]["media"], media, "{found}");
+    assert_eq!(found["matches"][0]["author"], "Claude Code");
+    let listed = call(addr, "secret", "get_descriptions", json!({"media": media})).await.unwrap();
+    assert_eq!(listed["descriptions"].as_array().unwrap().len(), 1, "{listed}");
+    assert!(call(addr, "secret", "describe_media", json!({"media": media, "start": 3.0, "end": 1.0, "text": "x"})).await.is_err());
 }
