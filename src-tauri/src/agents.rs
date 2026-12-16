@@ -233,11 +233,17 @@ pub fn agent_start(app: AppHandle, agents: State<'_, Agents>, prompt: String) ->
                 text
             });
             let mut finished = false;
+            let mut failure: Option<String> = None;
+            let mut last_text = String::new();
             for line in stdout.map(BufReader::new).into_iter().flat_map(|r| r.lines()).map_while(Result::ok) {
                 for event in adapter::claude_events(&line) {
                     match &event {
                         AgentEvent::Started { session, .. } => *lock(&app.state::<Agents>().conversation) = Some(session.clone()),
-                        AgentEvent::Finished { .. } => finished = true,
+                        AgentEvent::Finished { error, .. } => {
+                            finished = true;
+                            failure = error.clone();
+                        }
+                        AgentEvent::Text { text } => last_text = text.clone(),
                         _ => {}
                     }
                     emit(event);
@@ -246,8 +252,8 @@ pub fn agent_start(app: AppHandle, agents: State<'_, Agents>, prompt: String) ->
             // Output ends when the process does (or is stopped).
             let status = lock(&child).take().map(|mut c| c.wait());
             let errors = errors.join().unwrap_or_default();
+            let stopped = status.is_none();
             if !finished {
-                let stopped = status.is_none();
                 let error = if stopped {
                     "stopped".to_string()
                 } else {
@@ -255,13 +261,44 @@ pub fn agent_start(app: AppHandle, agents: State<'_, Agents>, prompt: String) ->
                     let tail: Vec<&str> = tail.into_iter().rev().collect();
                     if tail.is_empty() { "Claude Code ended without an answer".into() } else { tail.join("\n") }
                 };
+                failure = Some(error.clone());
                 emit(AgentEvent::Finished { error: Some(error), cost_usd: None });
             }
             cleanup();
             lock(&app.state::<Agents>().running).take();
+            if !stopped {
+                tell_away_user(&app, failure.as_deref(), &last_text);
+            }
         })
         .map_err(|e| e.to_string())?;
     Ok(run)
+}
+
+/// When Montague isn't in front, says that the agent is done: a system
+/// notification, and the changesets waiting as a badge on the app's icon
+/// (cleared when the window comes back to the front).
+fn tell_away_user(app: &AppHandle, failure: Option<&str>, last_text: &str) {
+    let Some(window) = app.get_webview_window("main") else { return };
+    if window.is_focused().unwrap_or(true) {
+        return;
+    }
+    let waiting = app.state::<Workspace>().lock().session.changesets().iter().map(|c| c.proposals.len()).sum::<usize>();
+    let (title, body) = match failure {
+        Some(error) => ("The agent stopped with an error".to_string(), error.lines().last().unwrap_or(error).to_string()),
+        None if waiting > 0 => (
+            "The agent is done".to_string(),
+            format!("{waiting} proposed change{} to review", if waiting == 1 { "" } else { "s" }),
+        ),
+        None => ("The agent is done".to_string(), last_text.trim().to_string()),
+    };
+    let body: String = body.chars().take(180).collect();
+    use tauri_plugin_notification::NotificationExt;
+    if let Err(e) = app.notification().builder().title(title).body(body).show() {
+        eprintln!("[agents] couldn't show a notification: {e}");
+    }
+    if waiting > 0 {
+        let _ = window.set_badge_count(Some(waiting as i64));
+    }
 }
 
 /// Stops the agent's run, if one is going.

@@ -15,6 +15,13 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .on_window_event(|window, event| {
+            // Back in front: the badge has done its job.
+            if let tauri::WindowEvent::Focused(true) = event {
+                let _ = window.set_badge_count(None);
+            }
+        })
         .menu(workspace::menu)
         .on_menu_event(|app, event| workspace::on_menu_event(app, event.id().as_ref()))
         .setup(|app| {
