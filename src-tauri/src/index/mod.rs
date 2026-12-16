@@ -1,8 +1,10 @@
 //! What Montague knows about each media file, worked out once and then
-//! queried cheaply: loudness (for silences) and transcripts.
+//! queried cheaply: loudness (for silences), shots and transcripts.
 
 pub mod loudness;
 pub mod models;
+pub mod shots;
+pub mod stills;
 pub mod transcript;
 
 use std::collections::HashMap;
@@ -11,6 +13,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use loudness::Loudness;
+use shots::Shots;
 
 /// A name for files made from `original`: its stem plus a hash of its path,
 /// size and modification time, so an edited file gets a new name. `None` if
@@ -34,6 +37,7 @@ pub fn cache_key(original: &Path) -> Option<String> {
 #[derive(Default)]
 pub struct Index {
     loudness: Mutex<HashMap<String, Option<Arc<Loudness>>>>,
+    shots: Mutex<HashMap<String, Option<Arc<Shots>>>>,
 }
 
 impl Index {
@@ -48,5 +52,17 @@ impl Index {
         let measured = loudness::measure(path, &mut |_| true).map_err(|e| e.to_string())?.map(Arc::new);
         self.loudness.lock().unwrap_or_else(|e| e.into_inner()).insert(key, measured.clone());
         Ok(measured)
+    }
+
+    /// `path`'s shots, found the first time they are asked for. `None` when
+    /// the file has no picture.
+    pub fn shots(&self, path: &Path) -> Result<Option<Arc<Shots>>, String> {
+        let key = cache_key(path).ok_or_else(|| format!("can't read {}", path.display()))?;
+        if let Some(known) = self.shots.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return Ok(known.clone());
+        }
+        let found = shots::detect(path, &mut |_| true).map_err(|e| e.to_string())?.map(Arc::new);
+        self.shots.lock().unwrap_or_else(|e| e.into_inner()).insert(key, found.clone());
+        Ok(found)
     }
 }

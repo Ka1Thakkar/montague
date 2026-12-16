@@ -177,3 +177,85 @@ fn a_file_changed_in_place_is_measured_again() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!((first - 2.0).abs() < 0.1 && (second - 3.0).abs() < 0.1, "{first} then {second}");
 }
+
+fn ffmpeg_make(path: &Path, args: &[&str]) {
+    let status = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(args)
+        .arg(path)
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success());
+}
+
+#[test]
+fn shots_are_found_at_cuts_and_not_in_moving_pictures() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("montague-shots-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("cuts.mp4");
+    // Moving test pattern, then bars, then a continuous zoom into a fractal
+    // (all change, no cut), then the moving pattern again: cuts at 2, 4
+    // and 7 s at 25 fps.
+    ffmpeg_make(
+        &path,
+        &[
+            "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:duration=2",
+            "-f", "lavfi", "-i", "smptebars=size=320x180:rate=25:duration=2",
+            "-f", "lavfi", "-i", "mandelbrot=size=320x180:rate=25,trim=duration=3",
+            "-f", "lavfi", "-i", "testsrc=size=320x180:rate=25:duration=2",
+            "-filter_complex", "[0:v][1:v][2:v][3:v]concat=n=4:v=1:a=0,format=yuv420p[v]",
+            "-map", "[v]", "-c:v", "libx264", "-preset", "ultrafast", "-g", "250",
+        ],
+    );
+    let shots = montague_lib::index::shots::detect(&path, &mut |_| true).unwrap().expect("it has a picture");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(shots.cuts.len(), 3, "{shots:?}");
+    for (cut, want) in shots.cuts.iter().zip([2.0, 4.0, 7.0]) {
+        assert!((cut - want).abs() < 0.01, "{shots:?}");
+    }
+    assert!((shots.duration - 9.0).abs() < 0.05, "{shots:?}");
+    assert_eq!(shots.spans().len(), 4);
+}
+
+#[test]
+fn a_still_is_a_jpeg_in_the_display_shape_with_true_colours() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("montague-stills-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // HD orange encoded with the BT.709 matrix, stored anamorphic: 960×720
+    // pixels at 4:3 shown 1280×720.
+    let path = dir.join("orange.mp4");
+    ffmpeg_make(
+        &path,
+        &[
+            "-f", "lavfi", "-i", "color=c=0xE06010:size=960x720:rate=25", "-t", "1",
+            "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setsar=4/3",
+            "-colorspace", "bt709", "-c:v", "libx264", "-preset", "ultrafast", "-qp", "0",
+        ],
+    );
+    let frame = montague_lib::index::stills::media_frame(&path, 0.5).unwrap();
+    let jpeg = montague_lib::index::stills::jpeg(&frame, 320).unwrap();
+    assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
+    let still = dir.join("still.jpg");
+    std::fs::write(&still, &jpeg).unwrap();
+    let out = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(&still)
+        .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+        .output()
+        .expect("run ffmpeg");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(out.status.success());
+    // 320×180 is 16:9.
+    assert_eq!(out.stdout.len(), 320 * 180 * 3);
+    let i = (90 * 320 + 160) * 3;
+    let rgb = [out.stdout[i], out.stdout[i + 1], out.stdout[i + 2]].map(i32::from);
+    for (got, want) in rgb.iter().zip([0xE0, 0x60, 0x10]) {
+        assert!((got - want).abs() <= 8, "{rgb:?}");
+    }
+}

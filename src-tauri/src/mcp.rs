@@ -30,7 +30,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::net::TcpListener;
 
-use crate::index::Index;
+use crate::index::{Index, stills};
 use crate::index::transcript::{Status as TranscriptStatus, Transcripts};
 use crate::project::changeset::Intent;
 use crate::project::edit::Edge;
@@ -185,6 +185,26 @@ async fn answer(
 pub struct Tools {
     desk: Arc<dyn Desk>,
 }
+
+#[derive(Deserialize, JsonSchema)]
+pub struct FindShots {
+    /// The media file's id, from get_timeline.
+    media: u64,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct GetFrames {
+    /// Seconds: timeline time, or the media file's own time when media is
+    /// given. At most 6.
+    times: Vec<f64>,
+    /// Look inside this media file instead of at the timeline.
+    media: Option<u64>,
+    /// Width of each picture in pixels. Default 512, at most 1280.
+    width: Option<u32>,
+}
+
+/// At most this many pictures per get_frames call.
+const MAX_FRAMES: usize = 6;
 
 #[derive(Deserialize, JsonSchema)]
 pub struct FindSilences {
@@ -480,6 +500,82 @@ impl Tools {
         }))
     }
 
+    #[tool(description = "The shots in a media file's picture: where it cuts to something else, in the media's own time (seconds from the start of the file). Found once per file; the first call on a long file takes a while.")]
+    async fn find_shots(&self, Parameters(p): Parameters<FindShots>) -> Result<CallToolResult, ErrorData> {
+        let Some(path) = self.media_path(p.media) else { return refuse(format!("no media {}; get_timeline lists them", p.media)) };
+        let desk = self.desk.clone();
+        let found = tokio::task::spawn_blocking(move || desk.index().shots(&path))
+            .await
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        let shots = match found {
+            Ok(Some(s)) => s,
+            Ok(None) => return refuse("that file has no picture"),
+            Err(e) => return refuse(format!("couldn't read the picture: {e}")),
+        };
+        let round = |t: f64| (t * 1000.0).round() / 1000.0;
+        ok(json!({
+            "media": p.media,
+            "duration": round(shots.duration),
+            "shots": shots.spans().iter().map(|&(a, b)| json!({ "start": round(a), "end": round(b) })).collect::<Vec<_>>(),
+        }))
+    }
+
+    #[tool(description = "Look at the picture: JPEG frames at the given times, on the timeline (as it would be with your proposed changes) or inside one media file. Use it to check what is on screen, find a moment, or see how a cut looks.")]
+    async fn get_frames(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<GetFrames>) -> Result<CallToolResult, ErrorData> {
+        if p.times.is_empty() || p.times.len() > MAX_FRAMES {
+            return refuse(format!("give between 1 and {MAX_FRAMES} times"));
+        }
+        if p.times.iter().any(|t| !t.is_finite() || *t < 0.0) {
+            return refuse("times are seconds from 0");
+        }
+        let width = p.width.unwrap_or(512).clamp(64, 1280);
+        let source = match p.media {
+            Some(id) => match self.media_path(id) {
+                Some(path) => Ok(path),
+                None => return refuse(format!("no media {id}; get_timeline lists them")),
+            },
+            None => {
+                let caller = caller(&context);
+                let mut project = None;
+                self.desk.with_session(&mut |session| {
+                    let staged = open_changeset(session, &caller).and_then(|id| session.staged(id).ok());
+                    project = Some(Arc::new(staged.unwrap_or(session.project()).clone()));
+                    Changed::Nothing
+                });
+                let project = project.expect("with_session runs the closure");
+                if project.duration().0 <= 0 {
+                    return refuse("the timeline is empty");
+                }
+                Err(project)
+            }
+        };
+        let times = p.times.clone();
+        let made = tokio::task::spawn_blocking(move || -> Result<Vec<Vec<u8>>, String> {
+            let frames: Vec<Arc<crate::preview::VideoFrame>> = match source {
+                Ok(path) => times
+                    .iter()
+                    .map(|&t| stills::media_frame(&path, t).map(Arc::new))
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| e.to_string())?,
+                Err(project) => stills::timeline_frames(project, &times).map_err(|e| e.to_string())?,
+            };
+            frames.iter().map(|f| stills::jpeg(f, width).map_err(|e| e.to_string())).collect()
+        })
+        .await
+        .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        let jpegs = match made {
+            Ok(j) => j,
+            Err(e) => return refuse(format!("couldn't make the pictures: {e}")),
+        };
+        let place = if p.media.is_some() { "media time" } else { "timeline" };
+        let mut content = Vec::new();
+        for (t, jpeg) in p.times.iter().zip(&jpegs) {
+            content.push(ContentBlock::text(format!("{place} {t:.3} s")));
+            content.push(ContentBlock::image(stills::base64(jpeg), "image/jpeg"));
+        }
+        Ok(CallToolResult::success(content))
+    }
+
     #[tool(description = "What is said in a media file: sentences (and optionally each word) with their times in the media's own seconds. Transcribed in the background; if it isn't ready yet this says so.")]
     fn get_transcript(&self, Parameters(p): Parameters<GetTranscript>) -> Result<CallToolResult, ErrorData> {
         let Some(path) = self.media_path(p.media) else { return refuse(format!("no media {}; get_timeline lists them", p.media)) };
@@ -596,7 +692,8 @@ impl ServerHandler for Tools {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("montague", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-                "Montague is a video editor. Read the timeline with get_timeline, what is said with get_transcript and search_transcript, and quiet parts with find_silences. \
+                "Montague is a video editor. Read the timeline with get_timeline, what is said with get_transcript and search_transcript, quiet parts with find_silences, \
+                 shots with find_shots, and look at the picture with get_frames. \
                  Changes you ask for are proposals: they go into your changeset, which the user reviews and applies in \
                  Montague. Prefer cut_media_ranges for removing material, since media time stays right as the timeline changes.",
             )

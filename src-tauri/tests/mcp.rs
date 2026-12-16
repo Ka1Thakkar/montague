@@ -252,3 +252,53 @@ async fn an_agent_reads_and_searches_what_is_said() {
     transcripts.stop();
     let _ = std::fs::remove_dir_all(&cache);
 }
+
+/// A tool call's whole result, pictures included.
+async fn call_raw(addr: std::net::SocketAddr, token: &str, tool: &str, args: Value) -> Value {
+    let (status, body) =
+        post(addr, Some(token), &[], json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}})).await;
+    assert_eq!(status, 200, "{body}");
+    let reply: Value = serde_json::from_str(body.trim()).unwrap_or_else(|e| panic!("{e}: {body}"));
+    reply["result"].clone()
+}
+
+#[tokio::test]
+async fn an_agent_finds_shots_and_looks_at_frames() {
+    if !ffmpeg_available() {
+        return;
+    }
+    decode::init().unwrap();
+    let path = footage();
+    let desk = Arc::new(TestDesk::default());
+    desk.session.lock().unwrap().import(&[decode::probe(&path).unwrap()]).unwrap();
+    let callers = Arc::new(Callers::default());
+    callers.allow("secret", "Claude Code");
+    let server = mcp::serve(desk.clone(), callers, 0).await.unwrap();
+    let addr = server.addr;
+    let media = call(addr, "secret", "get_timeline", json!({})).await.unwrap()["media"][0]["id"].as_u64().unwrap();
+
+    // The test pattern moves but never cuts: one shot.
+    let found = call(addr, "secret", "find_shots", json!({"media": media})).await.unwrap();
+    let shots = found["shots"].as_array().unwrap();
+    assert_eq!(shots.len(), 1, "{found}");
+    assert_eq!(shots[0]["start"], 0.0);
+
+    // Two timeline frames: a caption and a JPEG each.
+    let result = call_raw(addr, "secret", "get_frames", json!({"times": [0.5, 3.0], "width": 256})).await;
+    assert_ne!(result["isError"], json!(true), "{result}");
+    let content = result["content"].as_array().unwrap();
+    assert_eq!(content.len(), 4, "{result}");
+    assert_eq!(content[0]["text"], "timeline 0.500 s");
+    assert_eq!(content[1]["type"], "image");
+    assert_eq!(content[1]["mimeType"], "image/jpeg");
+    // Base64 of a JPEG's FF D8 FF start.
+    assert!(content[1]["data"].as_str().unwrap().starts_with("/9j/"), "{}", &content[1]["data"].to_string()[..40]);
+    assert_ne!(content[1]["data"], content[3]["data"], "the pattern moves, so the frames differ");
+
+    // Inside the media file, and the limits.
+    let inside = call_raw(addr, "secret", "get_frames", json!({"times": [1.0], "media": media})).await;
+    assert_eq!(inside["content"][0]["text"], "media time 1.000 s");
+    let too_many = call(addr, "secret", "get_frames", json!({"times": [0, 1, 2, 3, 4, 5, 5.5]})).await.unwrap_err();
+    assert!(too_many.contains("between 1 and 6"), "{too_many}");
+    assert!(call(addr, "secret", "get_frames", json!({"times": [-1]})).await.is_err());
+}

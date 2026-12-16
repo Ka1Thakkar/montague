@@ -52,12 +52,12 @@ when it is ready, so seeking into long-GOP 4K footage stays quick; export
 always reads the originals.
 
 Agents edit through an MCP server on localhost: they read the timeline,
-transcripts and silences, and their changes arrive as changesets you apply or
-reject. Claude Code runs from the agent panel, and other MCP apps can connect
-with a token. Speech is transcribed on the Mac with whisper.cpp, with
-word-level times, once you download a speech model from the Speech dialog;
-agents can read and search the transcripts. Preview on other operating systems
-is not implemented yet.
+transcripts, silences and shots, look at frames as pictures, and their changes
+arrive as changesets you apply or reject. Claude Code runs from the agent
+panel, and other MCP apps can connect with a token. Speech is transcribed on
+the Mac with whisper.cpp, with word-level times, once you download a speech
+model from the Speech dialog; agents can read and search the transcripts.
+Preview on other operating systems is not implemented yet.
 
 ## Research basis and references
 
