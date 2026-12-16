@@ -5,12 +5,13 @@ import type { Changeset } from "./project";
 
 /// What an agent run reports (see `AgentEvent` in adapter.rs).
 type AgentEvent =
+  | { kind: "prompt"; text: string }
   | { kind: "started"; session: string; model: string | null }
   | { kind: "text"; text: string }
   | { kind: "toolCall"; id: string; tool: string; input: unknown }
   | { kind: "toolResult"; id: string; error: boolean; summary: string }
   | { kind: "finished"; error: string | null; costUsd: number | null };
-type RunEvent = AgentEvent & { run: number };
+type RunEvent = AgentEvent & { run: number; seq: number };
 
 type Entry =
   | { kind: "user"; text: string }
@@ -19,6 +20,24 @@ type Entry =
   | { kind: "error"; text: string };
 
 type Connection = { url: string | null; token: string };
+
+/// The log with one more event in it.
+function addEvent(log: Entry[], e: RunEvent): Entry[] {
+  switch (e.kind) {
+    case "prompt":
+      return [...log, { kind: "user", text: e.text }];
+    case "text":
+      return [...log, { kind: "text", text: e.text }];
+    case "toolCall":
+      return [...log, { kind: "tool", id: e.id, tool: e.tool, input: e.input }];
+    case "toolResult":
+      return log.map((x) => (x.kind === "tool" && x.id === e.id ? { ...x, result: { error: e.error, summary: e.summary } } : x));
+    case "finished":
+      return e.error ? [...log, { kind: "error", text: e.error }] : log;
+    default:
+      return log;
+  }
+}
 
 /// A tool call's arguments in a few words.
 function brief(input: unknown) {
@@ -34,6 +53,7 @@ export function AgentPanel({
   session,
   shown,
   onError,
+  onDetach,
 }: {
   changesets: Changeset[];
   /// The open project's session; ticks belong to it.
@@ -41,6 +61,8 @@ export function AgentPanel({
   /// Hidden rather than unmounted, so a run and its log carry on.
   shown: boolean;
   onError: (e: unknown) => void;
+  /// Opens the panel in a window of its own; absent when it is in one.
+  onDetach?: () => void;
 }) {
   const [entries, setEntries] = useState<Entry[]>([]);
   const [running, setRunning] = useState<number | null>(null);
@@ -49,36 +71,37 @@ export function AgentPanel({
   /// Proposals left unticked, by id; everything else is applied.
   const [skipped, setSkipped] = useState<Set<number>>(new Set());
   const logRef = useRef<HTMLDivElement>(null);
-  /// Runs already finished, in case one ends before agent_start returns.
-  const finished = useRef<Set<number>>(new Set());
-
   useEffect(() => setSkipped(new Set()), [session]);
 
+  // The conversation lives in the backend, so a panel opened later (or in
+  // another window) shows all of it: fetch it, then follow new events,
+  // skipping any the fetch already had.
   useEffect(() => {
-    const unlisten = listen<RunEvent>("agent://event", ({ payload: e }) => {
-      setEntries((log) => {
-        switch (e.kind) {
-          case "text":
-            return [...log, { kind: "text", text: e.text }];
-          case "toolCall":
-            return [...log, { kind: "tool", id: e.id, tool: e.tool, input: e.input }];
-          case "toolResult":
-            return log.map((x) => (x.kind === "tool" && x.id === e.id ? { ...x, result: { error: e.error, summary: e.summary } } : x));
-          case "finished":
-            return e.error ? [...log, { kind: "error", text: e.error }] : log;
-          default:
-            return log;
-        }
-      });
-      if (e.kind === "finished") {
-        finished.current.add(e.run);
-        setRunning((r) => (r === e.run ? null : r));
-      }
-    });
-    return () => {
-      unlisten.then((f) => f());
+    let seen: number | null = null;
+    const early: RunEvent[] = [];
+    const take = (e: RunEvent) => {
+      if (seen !== null && e.seq <= seen) return;
+      seen = e.seq;
+      setEntries((log) => addEvent(log, e));
+      if (e.kind === "prompt") setRunning(e.run);
+      if (e.kind === "finished") setRunning((r) => (r === e.run ? null : r));
     };
-  }, []);
+    const events = listen<RunEvent>("agent://event", ({ payload }) => (seen === null ? early.push(payload) : take(payload)));
+    const cleared = listen("agent://cleared", () => setEntries([]));
+    events
+      .then(() => invoke<{ events: RunEvent[]; running: number | null }>("agent_log"))
+      .then(({ events: all, running }) => {
+        setEntries(all.reduce(addEvent, []));
+        setRunning(running);
+        seen = all.length ? all[all.length - 1].seq : -1;
+        early.forEach(take);
+      })
+      .catch(onError);
+    return () => {
+      events.then((f) => f());
+      cleared.then((f) => f());
+    };
+  }, [onError]);
 
   useEffect(() => {
     logRef.current?.scrollTo({ top: logRef.current.scrollHeight });
@@ -87,11 +110,10 @@ export function AgentPanel({
   const send = async () => {
     const text = prompt.trim();
     if (!text || running !== null) return;
-    setEntries((log) => [...log, { kind: "user", text }]);
     setPrompt("");
     try {
-      const run = await invoke<number>("agent_start", { prompt: text });
-      if (!finished.current.has(run)) setRunning(run);
+      // The prompt comes back as the run's first event.
+      await invoke<number>("agent_start", { prompt: text });
     } catch (e) {
       setEntries((log) => [...log, { kind: "error", text: String(e) }]);
     }
@@ -99,7 +121,6 @@ export function AgentPanel({
 
   const newConversation = () => {
     invoke("agent_new_conversation").catch(onError);
-    setEntries([]);
   };
 
   const apply = (c: Changeset) => {
@@ -119,7 +140,7 @@ export function AgentPanel({
     });
 
   return (
-    <aside className="agent" hidden={!shown}>
+    <aside className={onDetach ? "agent" : "agent standalone"} hidden={!shown}>
       <div className="agent-head">
         <span className="agent-title">Agent</span>
         <span className="spacer" />
@@ -132,6 +153,11 @@ export function AgentPanel({
         >
           Connect…
         </button>
+        {onDetach && (
+          <button onClick={onDetach} title="Open the agent panel in a window of its own, for another screen">
+            Pop out
+          </button>
+        )}
       </div>
 
       <div className="agent-log" ref={logRef}>

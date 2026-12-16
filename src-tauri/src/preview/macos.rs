@@ -45,6 +45,22 @@ impl NativeView {
         Ok(Self { view, webview })
     }
 
+    /// Moves the view beneath another webview, such as one in a window of
+    /// its own. Its layer (and the wgpu surface drawing into it) comes along.
+    ///
+    /// # Safety
+    /// `webview` must be a valid `WKWebView` pointer, and this must run on the
+    /// main thread.
+    pub unsafe fn move_below(&mut self, webview: *mut c_void) -> Result<(), String> {
+        let webview: Retained<NSView> = unsafe { Retained::retain(webview.cast()) }.ok_or("null webview pointer")?;
+        let parent = unsafe { webview.superview() }.ok_or("webview has no superview")?;
+        // Kept alive by `self.view` while it is out of any superview.
+        self.view.removeFromSuperview();
+        let _: () = unsafe { msg_send![&parent, addSubview: &*self.view, positioned: NS_WINDOW_BELOW, relativeTo: &*webview] };
+        self.webview = webview;
+        Ok(())
+    }
+
     pub fn ns_view_ptr(&self) -> NonNull<c_void> {
         NonNull::from(&*self.view).cast()
     }
@@ -72,5 +88,10 @@ impl NativeView {
     /// Runs `f` against the installed view. Must be called on the main thread.
     pub fn with<R>(f: impl FnOnce(&NativeView) -> R) -> Option<R> {
         VIEW.with(|v| v.borrow().as_ref().map(f))
+    }
+
+    /// As [`NativeView::with`], able to change it.
+    pub fn with_mut<R>(f: impl FnOnce(&mut NativeView) -> R) -> Option<R> {
+        VIEW.with(|v| v.borrow_mut().as_mut().map(f))
     }
 }

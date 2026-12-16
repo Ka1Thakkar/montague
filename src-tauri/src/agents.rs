@@ -59,6 +59,42 @@ pub struct Agents {
     /// The conversation to continue, from the last run.
     conversation: Mutex<Option<String>>,
     runs: AtomicU64,
+    /// This conversation's events so far, so a panel opened later (in
+    /// another window, say) shows the whole of it.
+    log: Mutex<Log>,
+}
+
+#[derive(Default)]
+struct Log {
+    events: Vec<RunEvent>,
+    next_seq: u64,
+    /// The run going now.
+    active: Option<u64>,
+}
+
+/// Most events kept in the log; the oldest go first.
+const LOG_LIMIT: usize = 5000;
+
+/// The conversation so far, as `agent_log` gives it.
+#[derive(serde::Serialize)]
+pub struct AgentLog {
+    events: Vec<RunEvent>,
+    running: Option<u64>,
+}
+
+/// Keeps `event` in the log and sends it to every window.
+fn record(app: &AppHandle, run: u64, event: AgentEvent) {
+    let agents = app.state::<Agents>();
+    let mut log = lock(&agents.log);
+    let seq = log.next_seq;
+    log.next_seq += 1;
+    let event = RunEvent { run, seq, event };
+    if log.events.len() >= LOG_LIMIT {
+        log.events.remove(0);
+    }
+    log.events.push(event.clone());
+    // Sent with the log locked, so windows get events in the log's order.
+    let _ = app.emit("agent://event", event);
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -97,6 +133,7 @@ pub fn setup(app: &AppHandle) -> Result<(), String> {
         running: Mutex::new(None),
         conversation: Mutex::new(None),
         runs: AtomicU64::new(1),
+        log: Mutex::default(),
     });
 
     let descriptions = app.path().app_data_dir().map_err(|e| e.to_string())?.join("descriptions");
@@ -170,6 +207,9 @@ pub fn changeset_reject(app: AppHandle, workspace: State<'_, Workspace>, id: u64
 #[derive(Clone, serde::Serialize)]
 struct RunEvent {
     run: u64,
+    /// Counts up through the conversation: a window that fetched the log
+    /// skips events it already has.
+    seq: u64,
     #[serde(flatten)]
     event: AgentEvent,
 }
@@ -218,13 +258,13 @@ pub fn agent_start(app: AppHandle, agents: State<'_, Agents>, prompt: String) ->
     let child = Arc::new(Mutex::new(Some(child)));
     *running = Some(child.clone());
     drop(running);
+    lock(&agents.log).active = Some(run);
+    record(&app, run, AgentEvent::Prompt { text: prompt });
 
     std::thread::Builder::new()
         .name(format!("montague-agent-{run}"))
         .spawn(move || {
-            let emit = |event: AgentEvent| {
-                let _ = app.emit("agent://event", RunEvent { run, event });
-            };
+            let emit = |event: AgentEvent| record(&app, run, event);
             let errors = std::thread::spawn(move || {
                 let mut text = String::new();
                 if let Some(mut e) = stderr {
@@ -266,6 +306,13 @@ pub fn agent_start(app: AppHandle, agents: State<'_, Agents>, prompt: String) ->
             }
             cleanup();
             lock(&app.state::<Agents>().running).take();
+            {
+                let agents = app.state::<Agents>();
+                let mut log = lock(&agents.log);
+                if log.active == Some(run) {
+                    log.active = None;
+                }
+            }
             if !stopped {
                 tell_away_user(&app, failure.as_deref(), &last_text);
             }
@@ -318,10 +365,39 @@ pub fn stop(agents: &Agents) {
     }
 }
 
+/// The label of the agent panel's own window.
+pub const AGENT_WINDOW: &str = "agent";
+
+/// Opens the agent panel in a window of its own (or brings it forward). The
+/// main window hears `agent-window://closed` when it goes.
+#[tauri::command]
+pub fn agent_detach(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window(AGENT_WINDOW) {
+        return window.set_focus().map_err(|e| e.to_string());
+    }
+    tauri::WebviewWindowBuilder::new(&app, AGENT_WINDOW, tauri::WebviewUrl::default())
+        .title("Montague Agent")
+        .inner_size(420.0, 720.0)
+        .min_inner_size(320.0, 360.0)
+        .build()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 /// Starts the next prompt in a fresh conversation.
 #[tauri::command]
-pub fn agent_new_conversation(agents: State<'_, Agents>) {
+pub fn agent_new_conversation(app: AppHandle, agents: State<'_, Agents>) {
     lock(&agents.conversation).take();
+    let mut log = lock(&agents.log);
+    log.events.clear();
+    let _ = app.emit("agent://cleared", ());
+}
+
+/// The conversation so far, and the run going now.
+#[tauri::command]
+pub fn agent_log(agents: State<'_, Agents>) -> AgentLog {
+    let log = lock(&agents.log);
+    AgentLog { events: log.events.clone(), running: log.active }
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {

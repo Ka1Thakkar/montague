@@ -138,6 +138,10 @@ function App() {
   const [proxies, setProxies] = useState<Record<string, ProxyStatus>>({});
   const [useProxies, setUseProxies] = useState(loadProxiesEnabled);
   const [agentShown, setAgentShown] = useState(loadAgentShown);
+  /// The agent panel is in a window of its own.
+  const [agentDetached, setAgentDetached] = useState(false);
+  /// The window the preview picture is in.
+  const [previewHost, setPreviewHost] = useState("main");
   const changesets = snapshot?.changesets ?? [];
 
   useEffect(() => {
@@ -224,10 +228,30 @@ function App() {
     [],
   );
 
-  // Keep the native preview view glued to the transparent hole in the page.
+  useEffect(() => {
+    const host = listen<string>("preview://host", (e) => setPreviewHost(e.payload));
+    host
+      .then(() => invoke<string>("preview_host"))
+      .then(setPreviewHost)
+      .catch(fail);
+    const agentClosed = listen("agent-window://closed", () => setAgentDetached(false));
+    return () => {
+      host.then((f) => f());
+      agentClosed.then((f) => f());
+    };
+  }, [fail]);
+
+  const detachAgent = useCallback(() => {
+    invoke("agent_detach")
+      .then(() => setAgentDetached(true))
+      .catch(fail);
+  }, [fail]);
+
+  // Keep the native preview view glued to the transparent hole in the page,
+  // while the picture is in this window.
   useLayoutEffect(() => {
     const hole = holeRef.current;
-    if (!hole) return;
+    if (!hole || previewHost !== "main") return;
     const send = () => {
       const r = hole.getBoundingClientRect();
       invoke("preview_set_rect", {
@@ -246,7 +270,7 @@ function App() {
       observer.disconnect();
       window.removeEventListener("resize", send);
     };
-  }, [fail]);
+  }, [fail, previewHost]);
 
   /// Asks before throwing away unsaved changes.
   const confirmDiscard = useCallback(async () => {
@@ -588,12 +612,24 @@ function App() {
         </button>
         <Speech media={speechMedia} onError={fail} />
         <button
-          onClick={() => setAgentShown((a) => !a)}
-          aria-pressed={agentShown}
-          className={agentShown ? "on" : undefined}
-          title="Show or hide the agent panel"
+          onClick={() => (previewHost === "main" ? invoke("preview_detach") : invoke("preview_attach")).catch(fail)}
+          aria-pressed={previewHost !== "main"}
+          className={previewHost !== "main" ? "on" : undefined}
+          title={
+            previewHost === "main"
+              ? "Open the preview in a window of its own, for another screen or full screen"
+              : "Put the preview back in this window"
+          }
         >
-          Agent{!agentShown && changesets.length ? ` · ${changesets.length}` : ""}
+          Pop out preview
+        </button>
+        <button
+          onClick={() => (agentDetached ? detachAgent() : setAgentShown((a) => !a))}
+          aria-pressed={agentShown || agentDetached}
+          className={agentShown || agentDetached ? "on" : undefined}
+          title={agentDetached ? "Bring the agent window forward" : "Show or hide the agent panel"}
+        >
+          Agent{!agentShown && !agentDetached && changesets.length ? ` · ${changesets.length}` : ""}
         </button>
         {exporting !== null && (
           <span className="exporting">
@@ -618,6 +654,12 @@ function App() {
       <div className="stage">
         {/* Transparent: the wgpu view below the webview shows through here. */}
         <div className="preview-hole" ref={holeRef}>
+          {previewHost !== "main" && (
+            <div className="away">
+              <p>The preview is in its own window.</p>
+              <button onClick={() => invoke("preview_attach").catch(fail)}>Bring it back</button>
+            </div>
+          )}
           {snapshot && !hasClips && (
             <div className="empty">
               <p>Drop video or audio here, or import it.</p>
@@ -646,7 +688,13 @@ function App() {
             </div>
           )}
         </div>
-        <AgentPanel changesets={changesets} session={snapshot?.session ?? null} shown={agentShown} onError={fail} />
+        <AgentPanel
+          changesets={changesets}
+          session={snapshot?.session ?? null}
+          shown={agentShown && !agentDetached}
+          onError={fail}
+          onDetach={detachAgent}
+        />
       </div>
 
       <div className="bar controls">

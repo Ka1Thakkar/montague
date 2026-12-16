@@ -12,6 +12,8 @@ use serde_json::Value;
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum AgentEvent {
+    /// What the user asked for. Montague's own, never parsed from a CLI.
+    Prompt { text: String },
     /// The run started; `session` continues the conversation next time.
     Started { session: String, model: Option<String> },
     /// Something the agent said.

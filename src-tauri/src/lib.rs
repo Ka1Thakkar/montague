@@ -10,17 +10,39 @@ mod recovery;
 mod speech;
 mod workspace;
 
+use tauri::Manager;
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
-        .on_window_event(|window, event| {
+        .on_window_event(|window, event| match event {
             // Back in front: the badge has done its job.
-            if let tauri::WindowEvent::Focused(true) = event {
+            tauri::WindowEvent::Focused(true) => {
                 let _ = window.set_badge_count(None);
             }
+            tauri::WindowEvent::Destroyed => match window.label() {
+                // The others go with it, so Montague quits.
+                "main" => {
+                    for label in [preview::PREVIEW_WINDOW, agents::AGENT_WINDOW] {
+                        if let Some(other) = window.app_handle().get_webview_window(label) {
+                            let _ = other.destroy();
+                        }
+                    }
+                }
+                preview::PREVIEW_WINDOW if window.app_handle().get_webview_window("main").is_some() => {
+                    if let Err(e) = preview::host_in(window.app_handle(), "main") {
+                        eprintln!("[preview] {e}");
+                    }
+                }
+                agents::AGENT_WINDOW => {
+                    let _ = tauri::Emitter::emit(window.app_handle(), "agent-window://closed", ());
+                }
+                _ => {}
+            },
+            _ => {}
         })
         .menu(workspace::menu)
         .on_menu_event(|app, event| workspace::on_menu_event(app, event.id().as_ref()))
@@ -34,6 +56,13 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             preview::preview_set_rect,
+            preview::preview_detach,
+            preview::preview_host_here,
+            preview::preview_host,
+            preview::preview_attach,
+            preview::preview_displays,
+            preview::preview_fullscreen,
+            agents::agent_detach,
             preview::preview_play,
             preview::preview_pause,
             preview::preview_seek,
@@ -57,6 +86,7 @@ pub fn run() {
             agents::agent_start,
             agents::agent_stop,
             agents::agent_new_conversation,
+            agents::agent_log,
             speech::transcript_statuses,
             speech::transcript_get,
             speech::speech_models,
@@ -71,13 +101,13 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
-                if let Some(agents) = tauri::Manager::try_state::<agents::Agents>(app) {
+                if let Some(agents) = app.try_state::<agents::Agents>() {
                     agents::stop(&agents);
                 }
-                if let Some(exports) = tauri::Manager::try_state::<workspace::Exports>(app) {
+                if let Some(exports) = app.try_state::<workspace::Exports>() {
                     exports.stop();
                 }
-                if let Some(recoveries) = tauri::Manager::try_state::<recovery::Recoveries>(app) {
+                if let Some(recoveries) = app.try_state::<recovery::Recoveries>() {
                     recovery::clear(&recoveries);
                 }
             }

@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use audio::Volume;
 use player::PlayerCmd;
@@ -77,7 +77,13 @@ pub struct Preview {
     /// Read by the audio callback directly, so changing it never interrupts
     /// the player (or cancels a seek).
     volume: Arc<Volume>,
+    /// The window the picture is in: `main`, or [`PREVIEW_WINDOW`] when it
+    /// has been detached.
+    host: Mutex<String>,
 }
+
+/// The label of the preview's own window.
+pub const PREVIEW_WINDOW: &str = "preview";
 
 impl Preview {
     /// Plays this version of the project from now on.
@@ -123,7 +129,13 @@ pub fn setup(app: &AppHandle) -> Result<(), String> {
         .spawn(move || player::run(player_rx, player_render, player_slot, player_generation, player_volume, player_app))
         .map_err(|e| e.to_string())?;
 
-    app.manage(Preview { player: Mutex::new(player_tx), render: Mutex::new(render_tx), generation, volume });
+    app.manage(Preview {
+        player: Mutex::new(player_tx),
+        render: Mutex::new(render_tx),
+        generation,
+        volume,
+        host: Mutex::new("main".into()),
+    });
 
     #[cfg(target_os = "macos")]
     {
@@ -165,10 +177,119 @@ pub fn setup(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// Places the preview over a rect of the webview, in CSS pixels.
+/// Moves the picture into window `label`, which then places it with
+/// [`preview_set_rect`]. Windows hear `preview://host` with the label.
+pub fn host_in(app: &AppHandle, label: &str) -> Result<(), String> {
+    let label = label.to_string();
+    let announce = {
+        let app = app.clone();
+        move |label: String| {
+            *app.state::<Preview>().host.lock().unwrap() = label.clone();
+            let _ = app.emit("preview://host", label);
+        }
+    };
+    #[cfg(target_os = "macos")]
+    {
+        let window = app.get_webview_window(&label).ok_or_else(|| format!("no window {label}"))?;
+        window
+            .with_webview(move |webview| {
+                let inner = webview.inner();
+                // SAFETY: on the main thread, with the window's own webview.
+                match macos::NativeView::with_mut(|v| unsafe { v.move_below(inner) }) {
+                    Some(Ok(())) => announce(label),
+                    Some(Err(e)) => eprintln!("[preview] couldn't move the picture: {e}"),
+                    None => eprintln!("[preview] no picture to move"),
+                }
+            })
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    announce(label);
+    Ok(())
+}
+
+/// Opens the preview's own window (or brings it forward). Its page asks for
+/// the picture with [`preview_host_here`] once it is ready.
+#[tauri::command]
+pub fn preview_detach(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window(PREVIEW_WINDOW) {
+        return window.set_focus().map_err(|e| e.to_string());
+    }
+    tauri::WebviewWindowBuilder::new(&app, PREVIEW_WINDOW, tauri::WebviewUrl::default())
+        .title("Montague Preview")
+        .inner_size(960.0, 540.0)
+        .min_inner_size(320.0, 180.0)
+        .transparent(true)
+        .build()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Puts the picture in the calling window.
+#[tauri::command]
+pub fn preview_host_here(app: AppHandle, window: tauri::WebviewWindow) -> Result<(), String> {
+    host_in(&app, window.label())
+}
+
+/// Which window the picture is in.
+#[tauri::command]
+pub fn preview_host(preview: State<'_, Preview>) -> String {
+    preview.host.lock().unwrap().clone()
+}
+
+/// Closes the preview's window; the picture goes back to the main window.
+#[tauri::command]
+pub fn preview_attach(app: AppHandle) -> Result<(), String> {
+    match app.get_webview_window(PREVIEW_WINDOW) {
+        Some(window) => window.close().map_err(|e| e.to_string()),
+        None => host_in(&app, "main"),
+    }
+}
+
+#[derive(serde::Serialize)]
+pub struct Display {
+    name: String,
+    width: u32,
+    height: u32,
+}
+
+/// The displays, for showing the preview full screen on one of them.
+#[tauri::command]
+pub fn preview_displays(app: AppHandle) -> Result<Vec<Display>, String> {
+    let monitors = app.available_monitors().map_err(|e| e.to_string())?;
+    Ok(monitors
+        .iter()
+        .enumerate()
+        .map(|(i, m)| Display {
+            name: m.name().cloned().unwrap_or_else(|| format!("Display {}", i + 1)),
+            width: m.size().width,
+            height: m.size().height,
+        })
+        .collect())
+}
+
+/// Shows the preview's window full screen on display `display` (an index
+/// into [`preview_displays`]), or back in a window when `None`.
+#[tauri::command]
+pub fn preview_fullscreen(app: AppHandle, display: Option<usize>) -> Result<(), String> {
+    let window = app.get_webview_window(PREVIEW_WINDOW).ok_or("the preview isn't in its own window")?;
+    let Some(i) = display else { return window.set_fullscreen(false).map_err(|e| e.to_string()) };
+    let monitors = app.available_monitors().map_err(|e| e.to_string())?;
+    let monitor = monitors.get(i).ok_or("that display isn't connected")?;
+    if window.is_fullscreen().unwrap_or(false) {
+        window.set_fullscreen(false).map_err(|e| e.to_string())?;
+    }
+    // Into the display first: full screen fills the display the window is on.
+    let at = monitor.position();
+    window.set_position(tauri::PhysicalPosition::new(at.x + 40, at.y + 40)).map_err(|e| e.to_string())?;
+    window.set_fullscreen(true).map_err(|e| e.to_string())
+}
+
+/// Places the preview over a rect of the calling window's webview, in CSS
+/// pixels. Ignored from a window the picture isn't in.
 #[tauri::command]
 pub fn preview_set_rect(
-    app: AppHandle,
+    window: tauri::WebviewWindow,
     preview: State<'_, Preview>,
     x: f64,
     y: f64,
@@ -176,13 +297,24 @@ pub fn preview_set_rect(
     height: f64,
     scale: f64,
 ) -> Result<(), String> {
+    if *preview.host.lock().unwrap() != window.label() {
+        return Ok(());
+    }
     #[cfg(target_os = "macos")]
-    app.run_on_main_thread(move || {
-        macos::NativeView::with(|v| v.set_rect(x, y, width, height));
-    })
-    .map_err(|e| e.to_string())?;
+    {
+        let (app, label) = (window.app_handle().clone(), window.label().to_string());
+        window
+            .run_on_main_thread(move || {
+                // Checked again here, where moves happen: a rect sent just
+                // before the picture moved belongs to the old window.
+                if *app.state::<Preview>().host.lock().unwrap() == label {
+                    macos::NativeView::with(|v| v.set_rect(x, y, width, height));
+                }
+            })
+            .map_err(|e| e.to_string())?;
+    }
     #[cfg(not(target_os = "macos"))]
-    let _ = (app, x, y);
+    let _ = (x, y);
 
     let msg = RenderMsg::Resize {
         width: (width * scale).round() as u32,
