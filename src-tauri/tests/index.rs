@@ -151,3 +151,29 @@ fn a_file_has_the_known_checksum() {
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(sum.unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
 }
+
+#[test]
+fn a_file_changed_in_place_is_measured_again() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("montague-index-change-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tone.m4a");
+    let make = |seconds: &str| {
+        let status = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args(["-f", "lavfi", "-i", "sine=frequency=300:sample_rate=48000", "-t", seconds, "-c:a", "aac"])
+            .arg(&path)
+            .status()
+            .expect("run ffmpeg");
+        assert!(status.success());
+    };
+    let index = montague_lib::index::Index::default();
+    make("2");
+    let first = index.loudness(&path).unwrap().unwrap().duration();
+    make("3");
+    let second = index.loudness(&path).unwrap().unwrap().duration();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!((first - 2.0).abs() < 0.1 && (second - 3.0).abs() < 0.1, "{first} then {second}");
+}

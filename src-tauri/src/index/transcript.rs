@@ -389,6 +389,10 @@ pub struct Event {
 struct State {
     status: HashMap<PathBuf, Status>,
     ready: HashMap<PathBuf, Arc<Transcript>>,
+    /// Each file's [`super::cache_key`] when it was asked for; a file whose
+    /// key has changed since was edited, and its status and transcript are
+    /// out of date.
+    stamps: HashMap<PathBuf, String>,
     queue: VecDeque<PathBuf>,
     /// The model to use: its name and file.
     model: Option<(String, PathBuf)>,
@@ -411,7 +415,7 @@ impl Transcripts {
     pub fn start(dir: PathBuf, on_event: impl Fn(Event) + Send + Sync + 'static) -> Arc<Transcripts> {
         let transcripts = Arc::new(Transcripts {
             dir,
-            state: Mutex::new(State { status: HashMap::new(), ready: HashMap::new(), queue: VecDeque::new(), model: None, stopped: false }),
+            state: Mutex::new(State { status: HashMap::new(), ready: HashMap::new(), stamps: HashMap::new(), queue: VecDeque::new(), model: None, stopped: false }),
             wake: Condvar::new(),
             changed: Condvar::new(),
             cancel: AtomicBool::new(false),
@@ -467,7 +471,16 @@ impl Transcripts {
 
     /// Queues `media` unless it is done, queued or underway.
     pub fn request(&self, media: &Path) {
+        let stamp = super::cache_key(media);
         let mut state = self.lock();
+        if state.stamps.get(media) != stamp.as_ref() {
+            state.status.remove(media);
+            state.ready.remove(media);
+            match stamp {
+                Some(stamp) => state.stamps.insert(media.to_path_buf(), stamp),
+                None => state.stamps.remove(media),
+            };
+        }
         let status = match state.status.get(media) {
             Some(Status::Failed { .. }) | None if state.model.is_none() => Status::NeedsModel,
             Some(Status::Failed { .. }) | None => Status::Queued,
@@ -483,12 +496,19 @@ impl Transcripts {
         (self.on_event)(Event { media: media.to_path_buf(), status });
     }
 
+    /// `media`'s transcript, unless the file has changed since.
     pub fn get(&self, media: &Path) -> Option<Arc<Transcript>> {
-        self.lock().ready.get(media).cloned()
+        let stamp = super::cache_key(media);
+        let state = self.lock();
+        (state.stamps.get(media) == stamp.as_ref()).then(|| state.ready.get(media).cloned()).flatten()
     }
 
+    /// Where `media` has got to; `None` if it was never asked for or has
+    /// changed since, so [`Transcripts::request`] it.
     pub fn status(&self, media: &Path) -> Option<Status> {
-        self.lock().status.get(media).cloned()
+        let stamp = super::cache_key(media);
+        let state = self.lock();
+        (state.stamps.get(media) == stamp.as_ref()).then(|| state.status.get(media).cloned()).flatten()
     }
 
     /// Waits up to `timeout` for `media` to be done (or to fail, or to need a

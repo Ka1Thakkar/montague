@@ -74,6 +74,17 @@ impl Exports {
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Arc<AtomicBool>>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    /// Cancels the running export and waits a little for it to clear up its
+    /// partial file; for quitting.
+    pub fn stop(&self) {
+        let Some(cancel) = self.lock().clone() else { return };
+        cancel.store(true, Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while self.lock().is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 }
 
 #[derive(Clone, serde::Serialize)]

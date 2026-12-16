@@ -407,6 +407,18 @@ function App() {
         else if (paths.length) latest.current.importPaths(paths);
       }),
       getCurrentWindow().onCloseRequested(async (e) => {
+        if (latest.current.exporting !== null) {
+          const stop = await ask("An export is still running. Quitting stops it and leaves no file. Quit anyway?", {
+            title: "Export running",
+            kind: "warning",
+            okLabel: "Quit",
+            cancelLabel: "Cancel",
+          });
+          if (!stop) {
+            e.preventDefault();
+            return;
+          }
+        }
         if (latest.current.snapshot?.dirty) {
           const discard = await ask("Your changes to this project haven't been saved. Quit anyway?", {
             title: "Unsaved changes",

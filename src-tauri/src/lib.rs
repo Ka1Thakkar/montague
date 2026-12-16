@@ -58,10 +58,13 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app, event| {
-            if let tauri::RunEvent::Exit = event
-                && let Some(agents) = tauri::Manager::try_state::<agents::Agents>(app)
-            {
-                agents::stop(&agents);
+            if let tauri::RunEvent::Exit = event {
+                if let Some(agents) = tauri::Manager::try_state::<agents::Agents>(app) {
+                    agents::stop(&agents);
+                }
+                if let Some(exports) = tauri::Manager::try_state::<workspace::Exports>(app) {
+                    exports.stop();
+                }
             }
         });
 }

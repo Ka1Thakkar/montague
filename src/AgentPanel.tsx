@@ -49,6 +49,8 @@ export function AgentPanel({
   /// Proposals left unticked, by id; everything else is applied.
   const [skipped, setSkipped] = useState<Set<number>>(new Set());
   const logRef = useRef<HTMLDivElement>(null);
+  /// Runs already finished, in case one ends before agent_start returns.
+  const finished = useRef<Set<number>>(new Set());
 
   useEffect(() => setSkipped(new Set()), [session]);
 
@@ -68,7 +70,10 @@ export function AgentPanel({
             return log;
         }
       });
-      if (e.kind === "finished") setRunning((r) => (r === e.run ? null : r));
+      if (e.kind === "finished") {
+        finished.current.add(e.run);
+        setRunning((r) => (r === e.run ? null : r));
+      }
     });
     return () => {
       unlisten.then((f) => f());
@@ -85,7 +90,8 @@ export function AgentPanel({
     setEntries((log) => [...log, { kind: "user", text }]);
     setPrompt("");
     try {
-      setRunning(await invoke<number>("agent_start", { prompt: text }));
+      const run = await invoke<number>("agent_start", { prompt: text });
+      if (!finished.current.has(run)) setRunning(run);
     } catch (e) {
       setEntries((log) => [...log, { kind: "error", text: String(e) }]);
     }

@@ -536,7 +536,7 @@ impl Tools {
         ok(json!({ "matches": matches, "notTranscribed": pending }))
     }
 
-    #[tool(description = "Propose taking stretches of a media file's own time out of the timeline, wherever clips show them, closing the gaps on every track so they stay in sync. Use this for silences, filler and retakes: media time stays right however the timeline changes. Goes into your changeset for the user to review.")]
+    #[tool(description = "Propose taking stretches of a media file's own time out of the timeline, wherever its sound plays them (or its picture shows them, if it has no sound on the timeline), closing the gaps on every track so they stay in sync. Use this for silences, filler and retakes: media time stays right however the timeline changes. Goes into your changeset for the user to review.")]
     fn cut_media_ranges(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<CutMedia>) -> Result<CallToolResult, ErrorData> {
         if p.ranges.is_empty() {
             return refuse("give at least one range");

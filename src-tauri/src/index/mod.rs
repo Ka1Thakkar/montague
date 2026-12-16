@@ -7,7 +7,7 @@ pub mod transcript;
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use loudness::Loudness;
@@ -29,22 +29,24 @@ pub fn cache_key(original: &Path) -> Option<String> {
     Some(format!("{stem}-{:016x}", h.finish()))
 }
 
-/// Analyses kept for the files in use, by path.
+/// Analyses kept for the files in use, by [`cache_key`], so a file changed
+/// in place is measured again.
 #[derive(Default)]
 pub struct Index {
-    loudness: Mutex<HashMap<PathBuf, Option<Arc<Loudness>>>>,
+    loudness: Mutex<HashMap<String, Option<Arc<Loudness>>>>,
 }
 
 impl Index {
     /// `path`'s loudness, measured the first time it is asked for. `None`
     /// when the file has no sound.
     pub fn loudness(&self, path: &Path) -> Result<Option<Arc<Loudness>>, String> {
-        if let Some(known) = self.loudness.lock().unwrap_or_else(|e| e.into_inner()).get(path) {
+        let key = cache_key(path).ok_or_else(|| format!("can't read {}", path.display()))?;
+        if let Some(known) = self.loudness.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
             return Ok(known.clone());
         }
         // Measured unlocked: it takes a while and other files can go ahead.
         let measured = loudness::measure(path, &mut |_| true).map_err(|e| e.to_string())?.map(Arc::new);
-        self.loudness.lock().unwrap_or_else(|e| e.into_inner()).insert(path.to_path_buf(), measured.clone());
+        self.loudness.lock().unwrap_or_else(|e| e.into_inner()).insert(key, measured.clone());
         Ok(measured)
     }
 }

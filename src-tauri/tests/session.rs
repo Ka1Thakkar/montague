@@ -508,6 +508,31 @@ fn a_changeset_waits_for_the_user_and_applies_as_one_step() {
 }
 
 #[test]
+fn a_media_cut_follows_the_sound_when_it_is_slipped() {
+    use montague_lib::project::changeset::Intent;
+    let mut s = Session::default();
+    s.import(&[video("talk", 10.0)]).unwrap();
+    let talk = media_id(s.project(), "talk");
+    let picture = clip_ids(s.project(), TrackKind::Video)[0];
+    s.edit(&Edit::DetachSound { clips: vec![picture] }).unwrap();
+    // The sound now plays a second after the picture.
+    let sound = clip_ids(s.project(), TrackKind::Audio)[0];
+    s.edit(&Edit::Move { clips: vec![sound], by: 1.0, track: None }).unwrap();
+
+    let c = s.open_changeset("Cut a pause", "claude");
+    s.propose(c, "Cut 2–3 s", Intent::CutSource { media: talk, ranges: vec![(2.0, 3.0)] }).unwrap();
+    s.apply_changeset(c, None).unwrap();
+    // Taken out once, where it is heard (3–4 s on the timeline), not also
+    // where the picture shows it.
+    let sound = &track(s.project(), TrackKind::Audio, 0).clips;
+    let heard: Vec<(f64, f64)> =
+        sound.iter().map(|c| (c.source_in.as_secs_f64(), (c.source_in + c.duration).as_secs_f64())).collect();
+    assert_eq!(heard, vec![(0.0, 2.0), (3.0, 10.0)]);
+    let picture: i64 = track(s.project(), TrackKind::Video, 0).clips.iter().map(|c| c.duration.0).sum();
+    assert_eq!(picture, secs(9.0).0);
+}
+
+#[test]
 fn applying_part_of_a_changeset_cuts_the_right_media_time() {
     use montague_lib::project::changeset::Intent;
     let mut s = Session::default();

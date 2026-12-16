@@ -160,9 +160,14 @@ fn cut_source(project: &Project, media: MediaId, ranges: &[(f64, f64)]) -> Resul
         return Err(EditError::UnknownMedia(media).into());
     }
     let rate = project.settings.rate;
-    // Where on the timeline each range shows, on frames.
+    // Where on the timeline each range is heard, on frames. Ranges come
+    // from what is said or not said, so they follow the clips playing the
+    // media's sound: once the sound is detached and slipped out of line with
+    // the picture, the picture's own times would cut in the wrong places.
+    let clips = || project.tracks.iter().flat_map(|t| &t.clips).filter(|c| c.media == media);
+    let heard = clips().any(|c| c.sound);
     let mut cuts: Vec<(Time, Time)> = Vec::new();
-    for clip in project.tracks.iter().flat_map(|t| &t.clips).filter(|c| c.media == media) {
+    for clip in clips().filter(|c| c.sound || !heard) {
         let (source_in, source_out) = (clip.source_in.as_secs_f64(), (clip.source_in + clip.duration).as_secs_f64());
         let offset = clip.start.as_secs_f64() - source_in;
         for &(a, b) in ranges {
