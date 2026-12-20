@@ -11,7 +11,33 @@ type AgentEvent =
   | { kind: "toolCall"; id: string; tool: string; input: unknown }
   | { kind: "toolResult"; id: string; error: boolean; summary: string }
   | { kind: "finished"; error: string | null; costUsd: number | null };
-type RunEvent = AgentEvent & { run: number; seq: number };
+type RunEvent = AgentEvent & { conversation: number; run: number; seq: number };
+
+/// A conversation as the backend lists it (see `Summary` in conversations.rs).
+type Conversation = {
+  id: number;
+  title: string;
+  /// Who its changesets are from.
+  author: string;
+  running: number | null;
+} & ({ state: "new" | "working" | "done" | "stopped" } | { state: "failed"; error: string });
+
+/// What the list shows for a conversation. A finished one with proposals
+/// still to apply or reject is waiting for the user.
+function status(c: Conversation, changesets: Changeset[]): { key: string; label: string } {
+  if (c.state === "working") return { key: "working", label: "Working" };
+  if (changesets.some((cs) => cs.author === c.author && cs.proposals.length)) return { key: "waiting", label: "Waiting for you" };
+  switch (c.state) {
+    case "failed":
+      return { key: "failed", label: "Failed" };
+    case "stopped":
+      return { key: "stopped", label: "Stopped" };
+    case "done":
+      return { key: "done", label: "Done" };
+    default:
+      return { key: "new", label: "New" };
+  }
+}
 
 type Entry =
   | { kind: "user"; text: string }
@@ -65,7 +91,12 @@ export function AgentPanel({
   onDetach?: () => void;
 }) {
   const [entries, setEntries] = useState<Entry[]>([]);
-  const [running, setRunning] = useState<number | null>(null);
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  /// The conversation shown; the newest when none is chosen.
+  const [chosen, setChosen] = useState<number | null>(null);
+  const current = conversations.find((c) => c.id === chosen) ?? conversations[conversations.length - 1] ?? null;
+  const selected = current?.id ?? null;
+  const running = current?.running ?? null;
   const [prompt, setPrompt] = useState("");
   const [connecting, setConnecting] = useState<Connection | null>(null);
   /// Proposals left unticked, by id; everything else is applied.
@@ -73,35 +104,45 @@ export function AgentPanel({
   const logRef = useRef<HTMLDivElement>(null);
   useEffect(() => setSkipped(new Set()), [session]);
 
-  // The conversation lives in the backend, so a panel opened later (or in
-  // another window) shows all of it: fetch it, then follow new events,
-  // skipping any the fetch already had.
+  // Conversations live in the backend, so a panel opened later (or in
+  // another window) shows them all.
   useEffect(() => {
+    const updates = listen<Conversation[]>("agent://conversations", (e) => setConversations(e.payload));
+    updates
+      .then(() => invoke<Conversation[]>("agent_conversations"))
+      .then(setConversations)
+      .catch(onError);
+    return () => {
+      updates.then((f) => f());
+    };
+  }, [onError]);
+
+  // The shown conversation's log: fetch it, then follow new events, skipping
+  // any the fetch already had.
+  useEffect(() => {
+    setEntries([]);
+    if (selected === null) return;
     let seen: number | null = null;
     const early: RunEvent[] = [];
     const take = (e: RunEvent) => {
-      if (seen !== null && e.seq <= seen) return;
+      if (e.conversation !== selected || (seen !== null && e.seq <= seen)) return;
       seen = e.seq;
       setEntries((log) => addEvent(log, e));
-      if (e.kind === "prompt") setRunning(e.run);
-      if (e.kind === "finished") setRunning((r) => (r === e.run ? null : r));
     };
     const events = listen<RunEvent>("agent://event", ({ payload }) => (seen === null ? early.push(payload) : take(payload)));
-    const cleared = listen("agent://cleared", () => setEntries([]));
     events
-      .then(() => invoke<{ events: RunEvent[]; running: number | null }>("agent_log"))
-      .then(({ events: all, running }) => {
+      .then(() => invoke<{ events: RunEvent[]; running: number | null }>("agent_log", { conversation: selected }))
+      .then(({ events: all }) => {
         setEntries(all.reduce(addEvent, []));
-        setRunning(running);
         seen = all.length ? all[all.length - 1].seq : -1;
         early.forEach(take);
       })
-      .catch(onError);
+      // A conversation closed in another window: the list moves on.
+      .catch(() => {});
     return () => {
       events.then((f) => f());
-      cleared.then((f) => f());
     };
-  }, [onError]);
+  }, [selected]);
 
   useEffect(() => {
     logRef.current?.scrollTo({ top: logRef.current.scrollHeight });
@@ -109,18 +150,18 @@ export function AgentPanel({
 
   const send = async () => {
     const text = prompt.trim();
-    if (!text || running !== null) return;
+    if (!text || running !== null || selected === null) return;
     setPrompt("");
     try {
       // The prompt comes back as the run's first event.
-      await invoke<number>("agent_start", { prompt: text });
+      await invoke<number>("agent_start", { conversation: selected, prompt: text });
     } catch (e) {
       setEntries((log) => [...log, { kind: "error", text: String(e) }]);
     }
   };
 
   const newConversation = () => {
-    invoke("agent_new_conversation").catch(onError);
+    invoke<number>("agent_new_conversation").then(setChosen).catch(onError);
   };
 
   const apply = (c: Changeset) => {
@@ -144,7 +185,7 @@ export function AgentPanel({
       <div className="agent-head">
         <span className="agent-title">Agent</span>
         <span className="spacer" />
-        <button onClick={newConversation} disabled={running !== null} title="Start a fresh conversation">
+        <button onClick={newConversation} title="Start another conversation; others carry on">
           New
         </button>
         <button
@@ -159,6 +200,33 @@ export function AgentPanel({
           </button>
         )}
       </div>
+
+      {conversations.length > 1 && (
+        <ul className="agent-runs" aria-label="Conversations">
+          {conversations.map((c) => {
+            const st = status(c, changesets);
+            return (
+              <li key={c.id} className={c.id === selected ? "chosen" : undefined}>
+                <button className="agent-run" onClick={() => setChosen(c.id)} title={c.state === "failed" ? c.error : c.author}>
+                  <span className={`run-dot ${st.key}`} aria-hidden />
+                  <span className="run-title">{c.title || "New conversation"}</span>
+                  <span className="meta run-state">{st.label}</span>
+                </button>
+                {c.state !== "working" && (
+                  <button
+                    className="run-close"
+                    aria-label={`Close ${c.title || "conversation"}`}
+                    title="Close this conversation"
+                    onClick={() => invoke("agent_close_conversation", { conversation: c.id }).catch(onError)}
+                  >
+                    ×
+                  </button>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
 
       <div className="agent-log" ref={logRef}>
         {entries.length === 0 && (
@@ -233,7 +301,7 @@ export function AgentPanel({
           }}
         />
         {running !== null ? (
-          <button onClick={() => invoke("agent_stop").catch(onError)}>Stop</button>
+          <button onClick={() => invoke("agent_stop", { conversation: selected }).catch(onError)}>Stop</button>
         ) : (
           <button className="primary" onClick={send} disabled={!prompt.trim()}>
             Send

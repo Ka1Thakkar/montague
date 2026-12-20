@@ -1,5 +1,6 @@
 pub mod adapter;
 mod agents;
+mod conversations;
 pub mod export;
 pub mod index;
 pub mod mcp;
@@ -88,6 +89,8 @@ pub fn run() {
             agents::agent_stop,
             agents::agent_new_conversation,
             agents::agent_log,
+            agents::agent_conversations,
+            agents::agent_close_conversation,
             speech::transcript_statuses,
             speech::transcript_get,
             speech::speech_models,

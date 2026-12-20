@@ -2,15 +2,16 @@
 //! agent apps connect, and the changesets they propose, which the user
 //! applies or rejects here.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::Child;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::adapter::{self, AgentEvent};
+use crate::conversations::{Conversations, State as Outcome, Summary};
 
 use crate::index::Index;
 use crate::index::transcript::Transcripts;
@@ -54,47 +55,27 @@ pub struct Agents {
     /// The token agent apps connect with, kept across launches.
     token: Mutex<String>,
     url: Mutex<Option<String>>,
-    /// The agent running now, to stop it.
-    running: Mutex<Option<Arc<Mutex<Option<Child>>>>>,
-    /// The conversation to continue, from the last run.
-    conversation: Mutex<Option<String>>,
-    runs: AtomicU64,
-    /// This conversation's events so far, so a panel opened later (in
-    /// another window, say) shows the whole of it.
-    log: Mutex<Log>,
+    /// The conversations, with their logs, so a panel opened later (in
+    /// another window, say) shows all of them.
+    conversations: Mutex<Conversations>,
+    /// The process of each run going now, by run id, to stop it.
+    children: Mutex<HashMap<u64, Arc<Mutex<Option<Child>>>>>,
 }
 
-#[derive(Default)]
-struct Log {
-    events: Vec<RunEvent>,
-    next_seq: u64,
-    /// The run going now.
-    active: Option<u64>,
-}
-
-/// Most events kept in the log; the oldest go first.
-const LOG_LIMIT: usize = 5000;
-
-/// The conversation so far, as `agent_log` gives it.
-#[derive(serde::Serialize)]
-pub struct AgentLog {
-    events: Vec<RunEvent>,
-    running: Option<u64>,
-}
-
-/// Keeps `event` in the log and sends it to every window.
-fn record(app: &AppHandle, run: u64, event: AgentEvent) {
+/// Keeps `event` in its conversation's log and sends it to every window.
+fn record(app: &AppHandle, conversation: u64, run: u64, event: AgentEvent) {
     let agents = app.state::<Agents>();
-    let mut log = lock(&agents.log);
-    let seq = log.next_seq;
-    log.next_seq += 1;
-    let event = RunEvent { run, seq, event };
-    if log.events.len() >= LOG_LIMIT {
-        log.events.remove(0);
-    }
-    log.events.push(event.clone());
+    let mut all = lock(&agents.conversations);
     // Sent with the log locked, so windows get events in the log's order.
-    let _ = app.emit("agent://event", event);
+    if let Some(event) = all.record(conversation, run, event) {
+        let _ = app.emit("agent://event", event);
+    }
+}
+
+/// Tells every window the conversations' titles and states.
+fn publish_conversations(app: &AppHandle) {
+    let summaries = lock(&app.state::<Agents>().conversations).summaries();
+    let _ = app.emit("agent://conversations", summaries);
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -130,10 +111,8 @@ pub fn setup(app: &AppHandle) -> Result<(), String> {
         callers: callers.clone(),
         token: Mutex::new(token),
         url: Mutex::new(None),
-        running: Mutex::new(None),
-        conversation: Mutex::new(None),
-        runs: AtomicU64::new(1),
-        log: Mutex::default(),
+        conversations: Mutex::default(),
+        children: Mutex::default(),
     });
 
     let descriptions = app.path().app_data_dir().map_err(|e| e.to_string())?.join("descriptions");
@@ -203,41 +182,41 @@ pub fn changeset_reject(app: AppHandle, workspace: State<'_, Workspace>, id: u64
     inner.publish(&app, false)
 }
 
-/// An event from run `run`, as the UI receives it.
-#[derive(Clone, serde::Serialize)]
-struct RunEvent {
-    run: u64,
-    /// Counts up through the conversation: a window that fetched the log
-    /// skips events it already has.
-    seq: u64,
-    #[serde(flatten)]
-    event: AgentEvent,
-}
-
-/// Asks Claude Code to do `prompt`, continuing the conversation. Events
-/// arrive as `agent://event`; the run ends with a `finished` one.
+/// Asks Claude Code to do `prompt` in `conversation`, continuing it.
+/// Other conversations may be running meanwhile. Events arrive as
+/// `agent://event`; the run ends with a `finished` one.
 #[tauri::command]
-pub fn agent_start(app: AppHandle, agents: State<'_, Agents>, prompt: String) -> Result<u64, String> {
+pub fn agent_start(app: AppHandle, agents: State<'_, Agents>, conversation: u64, prompt: String) -> Result<u64, String> {
     let prompt = prompt.trim().to_string();
     if prompt.is_empty() {
         return Err("say what you'd like done".into());
     }
-    let mut running = lock(&agents.running);
-    if running.is_some() {
-        return Err("the agent is still working; stop it first".into());
-    }
     let cli = adapter::find_cli("claude").ok_or("Claude Code isn't installed, or isn't on the PATH (looked for `claude`)")?;
     let url = lock(&agents.url).clone().ok_or("Montague's MCP server isn't running")?;
-    let run = agents.runs.fetch_add(1, Ordering::Relaxed);
+    let (run, author, resume) = lock(&agents.conversations).begin(conversation, &prompt).map_err(|e| e.to_string())?;
+    let end = |outcome: Outcome| {
+        lock(&app.state::<Agents>().conversations).end(conversation, run, outcome);
+        publish_conversations(&app);
+    };
 
     // A token for this run only, in a config only the user can read.
-    let token = mcp::new_token().map_err(|e| e.to_string())?;
-    let dir = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("agents");
-    let workdir = dir.join("workdir");
-    std::fs::create_dir_all(&workdir).map_err(|e| e.to_string())?;
-    let config = dir.join(format!("run-{run}.json"));
-    write_private(&config, adapter::mcp_config(&url, &token).to_string().as_bytes())?;
-    agents.callers.allow(&token, "Claude Code");
+    let prepared = (|| {
+        let token = mcp::new_token().map_err(|e| e.to_string())?;
+        let dir = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("agents");
+        let workdir = dir.join("workdir");
+        std::fs::create_dir_all(&workdir).map_err(|e| e.to_string())?;
+        let config = dir.join(format!("run-{run}.json"));
+        write_private(&config, adapter::mcp_config(&url, &token).to_string().as_bytes())?;
+        Ok::<_, String>((token, workdir, config))
+    })();
+    let (token, workdir, config) = match prepared {
+        Ok(p) => p,
+        Err(e) => {
+            end(Outcome::Failed { error: e.clone() });
+            return Err(e);
+        }
+    };
+    agents.callers.allow(&token, &author);
     let cleanup = {
         let (callers, token, config) = (agents.callers.clone(), token.clone(), config.clone());
         move || {
@@ -246,25 +225,25 @@ pub fn agent_start(app: AppHandle, agents: State<'_, Agents>, prompt: String) ->
         }
     };
 
-    let resume = lock(&agents.conversation).clone();
     let mut child = match adapter::claude_command(&cli, &prompt, &config, resume.as_deref(), &workdir).spawn() {
         Ok(c) => c,
         Err(e) => {
             cleanup();
-            return Err(format!("could not start Claude Code: {e}"));
+            let error = format!("could not start Claude Code: {e}");
+            end(Outcome::Failed { error: error.clone() });
+            return Err(error);
         }
     };
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
     let child = Arc::new(Mutex::new(Some(child)));
-    *running = Some(child.clone());
-    drop(running);
-    lock(&agents.log).active = Some(run);
-    record(&app, run, AgentEvent::Prompt { text: prompt });
+    lock(&agents.children).insert(run, child.clone());
+    record(&app, conversation, run, AgentEvent::Prompt { text: prompt });
+    publish_conversations(&app);
 
     std::thread::Builder::new()
         .name(format!("montague-agent-{run}"))
         .spawn(move || {
-            let emit = |event: AgentEvent| record(&app, run, event);
+            let emit = |event: AgentEvent| record(&app, conversation, run, event);
             let errors = std::thread::spawn(move || {
                 let mut text = String::new();
                 if let Some(mut e) = stderr {
@@ -278,7 +257,6 @@ pub fn agent_start(app: AppHandle, agents: State<'_, Agents>, prompt: String) ->
             for line in stdout.map(BufReader::new).into_iter().flat_map(|r| r.lines()).map_while(Result::ok) {
                 for event in adapter::claude_events(&line) {
                     match &event {
-                        AgentEvent::Started { session, .. } => *lock(&app.state::<Agents>().conversation) = Some(session.clone()),
                         AgentEvent::Finished { error, .. } => {
                             finished = true;
                             failure = error.clone();
@@ -305,16 +283,17 @@ pub fn agent_start(app: AppHandle, agents: State<'_, Agents>, prompt: String) ->
                 emit(AgentEvent::Finished { error: Some(error), cost_usd: None });
             }
             cleanup();
-            lock(&app.state::<Agents>().running).take();
-            {
-                let agents = app.state::<Agents>();
-                let mut log = lock(&agents.log);
-                if log.active == Some(run) {
-                    log.active = None;
-                }
-            }
+            lock(&app.state::<Agents>().children).remove(&run);
+            let outcome = match (&failure, stopped) {
+                (_, true) => Outcome::Stopped,
+                (Some(error), false) => Outcome::Failed { error: error.clone() },
+                (None, false) => Outcome::Done,
+            };
+            lock(&app.state::<Agents>().conversations).end(conversation, run, outcome);
+            publish_conversations(&app);
             if !stopped {
-                tell_away_user(&app, failure.as_deref(), &last_text);
+                let title = lock(&app.state::<Agents>().conversations).title(conversation);
+                tell_away_user(&app, &title, failure.as_deref(), &last_text);
             }
         })
         .map_err(|e| e.to_string())?;
@@ -324,7 +303,7 @@ pub fn agent_start(app: AppHandle, agents: State<'_, Agents>, prompt: String) ->
 /// When Montague isn't in front, says that the agent is done: a system
 /// notification, and the changesets waiting as a badge on the app's icon
 /// (cleared when the window comes back to the front).
-fn tell_away_user(app: &AppHandle, failure: Option<&str>, last_text: &str) {
+fn tell_away_user(app: &AppHandle, conversation: &str, failure: Option<&str>, last_text: &str) {
     let Some(window) = app.get_webview_window("main") else { return };
     if window.is_focused().unwrap_or(true) {
         return;
@@ -339,6 +318,8 @@ fn tell_away_user(app: &AppHandle, failure: Option<&str>, last_text: &str) {
         None => ("The agent is done".to_string(), last_text.trim().to_string()),
     };
     let body: String = body.chars().take(180).collect();
+    // Which conversation, when several may be going.
+    let title = if conversation.is_empty() { title } else { format!("{title}: {conversation}") };
     use tauri_plugin_notification::NotificationExt;
     if let Err(e) = app.notification().builder().title(title).body(body).show() {
         eprintln!("[agents] couldn't show a notification: {e}");
@@ -348,20 +329,29 @@ fn tell_away_user(app: &AppHandle, failure: Option<&str>, last_text: &str) {
     }
 }
 
-/// Stops the agent's run, if one is going.
+/// Stops the run going in `conversation`, if there is one.
 #[tauri::command]
-pub fn agent_stop(agents: State<'_, Agents>) {
-    stop(&agents);
+pub fn agent_stop(agents: State<'_, Agents>, conversation: u64) {
+    let running = lock(&agents.conversations).log(conversation).ok().and_then(|(_, running)| running);
+    let child = running.and_then(|run| lock(&agents.children).get(&run).cloned());
+    if let Some(child) = child {
+        kill(&child);
+    }
 }
 
-/// Stops the agent's run and waits for its process to end; also used when
-/// Montague quits, so no agent carries on without it.
-pub fn stop(agents: &Agents) {
-    if let Some(child) = lock(&agents.running).as_ref()
-        && let Some(mut c) = lock(child).take()
-    {
+fn kill(child: &Mutex<Option<Child>>) {
+    if let Some(mut c) = lock(child).take() {
         let _ = c.kill();
         let _ = c.wait();
+    }
+}
+
+/// Stops every run and waits for their processes to end; used when
+/// Montague quits, so no agent carries on without it.
+pub fn stop(agents: &Agents) {
+    let children: Vec<_> = lock(&agents.children).values().cloned().collect();
+    for child in children {
+        kill(&child);
     }
 }
 
@@ -384,20 +374,40 @@ pub fn agent_detach(app: AppHandle) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// Starts the next prompt in a fresh conversation.
+/// Starts an empty conversation and returns its id.
 #[tauri::command]
-pub fn agent_new_conversation(app: AppHandle, agents: State<'_, Agents>) {
-    lock(&agents.conversation).take();
-    let mut log = lock(&agents.log);
-    log.events.clear();
-    let _ = app.emit("agent://cleared", ());
+pub fn agent_new_conversation(app: AppHandle, agents: State<'_, Agents>) -> u64 {
+    let id = lock(&agents.conversations).create();
+    publish_conversations(&app);
+    id
 }
 
-/// The conversation so far, and the run going now.
+/// Closes a conversation that isn't working.
 #[tauri::command]
-pub fn agent_log(agents: State<'_, Agents>) -> AgentLog {
-    let log = lock(&agents.log);
-    AgentLog { events: log.events.clone(), running: log.active }
+pub fn agent_close_conversation(app: AppHandle, agents: State<'_, Agents>, conversation: u64) -> Result<(), String> {
+    lock(&agents.conversations).close(conversation).map_err(|e| e.to_string())?;
+    publish_conversations(&app);
+    Ok(())
+}
+
+/// Every conversation, oldest first, with its state.
+#[tauri::command]
+pub fn agent_conversations(agents: State<'_, Agents>) -> Vec<Summary> {
+    lock(&agents.conversations).summaries()
+}
+
+/// One conversation so far, as `agent_log` gives it.
+#[derive(serde::Serialize)]
+pub struct AgentLog {
+    events: Vec<crate::conversations::RunEvent>,
+    running: Option<u64>,
+}
+
+/// Conversation `conversation`'s events so far, and its run going now.
+#[tauri::command]
+pub fn agent_log(agents: State<'_, Agents>, conversation: u64) -> Result<AgentLog, String> {
+    let (events, running) = lock(&agents.conversations).log(conversation).map_err(|e| e.to_string())?;
+    Ok(AgentLog { events, running })
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
