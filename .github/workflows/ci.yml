@@ -47,9 +47,17 @@ jobs:
         with:
           components: clippy
 
+      # The FFmpeg bindings' build script records where FFmpeg was found
+      # (on macOS, a versioned Homebrew folder), so a cache from another
+      # FFmpeg version fails to link.
+      - name: FFmpeg version
+        id: ffmpeg
+        run: echo "version=$(pkg-config --modversion libavutil libavcodec libavformat | tr '\n' '-')" >> "$GITHUB_OUTPUT"
+
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+          key: ffmpeg-${{ steps.ffmpeg.outputs.version }}
 
       - name: Clippy
         working-directory: src-tauri
