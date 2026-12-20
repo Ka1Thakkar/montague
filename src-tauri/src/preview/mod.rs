@@ -370,6 +370,15 @@ pub fn preview_play(preview: State<'_, Preview>) -> Result<(), String> {
     preview.player(PlayerCmd::Play)
 }
 
+/// Plays at `rate` times normal speed, negative backwards (J/K/L).
+#[tauri::command]
+pub fn preview_shuttle(preview: State<'_, Preview>, rate: f64) -> Result<(), String> {
+    if !rate.is_finite() {
+        return Err("the speed must be a number".into());
+    }
+    preview.player(PlayerCmd::Shuttle(rate))
+}
+
 #[tauri::command]
 pub fn preview_pause(preview: State<'_, Preview>) -> Result<(), String> {
     preview.player(PlayerCmd::Pause)

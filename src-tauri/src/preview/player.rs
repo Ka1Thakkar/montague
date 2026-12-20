@@ -23,6 +23,9 @@ pub enum PlayerCmd {
     /// where it is (within the new length) and playing on if it was.
     SetProject(Arc<Project>),
     Play,
+    /// Plays at this speed: 2 is twice as fast, -1 backwards. Sound plays
+    /// only at normal speed. 1 is the same as [`PlayerCmd::Play`].
+    Shuttle(f64),
     Pause,
     Seek(f64),
     /// Loops playback over `[start, end)` timeline seconds, or stops looping.
@@ -37,7 +40,12 @@ pub enum PlayerCmd {
 struct Position {
     time: f64,
     playing: bool,
+    /// Playback speed: 1 normally, negative backwards.
+    rate: f64,
 }
+
+/// The fastest shuttle speed, either way.
+pub const MAX_RATE: f64 = 8.0;
 
 #[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -70,6 +78,8 @@ struct Player<R: tauri::Runtime> {
     video: Option<TimelineVideo>,
     audio: Audio,
     playing: bool,
+    /// Playback speed while playing: 1 normally, negative backwards.
+    rate: f64,
     /// Wall-clock instant and media time that playback is anchored to, when
     /// there is no audio clock.
     anchor: (Instant, f64),
@@ -111,11 +121,11 @@ impl<R: tauri::Runtime> Player<R> {
     fn report_position(&mut self) {
         self.last_position_event = Instant::now();
         let time = self.at();
-        let _ = self.app.emit("preview://position", Position { time, playing: self.playing });
+        let _ = self.app.emit("preview://position", Position { time, playing: self.playing, rate: self.rate });
     }
 
     /// Media time playback has reached: the audio clock while audio plays,
-    /// else the wall clock from the anchor.
+    /// else the wall clock from the anchor, at the playback speed.
     fn clock(&mut self, now: Instant) -> (f64, bool) {
         if self.audio.take_failure() {
             self.error("audio output lost; playing without sound".into());
@@ -129,9 +139,17 @@ impl<R: tauri::Runtime> Player<R> {
             }
             None => {
                 let (at, t) = self.anchor;
-                (t + now.saturating_duration_since(at).as_secs_f64(), false)
+                (t + now.saturating_duration_since(at).as_secs_f64() * self.rate, false)
             }
         }
+    }
+
+    /// Stops playing, back at normal speed, and says so.
+    fn stop(&mut self) {
+        self.playing = false;
+        self.rate = 1.0;
+        self.audio.set_playing(false);
+        self.report_position();
     }
 
     fn error(&self, message: String) {
@@ -165,8 +183,36 @@ impl<R: tauri::Runtime> Player<R> {
         self.loop_due = None;
         match cmd {
             PlayerCmd::SetProject(project) => self.set_project(project),
-            PlayerCmd::Play => {
-                if self.video.is_some() && !self.playing {
+            PlayerCmd::Shuttle(rate) if rate != 1.0 => {
+                let rate = rate.clamp(-MAX_RATE, MAX_RATE);
+                if self.video.is_some() && rate != 0.0 {
+                    // The decoder carries on from the frame on screen, so
+                    // only a frame decoded ahead for going forwards is
+                    // dropped when going backwards.
+                    if rate < 0.0 {
+                        self.pending = None;
+                    }
+                    self.playing = true;
+                    self.rate = rate;
+                    self.originals = None;
+                    self.audio.set_playing(false);
+                    self.anchor = (Instant::now(), self.at());
+                    self.report_position();
+                }
+            }
+            PlayerCmd::Play | PlayerCmd::Shuttle(_) => {
+                if self.playing && self.rate != 1.0 {
+                    // Back to normal speed, with the sound from here.
+                    if self.rate < 0.0 {
+                        self.pending = None;
+                    }
+                    self.rate = 1.0;
+                    let t = self.at();
+                    self.anchor = (Instant::now(), t);
+                    self.audio.seek(t);
+                    self.audio.play_from(t);
+                    self.report_position();
+                } else if self.video.is_some() && !self.playing {
                     // Looping from outside the range starts at its start.
                     if let Some((start, end)) = self.looping
                         && self.shown.is_none_or(|t| t < start - 1e-6 || t >= end - 1e-6)
@@ -184,9 +230,7 @@ impl<R: tauri::Runtime> Player<R> {
                 // Keep any pending (decoded, not yet shown) frame so resuming
                 // continues without skipping it.
                 if self.playing {
-                    self.playing = false;
-                    self.audio.set_playing(false);
-                    self.report_position();
+                    self.stop();
                 }
             }
             PlayerCmd::Seek(mut t) => {
@@ -237,7 +281,9 @@ impl<R: tauri::Runtime> Player<R> {
             self.seek_to(start, false);
             if let Some(shown) = self.shown {
                 self.anchor = (Instant::now(), shown);
-                self.audio.play_from(shown);
+                if self.rate == 1.0 {
+                    self.audio.play_from(shown);
+                }
             }
         }
     }
@@ -256,7 +302,9 @@ impl<R: tauri::Runtime> Player<R> {
         if self.playing {
             let shown = self.shown.unwrap_or(t);
             self.anchor = (Instant::now(), shown);
-            self.audio.play_from(shown);
+            if self.rate == 1.0 {
+                self.audio.play_from(shown);
+            }
         }
     }
 
@@ -287,9 +335,11 @@ impl<R: tauri::Runtime> Player<R> {
         self.show(seek.frame, pts, true);
         self.anchor = (Instant::now(), pts);
         // Audio picks up from the frame on screen, so they start together.
+        // Going backwards it stays put until normal speed resumes.
+        let backwards = self.playing && self.rate < 0.0;
         if scrub {
             self.audio.scrub(pts);
-        } else {
+        } else if !backwards {
             self.audio.seek(pts);
         }
     }
@@ -321,6 +371,35 @@ impl<R: tauri::Runtime> Player<R> {
         self.originals = Some(originals);
     }
 
+    /// One step of playing backwards: show the frame the clock has come
+    /// back to, then wait until the one before it is due. Stops at the
+    /// start. Errs when the command channel has closed.
+    fn reverse_tick(&mut self, rx: &Receiver<PlayerCmd>) -> Result<(), ()> {
+        let (t, _) = self.clock(Instant::now());
+        // Seeking re-anchors the clock to the frame it lands on; keep the
+        // shuttle's own anchor so time spent decoding isn't lost.
+        let anchor = self.anchor;
+        self.seek_to(t.max(0.0), false);
+        self.anchor = anchor;
+        let Some(shown) = self.shown else {
+            self.stop();
+            return Ok(());
+        };
+        if t <= 0.0 {
+            self.stop();
+            return Ok(());
+        }
+        // The frame before this one is due when the clock passes this
+        // frame's start.
+        let wait = Duration::from_secs_f64(((t - shown) / -self.rate).max(0.001));
+        match self.next_cmd(rx, Some(wait)) {
+            Ok(Some(cmd)) => self.handle(cmd, rx),
+            Ok(None) => {}
+            Err(()) => return Err(()),
+        }
+        Ok(())
+    }
+
     fn run(mut self, rx: Receiver<PlayerCmd>) {
         loop {
             // Check commands even when decoding is slower than real time and
@@ -344,10 +423,18 @@ impl<R: tauri::Runtime> Player<R> {
                 Err(()) => return,
             }
 
+            if self.rate < 0.0 {
+                if self.reverse_tick(&rx).is_err() {
+                    return;
+                }
+                continue;
+            }
+
             if self.pending.is_none() && self.loop_due.is_none() {
-                // Behind the audio clock: skip frames rather than drift.
+                // Behind the clock (audio, or a fast shuttle): skip frames
+                // rather than drift.
                 let (now_t, audio_clock) = self.clock(Instant::now());
-                let drop_before = audio_clock.then_some(now_t);
+                let drop_before = (audio_clock || self.rate > 1.0).then_some(now_t);
                 let next = self.video.as_mut().map(|v| v.next(drop_before));
                 match next {
                     // Past the loop's end: go back when that frame is due,
@@ -359,15 +446,11 @@ impl<R: tauri::Runtime> Player<R> {
                         self.loop_due = Some(self.video.as_ref().map_or(0.0, TimelineVideo::duration));
                     }
                     Some(Ok(None)) | None => {
-                        self.playing = false;
-                        self.audio.set_playing(false);
-                        self.report_position();
+                        self.stop();
                         continue;
                     }
                     Some(Err(e)) => {
-                        self.playing = false;
-                        self.audio.set_playing(false);
-                        self.report_position();
+                        self.stop();
                         self.error(format!("decode failed: {e}"));
                         continue;
                     }
@@ -383,7 +466,8 @@ impl<R: tauri::Runtime> Player<R> {
             let (now_t, audio_clock) = self.clock(now);
             let lead = time - now_t;
             if lead > 0.0 || !self.backlog.is_empty() {
-                let mut wait = Duration::from_secs_f64(lead.max(0.0));
+                // Lead is media time; at 4× it passes four times as fast.
+                let mut wait = Duration::from_secs_f64(lead.max(0.0) / self.rate);
                 if audio_clock {
                     // The audio clock can stall (underrun) or jump, so look
                     // again soon rather than sleeping the whole lead.
@@ -398,7 +482,7 @@ impl<R: tauri::Runtime> Player<R> {
                     Ok(None) => {}
                     Err(()) => return,
                 }
-            } else if !audio_clock && lead < -0.25 {
+            } else if !audio_clock && lead < -0.25 * self.rate {
                 // Fell badly behind (e.g. the machine stalled): re-anchor
                 // rather than fast-forwarding through a burst of frames.
                 self.anchor = (now, time);
@@ -435,6 +519,7 @@ pub fn run(
         video: None,
         audio: Audio::start(volume),
         playing: false,
+        rate: 1.0,
         anchor: (Instant::now(), 0.0),
         pending: None,
         shown: None,
@@ -466,6 +551,7 @@ mod tests {
             video: None,
             audio: Audio::disabled(),
             playing: false,
+            rate: 1.0,
             anchor: (Instant::now(), 0.0),
             pending: None,
             shown: None,
@@ -642,5 +728,113 @@ mod tests {
         let loops = seeks.load(Ordering::SeqCst) - before;
         assert!((5..=50).contains(&loops), "{loops} loops in 1 s");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every position a player reported, as (time, playing, rate).
+    type Positions = Arc<std::sync::Mutex<Vec<(f64, bool, f64)>>>;
+
+    /// A one-second, 25 fps clip on a timeline, and a player for it that
+    /// records every position it reports.
+    fn shuttle_player(name: &str) -> Option<(Player<tauri::test::MockRuntime>, Positions)> {
+        use crate::project::{Clip, ClipId, Op, Project, Time, TrackKind, edit};
+        use std::path::Path;
+        use std::process::Command;
+        use tauri::Listener;
+
+        if !Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success()) {
+            return None;
+        }
+        decode::init().unwrap();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("player-shuttle-tests-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip_path = dir.join(format!("{name}.mp4"));
+        let status = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=25", "-t", "1"])
+            .args(["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"])
+            .arg(&clip_path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let mut p = Project::default();
+        p.apply(Op::SetSettings { settings: crate::project::Settings { rate: crate::project::Rate { num: 25, den: 1 }, ..Default::default() } }).unwrap();
+        let op = edit::add_media(&p, clip_path, Time::from_secs_f64(1.0), true, false);
+        let Op::AddMedia { media: ref m } = op else { unreachable!() };
+        let media = m.id;
+        p.apply(op).unwrap();
+        let op = edit::add_track(&p, TrackKind::Video, "V1", 0);
+        let Op::AddTrack { track: ref t, .. } = op else { unreachable!() };
+        let track = t.id;
+        p.apply(op).unwrap();
+        let clip = Clip { id: ClipId(p.new_id()), media, start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_secs_f64(1.0), sound: false };
+        p.apply(Op::AddClip { track, clip }).unwrap();
+
+        let mut player = player();
+        let (_tx, rx) = mpsc::channel();
+        player.handle(PlayerCmd::SetProject(Arc::new(p)), &rx);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = seen.clone();
+        player.app.listen_any("preview://position", move |e| {
+            let v: serde_json::Value = serde_json::from_str(e.payload()).unwrap();
+            record.lock().unwrap().push((v["time"].as_f64().unwrap(), v["playing"].as_bool().unwrap(), v["rate"].as_f64().unwrap()));
+        });
+        Some((player, seen))
+    }
+
+    /// Runs the player while `script` sends it commands.
+    fn drive(player: Player<tauri::test::MockRuntime>, script: impl FnOnce(&mpsc::Sender<PlayerCmd>) + Send + 'static) {
+        let (tx, rx) = mpsc::channel();
+        let driver = std::thread::spawn(move || script(&tx));
+        player.run(rx);
+        driver.join().unwrap();
+    }
+
+    #[test]
+    fn shuttling_backwards_goes_back_in_time_and_stops_at_the_start() {
+        let Some((mut player, seen)) = shuttle_player("back") else { return };
+        let (_tx, rx) = mpsc::channel();
+        player.handle(PlayerCmd::Seek(0.9), &rx);
+        seen.lock().unwrap().clear();
+        drive(player, |tx| {
+            tx.send(PlayerCmd::Shuttle(-2.0)).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            tx.send(PlayerCmd::Pause).unwrap();
+            // Then all the way back, fast: it stops by itself at 0.
+            tx.send(PlayerCmd::Shuttle(-8.0)).unwrap();
+            std::thread::sleep(Duration::from_millis(600));
+        });
+        let seen = seen.lock().unwrap().clone();
+        let paused = seen.iter().position(|&(_, playing, _)| !playing).expect("paused");
+        let (going, rest) = seen.split_at(paused);
+        assert!(going.iter().all(|&(_, playing, rate)| playing && rate == -2.0), "{going:?}");
+        assert!(going.windows(2).all(|w| w[1].0 <= w[0].0), "only backwards: {going:?}");
+        // 200 ms at 2× is 0.4 s back; a slow machine gets less far, but a
+        // shuttle that doesn't move or runs forwards fails.
+        let at_pause = rest[0].0;
+        assert!((0.4..=0.85).contains(&at_pause), "paused at {at_pause} after 0.2 s at -2× from 0.9");
+        assert_eq!(rest[0].2, 1.0, "pausing goes back to normal speed");
+        let &(end, playing, rate) = seen.last().unwrap();
+        assert_eq!((end, playing, rate), (0.0, false, 1.0), "stopped at the start: {seen:?}");
+    }
+
+    #[test]
+    fn shuttling_forwards_runs_faster_and_back_to_normal() {
+        let Some((player, seen)) = shuttle_player("forward") else { return };
+        drive(player, |tx| {
+            tx.send(PlayerCmd::Shuttle(4.0)).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            tx.send(PlayerCmd::Play).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            tx.send(PlayerCmd::Shuttle(4.0)).unwrap();
+            // The rest of the second at 4× takes under 200 ms.
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        let seen = seen.lock().unwrap().clone();
+        let normal = seen.iter().position(|&(_, _, rate)| rate == 1.0).expect("back to normal speed");
+        let fast = seen[normal - 1].0;
+        // 100 ms at 4× is 0.4 s; well past what normal speed would reach.
+        assert!((0.2..=0.5).contains(&fast), "{fast} s after 0.1 s at 4×: {seen:?}");
+        assert!(seen.windows(2).all(|w| w[1].0 >= w[0].0), "only forwards: {seen:?}");
+        let &(end, playing, rate) = seen.last().unwrap();
+        assert!(!playing && rate == 1.0 && end > 0.9, "stopped at the end: {seen:?}");
     }
 }

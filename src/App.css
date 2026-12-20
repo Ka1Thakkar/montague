@@ -405,6 +405,13 @@ button.timecode {
   cursor: text;
 }
 
+.shuttle {
+  padding: 0 6px;
+  border-radius: 3px;
+  background: var(--accent);
+  color: #111;
+}
+
 input.timecode {
   font: inherit;
   width: 80px;
@@ -754,4 +761,48 @@ button.warn {
   flex: 1;
   width: auto;
   border-left: none;
+}
+
+/* Safe-area guides over the picture (see SafeAreas.tsx). */
+.safe-areas {
+  position: absolute;
+  inset: 0;
+  container-type: size;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.safe-frame {
+  position: relative;
+  width: min(100cqw, 100cqh * var(--ratio));
+  aspect-ratio: var(--ratio);
+}
+
+.safe {
+  position: absolute;
+  border: 1px dashed rgba(255, 255, 255, 0.55);
+}
+
+.safe.action {
+  inset: 3.5%;
+}
+
+.safe.title {
+  inset: 5%;
+  border-style: solid;
+  border-color: rgba(255, 255, 255, 0.35);
+}
+
+.safe-centre {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 24px;
+  height: 24px;
+  transform: translate(-50%, -50%);
+  background:
+    linear-gradient(rgba(255, 255, 255, 0.55), rgba(255, 255, 255, 0.55)) center / 1px 100% no-repeat,
+    linear-gradient(rgba(255, 255, 255, 0.55), rgba(255, 255, 255, 0.55)) center / 100% 1px no-repeat;
 }

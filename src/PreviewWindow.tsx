@@ -2,6 +2,9 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { currentMonitor, getCurrentWindow } from "@tauri-apps/api/window";
+import { nextShuttleRate } from "./shuttle";
+import { SafeAreas } from "./SafeAreas";
+import type { Snapshot } from "./project";
 
 type Display = { name: string; width: number; height: number };
 
@@ -20,15 +23,27 @@ export function PreviewWindow() {
   const [fullscreen, setFullscreen] = useState(false);
   const [controls, setControls] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const playing = useRef(false);
+  const [guides, setGuides] = useState(false);
+  /// The timeline's frame size, for fitting the guides to the picture.
+  const [frame, setFrame] = useState<{ width: number; height: number } | null>(null);
+  const playing = useRef({ playing: false, rate: 1 });
   const fail = (e: unknown) => setError(String(e));
 
   useEffect(() => {
     const host = listen<string>("preview://host", (e) => setHosting(e.payload === self.label));
     host.then(() => invoke("preview_host_here")).catch(fail);
     const resized = self.onResized(() => self.isFullscreen().then(setFullscreen));
-    const position = listen<{ playing: boolean }>("preview://position", (e) => {
-      playing.current = e.payload.playing;
+    const size = (s: Snapshot) => {
+      const settings = s.project?.settings;
+      if (settings) setFrame({ width: settings.width, height: settings.height });
+    };
+    const changes = listen<Snapshot>("project://changed", (e) => size(e.payload));
+    changes
+      .then(() => invoke<Snapshot>("project_snapshot"))
+      .then(size)
+      .catch(fail);
+    const position = listen<{ playing: boolean; rate: number }>("preview://position", (e) => {
+      playing.current = { playing: e.payload.playing, rate: e.payload.rate };
     });
     Promise.all([invoke<Display[]>("preview_displays"), currentMonitor()])
       .then(([all, here]) => {
@@ -41,6 +56,7 @@ export function PreviewWindow() {
       host.then((f) => f());
       resized.then((f) => f());
       position.then((f) => f());
+      changes.then((f) => f());
     };
     // `self` is the same window for the page's life.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -72,10 +88,14 @@ export function PreviewWindow() {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape" && fullscreen) invoke("preview_fullscreen", { display: null }).catch(fail);
       else if (e.key === "f" && !e.metaKey && !e.ctrlKey) toggleFullscreen();
+      else if (e.key === "g" && !e.metaKey && !e.ctrlKey) setGuides((g) => !g);
       else if (e.code === "Space") {
         e.preventDefault();
-        invoke(playing.current ? "preview_pause" : "preview_play").catch(fail);
-      }
+        invoke(playing.current.playing ? "preview_pause" : "preview_play").catch(fail);
+      } else if ((e.code === "KeyJ" || e.code === "KeyL") && !e.repeat && !e.metaKey && !e.ctrlKey) {
+        const { playing: on, rate } = playing.current;
+        invoke("preview_shuttle", { rate: nextShuttleRate(on, rate, e.code === "KeyL" ? 1 : -1) }).catch(fail);
+      } else if (e.code === "KeyK" && playing.current.playing) invoke("preview_pause").catch(fail);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -90,6 +110,7 @@ export function PreviewWindow() {
       {/* Transparent: the picture below the webview shows through. */}
       <div className="preview-hole" ref={holeRef}>
         {!hosting && <div className="empty">Moving the picture here…</div>}
+        {hosting && guides && frame && <SafeAreas width={frame.width} height={frame.height} />}
       </div>
       <div className="preview-window-controls" onDoubleClick={(e) => e.stopPropagation()}>
         {displays.length > 1 && !fullscreen && (
@@ -101,6 +122,9 @@ export function PreviewWindow() {
             ))}
           </select>
         )}
+        <button onClick={() => setGuides((g) => !g)} aria-pressed={guides} className={guides ? "on" : undefined} title="Action- and title-safe guides (G)">
+          Safe areas
+        </button>
         <button onClick={toggleFullscreen} title="F, or double-click the picture">
           {fullscreen ? "Exit full screen" : "Full screen"}
         </button>

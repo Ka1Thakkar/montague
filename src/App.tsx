@@ -9,9 +9,13 @@ import { duration as projectDuration, fps as rateFps, projectName, Snapshot, typ
 import { Timeline } from "./Timeline";
 import { AgentPanel } from "./AgentPanel";
 import { Speech } from "./Speech";
+import { nextShuttleRate } from "./shuttle";
+import { SafeAreas } from "./SafeAreas";
 import "./App.css";
 
-type Position = { time: number; playing: boolean };
+/// Where playback is. `rate` is its speed: 1 normally, 2 for twice as
+/// fast, negative backwards (J/K/L).
+type Position = { time: number; playing: boolean; rate: number };
 type Exported = { path: string; frames: number; width: number; height: number; encoder: string };
 type Stats = { fps: number; uploadMs: number; backend: string };
 type SeekTiming = {
@@ -121,7 +125,7 @@ function App() {
   const holeRef = useRef<HTMLDivElement>(null);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [selection, setSelection] = useState<Set<number>>(new Set());
-  const [position, setPosition] = useState<Position>({ time: 0, playing: false });
+  const [position, setPosition] = useState<Position>({ time: 0, playing: false, rate: 1 });
   const [stats, setStats] = useState<Stats | null>(null);
   const [seek, setSeek] = useState<SeekTiming | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -131,6 +135,8 @@ function App() {
   /// Range marks (timeline seconds) and whether playback loops over them.
   const [marks, setMarks] = useState<{ in: number | null; out: number | null }>({ in: null, out: null });
   const [looping, setLooping] = useState(false);
+  /// Safe-area guides over the preview.
+  const [guides, setGuides] = useState(false);
   /// The timecode being typed, while the time display is being edited.
   const [typedTime, setTypedTime] = useState<string | null>(null);
   const [audio, setAudio] = useState<AudioPrefs>(loadAudioPrefs);
@@ -380,6 +386,16 @@ function App() {
     invoke(latest.current.position.playing ? "preview_pause" : "preview_play").catch(fail);
   }, [fail]);
 
+  // J and L play backwards and forwards, faster on each press; K stops.
+  const shuttle = useCallback(
+    (direction: 1 | -1) => {
+      const { hasClips, position } = latest.current;
+      if (!hasClips) return;
+      invoke("preview_shuttle", { rate: nextShuttleRate(position.playing, position.rate, direction) }).catch(fail);
+    },
+    [fail],
+  );
+
   const seekTo = useCallback(
     (time: number) => {
       const t = Math.min(Math.max(0, time), latest.current.duration);
@@ -411,9 +427,10 @@ function App() {
     go_out: () => goToMark("out"),
     toggle_loop: () => setLooping((l) => !l),
     toggle_proxies: () => setUseProxies((p) => !p),
+    toggle_safe_areas: () => setGuides((g) => !g),
   };
-  const latest = useRef({ snapshot, selection, position, duration, hasClips, fps, name, actions, togglePlay, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, typedTime });
-  latest.current = { snapshot, selection, position, duration, hasClips, fps, name, actions, togglePlay, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, typedTime };
+  const latest = useRef({ snapshot, selection, position, duration, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, typedTime });
+  latest.current = { snapshot, selection, position, duration, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, typedTime };
 
   useEffect(() => {
     const changes = listen<Snapshot>("project://changed", (e) => applySnapshot(e.payload));
@@ -489,7 +506,7 @@ function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const { position, togglePlay, seekTo, toggleMute, actions, fps, duration } = latest.current;
+      const { position, togglePlay, shuttle, seekTo, toggleMute, actions, fps, duration } = latest.current;
       if (e.target instanceof HTMLInputElement && e.target.type === "text") return;
       // Modified keys belong to the menu.
       if (e.metaKey || e.ctrlKey || e.altKey) return;
@@ -513,6 +530,15 @@ function App() {
         case "ArrowRight":
           e.preventDefault();
           seekTo(current + (e.shiftKey ? 1 : frame));
+          break;
+        case "KeyJ":
+          if (!e.repeat) shuttle(-1);
+          break;
+        case "KeyK":
+          if (!e.repeat && position.playing) invoke("preview_pause").catch(() => {});
+          break;
+        case "KeyL":
+          if (!e.repeat) shuttle(1);
           break;
         case "Home":
           seekTo(0);
@@ -654,6 +680,9 @@ function App() {
       <div className="stage">
         {/* Transparent: the wgpu view below the webview shows through here. */}
         <div className="preview-hole" ref={holeRef}>
+          {guides && hasClips && previewHost === "main" && project && (
+            <SafeAreas width={project.settings.width} height={project.settings.height} />
+          )}
           {previewHost !== "main" && (
             <div className="away">
               <p>The preview is in its own window.</p>
@@ -664,7 +693,7 @@ function App() {
             <div className="empty">
               <p>Drop video or audio here, or import it.</p>
               <p className="hint">
-                Space play/pause · ←/→ frame · Shift+←/→ second · S split · ⌫ delete · Shift+⌫ ripple
+                Space play/pause · J/K/L shuttle · ←/→ frame · Shift+←/→ second · S split · ⌫ delete · Shift+⌫ ripple
                 delete · I/O mark range · ⌘L loop · M mute
               </p>
             </div>
@@ -698,7 +727,7 @@ function App() {
       </div>
 
       <div className="bar controls">
-        <button onClick={togglePlay} disabled={!hasClips} className="play">
+        <button onClick={togglePlay} disabled={!hasClips} className="play" title="Play or pause (Space); J, K and L shuttle">
           {position.playing ? "Pause" : "Play"}
         </button>
         <span className="mono time">
@@ -729,6 +758,11 @@ function App() {
           )}{" "}
           / {formatTime(duration, fps)}
         </span>
+        {position.playing && position.rate !== 1 && (
+          <span className="mono shuttle" title="J and L change the speed; K stops">
+            {position.rate < 0 ? "◀" : "▶"} {Math.abs(position.rate)}×
+          </span>
+        )}
         <span className="divider" />
         <button onClick={split} disabled={!hasClips} title="Split at the playhead (S)">
           Split

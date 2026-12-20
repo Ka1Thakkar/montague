@@ -378,7 +378,10 @@ pub fn menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         .build()?;
     menu.append(&mark)?;
 
-    let view = SubmenuBuilder::new(app, "View").item(&item("toggle_proxies", "Preview from Proxies", None)?).build()?;
+    let view = SubmenuBuilder::new(app, "View")
+        .item(&item("toggle_proxies", "Preview from Proxies", None)?)
+        .item(&item("toggle_safe_areas", "Safe Areas", None)?)
+        .build()?;
     menu.append(&view)?;
 
     let window = SubmenuBuilder::new(app, "Window").minimize().fullscreen().build()?;
