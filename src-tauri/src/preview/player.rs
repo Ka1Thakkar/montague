@@ -841,7 +841,9 @@ mod tests {
         });
         let seen = seen.lock().unwrap().clone();
         let normal = seen.iter().position(|&(_, _, rate)| rate == 1.0).expect("back to normal speed");
-        let fast = seen[normal - 1].0;
+        // Where the switch back found it: reported at once, unlike the
+        // positions during playback, which come at most every 66 ms.
+        let fast = seen[normal].0;
         // At 4× it goes four times the time that passed: well past what
         // normal speed would reach, and not more than 4× allows.
         let elapsed = *elapsed.lock().unwrap();
