@@ -794,10 +794,15 @@ mod tests {
         let (_tx, rx) = mpsc::channel();
         player.handle(PlayerCmd::Seek(0.9), &rx);
         seen.lock().unwrap().clear();
-        drive(player, |tx| {
+        // Sleeps can run long on a busy machine: time what really passed.
+        let elapsed = Arc::new(std::sync::Mutex::new(0.0));
+        let took = elapsed.clone();
+        drive(player, move |tx| {
+            let start = std::time::Instant::now();
             tx.send(PlayerCmd::Shuttle(-2.0)).unwrap();
             std::thread::sleep(Duration::from_millis(200));
             tx.send(PlayerCmd::Pause).unwrap();
+            *took.lock().unwrap() = start.elapsed().as_secs_f64();
             // Then all the way back, fast: it stops by itself at 0.
             tx.send(PlayerCmd::Shuttle(-8.0)).unwrap();
             std::thread::sleep(Duration::from_millis(600));
@@ -807,10 +812,12 @@ mod tests {
         let (going, rest) = seen.split_at(paused);
         assert!(going.iter().all(|&(_, playing, rate)| playing && rate == -2.0), "{going:?}");
         assert!(going.windows(2).all(|w| w[1].0 <= w[0].0), "only backwards: {going:?}");
-        // 200 ms at 2× is 0.4 s back; a slow machine gets less far, but a
-        // shuttle that doesn't move or runs forwards fails.
-        let at_pause = rest[0].0;
-        assert!((0.4..=0.85).contains(&at_pause), "paused at {at_pause} after 0.2 s at -2× from 0.9");
+        // At 2× it goes back twice the time that passed (a slow machine may
+        // show a little less); a shuttle that doesn't move, runs forwards or
+        // runs too fast fails.
+        let (at_pause, elapsed) = (rest[0].0, *elapsed.lock().unwrap());
+        let back = 0.9 - at_pause;
+        assert!(back >= 0.1 && back <= 2.0 * elapsed + 0.1, "went back {back:.2} s in {elapsed:.3} s at -2×");
         assert_eq!(rest[0].2, 1.0, "pausing goes back to normal speed");
         let &(end, playing, rate) = seen.last().unwrap();
         assert_eq!((end, playing, rate), (0.0, false, 1.0), "stopped at the start: {seen:?}");
@@ -819,10 +826,14 @@ mod tests {
     #[test]
     fn shuttling_forwards_runs_faster_and_back_to_normal() {
         let Some((player, seen)) = shuttle_player("forward") else { return };
-        drive(player, |tx| {
+        let elapsed = Arc::new(std::sync::Mutex::new(0.0));
+        let took = elapsed.clone();
+        drive(player, move |tx| {
+            let start = std::time::Instant::now();
             tx.send(PlayerCmd::Shuttle(4.0)).unwrap();
             std::thread::sleep(Duration::from_millis(100));
             tx.send(PlayerCmd::Play).unwrap();
+            *took.lock().unwrap() = start.elapsed().as_secs_f64();
             std::thread::sleep(Duration::from_millis(100));
             tx.send(PlayerCmd::Shuttle(4.0)).unwrap();
             // The rest of the second at 4× takes under 200 ms.
@@ -831,8 +842,10 @@ mod tests {
         let seen = seen.lock().unwrap().clone();
         let normal = seen.iter().position(|&(_, _, rate)| rate == 1.0).expect("back to normal speed");
         let fast = seen[normal - 1].0;
-        // 100 ms at 4× is 0.4 s; well past what normal speed would reach.
-        assert!((0.2..=0.5).contains(&fast), "{fast} s after 0.1 s at 4×: {seen:?}");
+        // At 4× it goes four times the time that passed: well past what
+        // normal speed would reach, and not more than 4× allows.
+        let elapsed = *elapsed.lock().unwrap();
+        assert!(fast >= 2.0 * elapsed.min(0.1) && fast <= 4.0 * elapsed + 0.1, "{fast} s after {elapsed:.3} s at 4×: {seen:?}");
         assert!(seen.windows(2).all(|w| w[1].0 >= w[0].0), "only forwards: {seen:?}");
         let &(end, playing, rate) = seen.last().unwrap();
         assert!(!playing && rate == 1.0 && end > 0.9, "stopped at the end: {seen:?}");
