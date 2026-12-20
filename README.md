@@ -36,7 +36,7 @@ Video preview on macOS and Linux using FFmpeg decoding and wgpu, shown
 beneath the Tauri webview: on macOS a native surface, on Linux a GTK drawing
 area that the renderer draws into offscreen. Frames stay in Rust; the UI
 receives playback state and timing statistics. Includes open/drop, play/pause,
-scrubbing, and frame stepping. Audio plays through the default output device
+J/K/L shuttle (up to 8× either way), scrubbing, and frame stepping. Audio plays through the default output device
 and drives playback timing, with short audio snippets while scrubbing and a
 volume control; recently decoded frames are cached so stepping and
 scrubbing backward stay fast on long-GOP footage.
@@ -56,12 +56,14 @@ Agents edit through an MCP server on localhost: they read the timeline,
 transcripts, silences and shots, look at frames as pictures (and note down
 what they saw, so later sessions search their notes instead of looking again),
 and their changes arrive as changesets you apply or reject. Claude Code runs
-from the agent panel, which can pop out into a window of its own (as can the
-preview, full screen on any display); Montague notifies you when the agent
-finishes in the background. Other MCP apps can connect with a token. Speech is
-transcribed on the Mac with whisper.cpp, with word-level times, once you
-download a speech model from the Speech dialog; agents can read and search the
-transcripts. Preview on other operating systems is not implemented yet.
+from the agent panel, in as many conversations as you like at once, each with
+its own changeset and a state at a glance (working, waiting for you, done or
+failed). The panel can pop out into a window of its own, as can the preview,
+which goes full screen on any display with optional safe-area guides.
+Montague notifies you when an agent finishes in the background. Other MCP
+apps can connect with a token. Speech is transcribed locally with
+whisper.cpp, with word-level times, once you download a speech model from the
+Speech dialog; agents can read and search the transcripts.
 
 ## Research basis and references
 
@@ -97,7 +99,19 @@ skip when it is unavailable. The transcription test also needs macOS's `say`
 and a whisper.cpp model: set `MONTAGUE_WHISPER_MODEL` to a GGML file (the tiny
 one is enough), or it is skipped. The renderer tests need a GPU, or a software
 one such as Mesa's lavapipe on Linux. The Linux drawing-area test needs a
-display (`xvfb-run` will do) and is skipped without one. To benchmark decoding and seeking without a window:
+display (`xvfb-run` will do) and is skipped without one. The end-to-end test (`tests/end_to_end.rs`) imports a generated talk, has an
+agent cut its silences over the MCP server, applies the changeset, saves,
+reopens and exports, then checks the file frame by frame and the sound
+against the picture. A 36-second version runs with the other tests. The full
+version, a 20-minute 4K talk, and one that hands the job to the real Claude
+Code (using your sign-in) run only when asked:
+
+```sh
+cargo test --release --manifest-path src-tauri/Cargo.toml --test end_to_end -- --ignored long
+MONTAGUE_E2E_AGENT=claude cargo test --manifest-path src-tauri/Cargo.toml --test end_to_end -- --ignored claude
+```
+
+To benchmark decoding and seeking without a window:
 
 ```sh
 cargo run --release --manifest-path src-tauri/Cargo.toml --bin preview-bench -- /path/to/clip.mp4

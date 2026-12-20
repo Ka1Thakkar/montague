@@ -68,7 +68,7 @@ export function Speech({ media, onError }: { media: Media[]; onError: (e: unknow
 
   const startDownload = async (model: SpeechModel) => {
     const go = await ask(
-      `Download the ${model.label} speech model (${megabytes(model.bytes)}) from Hugging Face? Transcription then runs on this Mac; nothing is uploaded.`,
+      `Download the ${model.label} speech model (${megabytes(model.bytes)}) from Hugging Face? Transcription then runs on this computer; nothing is uploaded.`,
       { title: "Download speech model", okLabel: "Download", cancelLabel: "Cancel" },
     );
     if (!go) return;
@@ -105,7 +105,7 @@ export function Speech({ media, onError }: { media: Media[]; onError: (e: unknow
           <div className="dialog" onClick={(e) => e.stopPropagation()} role="dialog" aria-label="Speech">
             <h2>Speech</h2>
             <p className="meta">
-              Montague transcribes what is said in your media on this Mac, so you and the agent can find and cut by
+              Montague transcribes what is said in your media on this computer, so you and the agent can find and cut by
               words. Pick a model to download; bigger ones are more accurate and slower.
             </p>
             <ul className="model-list">
