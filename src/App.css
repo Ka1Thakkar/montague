@@ -1599,11 +1599,73 @@ input.wpm {
   color: var(--text);
 }
 
+/* Markdown, from the editor's own parser */
+.md-heading {
+  font-weight: 650;
+}
+
+.md-em {
+  font-style: italic;
+}
+
+.md-strong {
+  font-weight: 700;
+}
+
+.md-strike {
+  text-decoration: line-through;
+  color: var(--text-dim);
+}
+
+.md-link {
+  color: var(--change);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--change) 45%, transparent);
+  text-underline-offset: 2px;
+}
+
+.md-code {
+  font: 0.89em var(--mono);
+  padding: 1px 3px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+}
+
+.md-quote {
+  color: var(--text-dim);
+  font-style: italic;
+}
+
+.md-mark,
+.md-meta {
+  color: var(--text-faint);
+  font-weight: 400;
+  font-style: normal;
+}
+
 /* What the parser found */
 .sc-cue {
   font: 0.89em var(--mono);
   color: var(--cue);
   border-bottom: 1px dotted var(--cue);
+}
+
+/* Markdown reads a cue's _{…}_ as emphasis; it's a cue, so it stays one. */
+.sc-cue .md-em,
+.sc-cue .md-mark,
+.md-em .sc-cue,
+.md-em.sc-cue {
+  font-style: normal;
+  color: var(--cue);
+}
+
+/* And reads a note's [CHECK: …] as a link; it's a note. */
+.sc-note .md-link,
+.sc-note .md-mark,
+.md-link .sc-note,
+.md-link.sc-note {
+  color: var(--note);
+  text-decoration: none;
 }
 
 .sc-note {

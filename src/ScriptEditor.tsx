@@ -12,10 +12,27 @@ import { invoke } from "@tauri-apps/api/core";
 import { Annotation, Compartment, EditorState, RangeSetBuilder, StateEffect, StateField } from "@codemirror/state";
 import { Decoration, type DecorationSet, EditorView, keymap, placeholder } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap, indentWithTab, redo, undo } from "@codemirror/commands";
-import { markdown } from "@codemirror/lang-markdown";
+import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
+import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
+import { tags } from "@lezer/highlight";
 import { highlightSelectionMatches, search, searchKeymap } from "@codemirror/search";
 import { Vim, getCM, vim } from "@replit/codemirror-vim";
 import type { Parsed } from "./project";
+
+/// Markdown's own styling, as classes the theme colours (App.css). The marks
+/// that make the syntax (##, **, >, list bullets) fade back so the words lead.
+const markdownStyle = HighlightStyle.define([
+  { tag: tags.heading, class: "md-heading" },
+  { tag: tags.emphasis, class: "md-em" },
+  { tag: tags.strong, class: "md-strong" },
+  { tag: tags.strikethrough, class: "md-strike" },
+  { tag: [tags.link, tags.url], class: "md-link" },
+  { tag: tags.monospace, class: "md-code" },
+  { tag: tags.quote, class: "md-quote" },
+  { tag: tags.processingInstruction, class: "md-mark" },
+  { tag: tags.contentSeparator, class: "md-mark" },
+  { tag: [tags.labelName, tags.meta], class: "md-meta" },
+]);
 
 /// Marks a change that came from the project, so it isn't sent back.
 const fromProject = Annotation.define<boolean>();
@@ -155,7 +172,9 @@ export function ScriptEditor({
           search({ top: true }),
           highlightSelectionMatches(),
           keymap.of([...defaultKeymap, ...historyKeymap, ...searchKeymap, indentWithTab]),
-          markdown(),
+          // GitHub's dialect: strikethrough, tables and task lists too.
+          markdown({ base: markdownLanguage }),
+          syntaxHighlighting(markdownStyle),
           EditorView.lineWrapping,
           EditorView.contentAttributes.of({ spellcheck: "true", "aria-label": "Script" }),
           placeholder("Write the script. Paragraphs are spoken; _{like this}_ is a cue for the edit; [CHECK: …] is a note to yourself; ## starts a section."),
