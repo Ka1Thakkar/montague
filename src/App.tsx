@@ -290,6 +290,7 @@ function App() {
         width: r.width,
         height: r.height,
         scale: window.devicePixelRatio,
+        pageHeight: window.innerHeight,
       }).catch(fail);
     };
     const observer = new ResizeObserver(send);

@@ -68,7 +68,7 @@ export function PreviewWindow() {
     if (!hole || !hosting) return;
     const send = () => {
       const r = hole.getBoundingClientRect();
-      invoke("preview_set_rect", { x: r.left, y: r.top, width: r.width, height: r.height, scale: window.devicePixelRatio }).catch(fail);
+      invoke("preview_set_rect", { x: r.left, y: r.top, width: r.width, height: r.height, scale: window.devicePixelRatio, pageHeight: window.innerHeight }).catch(fail);
     };
     const observer = new ResizeObserver(send);
     observer.observe(hole);

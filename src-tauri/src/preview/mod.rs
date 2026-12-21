@@ -330,8 +330,10 @@ pub(crate) fn fullscreen_on(window: &tauri::WebviewWindow, monitor: &tauri::Moni
 }
 
 /// Places the preview over a rect of the calling window's webview, in CSS
-/// pixels. Ignored from a window the picture isn't in.
+/// pixels, with the height the page is laid out in. Ignored from a window
+/// the picture isn't in.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // A command's arguments are its fields.
 pub fn preview_set_rect(
     window: tauri::WebviewWindow,
     preview: State<'_, Preview>,
@@ -340,6 +342,7 @@ pub fn preview_set_rect(
     width: f64,
     height: f64,
     scale: f64,
+    page_height: Option<f64>,
 ) -> Result<(), String> {
     if *preview.host.lock().unwrap() != window.label() {
         return Ok(());
@@ -353,7 +356,7 @@ pub fn preview_set_rect(
                 // before the picture moved belongs to the old window.
                 if *app.state::<Preview>().host.lock().unwrap() == label {
                     #[cfg(target_os = "macos")]
-                    macos::NativeView::with(|v| v.set_rect(x, y, width, height));
+                    macos::NativeView::with(|v| v.set_rect(x, y, width, height, page_height));
                     #[cfg(target_os = "linux")]
                     linux::set_rect(x, y, width, height);
                 }
@@ -361,7 +364,9 @@ pub fn preview_set_rect(
             .map_err(|e| e.to_string())?;
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let _ = (x, y);
+    let _ = (x, y, page_height);
+    #[cfg(target_os = "linux")]
+    let _ = page_height;
 
     let msg = RenderMsg::Resize {
         width: (width * scale).round() as u32,
