@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "montague",
+  "productName": "Montague",
   "version": "0.1.0",
   "identifier": "dev.montague.app",
   "build": {
@@ -12,14 +12,19 @@
   "app": {
     "windows": [
       {
-        "title": "montague",
-        "width": 800,
-        "height": 600
+        "label": "main",
+        "title": "Montague",
+        "width": 1280,
+        "height": 800,
+        "minWidth": 720,
+        "minHeight": 480,
+        "transparent": true
       }
     ],
     "security": {
       "csp": null
-    }
+    },
+    "macOSPrivateApi": true
   },
   "bundle": {
     "active": true,

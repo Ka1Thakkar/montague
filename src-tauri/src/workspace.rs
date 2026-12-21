@@ -1,0 +1,402 @@
+//! The open project, as Tauri commands: the UI sends edits and file actions,
+//! and after every change gets a `project://changed` snapshot while the
+//! player gets the new project. Also the app menu, whose items go to the UI
+//! as `menu` events so menu and keyboard take the same path.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tauri::menu::{Menu, MenuItemBuilder, SubmenuBuilder};
+use tauri::{AppHandle, Emitter, Manager, Runtime, State};
+
+use crate::export::{self, ExportError};
+use crate::preview::{Preview, decode};
+use crate::project::session::{Edit, Probe, Session, Snapshot};
+use crate::proxy::{self, Proxies};
+
+#[derive(Default)]
+pub struct Workspace(Mutex<Inner>);
+
+#[derive(Default)]
+pub(crate) struct Inner {
+    pub(crate) session: Session,
+    /// Counts snapshots sent, so the UI can tell a newer one from an older.
+    seq: u64,
+}
+
+/// A snapshot as the UI receives it.
+#[derive(Clone, serde::Serialize)]
+struct Published<'a> {
+    seq: u64,
+    #[serde(flatten)]
+    snapshot: Snapshot<'a>,
+}
+
+impl Workspace {
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        // A panic mid-edit can't leave the session half-changed (ops are all
+        // or nothing), so carry on with it.
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Inner {
+    /// Tells the UI (and, when the project changed, the player) about the
+    /// session's current state. Called with the session locked, so they hear
+    /// about changes in order.
+    pub(crate) fn publish(&mut self, app: &AppHandle, project_changed: bool) -> Result<(), String> {
+        self.seq += 1;
+        let published = Published { seq: self.seq, snapshot: self.session.snapshot() };
+        app.emit("project://changed", published).map_err(|e| e.to_string())?;
+        if project_changed {
+            let project = self.session.project();
+            app.state::<Preview>().set_project(Arc::new(project.clone()))?;
+            if let Some(proxies) = app.try_state::<ProxyState>() {
+                for media in project.media.values().filter(|m| m.has_video) {
+                    proxies.proxies.request(&media.path);
+                }
+            }
+            if let Some(speech) = app.try_state::<crate::speech::Speech>() {
+                speech.request_project(project);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The export running in the background, if any: set its flag to cancel it.
+#[derive(Default)]
+pub struct Exports(Mutex<Option<Arc<AtomicBool>>>);
+
+impl Exports {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Arc<AtomicBool>>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Cancels the running export and waits a little for it to clear up its
+    /// partial file; for quitting.
+    pub fn stop(&self) {
+        let Some(cancel) = self.lock().clone() else { return };
+        cancel.store(true, Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while self.lock().is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+#[derive(Clone, serde::Serialize)]
+struct ExportProgress {
+    fraction: f64,
+}
+
+/// Proxies for the preview, made in the background, and whether to use them.
+pub struct ProxyState {
+    proxies: Arc<Proxies>,
+    enabled: AtomicBool,
+}
+
+impl ProxyState {
+    /// Tells the player which files to decode.
+    fn apply(&self, app: &AppHandle) -> Result<(), String> {
+        let paths = self.enabled.load(Ordering::Acquire).then(|| {
+            let proxies = self.proxies.clone();
+            Arc::new(move |original: &std::path::Path| proxies.lookup(original)) as crate::preview::timeline_video::MediaPaths
+        });
+        app.state::<Preview>().set_media_paths(paths)
+    }
+}
+
+pub fn setup(app: &AppHandle) -> Result<(), String> {
+    let cache = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("proxies");
+    let events = app.clone();
+    let proxies = Proxies::start(cache, move |event| {
+        let ready = event.status == proxy::Status::Ready;
+        let _ = events.emit("proxy://status", event);
+        if ready && let Some(state) = events.try_state::<ProxyState>() {
+            let _ = state.apply(&events);
+        }
+    });
+    app.manage(ProxyState { proxies, enabled: AtomicBool::new(true) });
+    app.state::<ProxyState>().apply(app)?;
+    app.manage(Workspace::default());
+    app.manage(Exports::default());
+    app.state::<Workspace>().lock().publish(app, true)?;
+
+    // Dev hook: import a file at startup.
+    if let Ok(path) = std::env::var("MONTAGUE_PREVIEW_OPEN") {
+        let app = app.clone();
+        std::thread::spawn(move || {
+            // Give the render thread a moment to come up and size the surface.
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            if let Err(e) = import(&app, vec![path.into()]) {
+                eprintln!("[workspace] {e}");
+            }
+        });
+    }
+    Ok(())
+}
+
+fn import(app: &AppHandle, paths: Vec<PathBuf>) -> Result<(), String> {
+    let workspace = app.state::<Workspace>();
+    // Probing can be slow, so it runs unlocked; the files go into the
+    // project that asked for them or nowhere.
+    let session = workspace.lock().session.id();
+    let mut probes: Vec<Probe> = Vec::new();
+    let mut failures = Vec::new();
+    for path in paths {
+        match decode::probe(&path) {
+            Ok(p) => probes.push(p),
+            Err(e) => failures.push(format!("{}: {e}", path.file_name().unwrap_or(path.as_os_str()).to_string_lossy())),
+        }
+    }
+    let mut inner = workspace.lock();
+    if inner.session.id() != session {
+        return Err("another project was opened while importing, so nothing was imported".into());
+    }
+    if !probes.is_empty() {
+        inner.session.import(&probes).map_err(|e| e.to_string())?;
+        inner.publish(app, true)?;
+    }
+    if failures.is_empty() { Ok(()) } else { Err(format!("could not import {}", failures.join("; "))) }
+}
+
+/// Every media file's proxy status, for the UI when it starts.
+#[tauri::command]
+pub fn proxy_statuses(proxies: State<'_, ProxyState>) -> Vec<proxy::Event> {
+    proxies.proxies.statuses()
+}
+
+/// Previews from proxies where they are ready, or from the media files.
+#[tauri::command]
+pub fn proxy_set_enabled(app: AppHandle, proxies: State<'_, ProxyState>, enabled: bool) -> Result<(), String> {
+    if proxies.enabled.swap(enabled, Ordering::AcqRel) != enabled {
+        proxies.apply(&app)?;
+    }
+    Ok(())
+}
+
+/// The current snapshot, for the UI when it starts.
+#[tauri::command]
+pub fn project_snapshot(workspace: State<'_, Workspace>) -> Result<serde_json::Value, String> {
+    let inner = workspace.lock();
+    serde_json::to_value(Published { seq: inner.seq, snapshot: inner.session.snapshot() }).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn project_new(app: AppHandle, workspace: State<'_, Workspace>) -> Result<(), String> {
+    let mut inner = workspace.lock();
+    inner.session = Session::default();
+    inner.publish(&app, true)
+}
+
+// File and decoder work runs off the main thread (async commands do), and
+// without the workspace locked, so edits (which run on the main thread)
+// never wait for the disk.
+
+#[tauri::command]
+pub async fn project_open(app: AppHandle, workspace: State<'_, Workspace>, path: PathBuf) -> Result<(), String> {
+    // The page asked about unsaved changes just before this; anything
+    // changed while loading wasn't covered by that answer.
+    let asked = workspace.lock().session.version();
+    let opened = Session::open(&path).map_err(|e| format!("could not open {}: {e}", path.display()))?;
+    let mut inner = workspace.lock();
+    if inner.session.version() != asked {
+        return Err("the project changed while opening another; open it again to replace it".into());
+    }
+    inner.session = opened;
+    inner.publish(&app, true)
+}
+
+/// Saves to `path` (Save As) or where it was last saved; returns where.
+#[tauri::command]
+pub async fn project_save(
+    app: AppHandle,
+    workspace: State<'_, Workspace>,
+    path: Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    let save = workspace.lock().session.prepare_save(path.as_deref()).map_err(|e| format!("could not save: {e}"))?;
+    save.write().map_err(|e| format!("could not save: {e}"))?;
+    let mut inner = workspace.lock();
+    inner.session.finish_save(&save);
+    inner.publish(&app, false)?;
+    Ok(save.dir)
+}
+
+/// Renders the project as it is now to an MP4 at `path`, in the background.
+/// Progress arrives as `export://progress`, then one of `export://done`,
+/// `export://cancelled` or `export://failed`. Editing carries on meanwhile;
+/// the export keeps the state it started from.
+#[tauri::command]
+pub fn project_export(
+    app: AppHandle,
+    workspace: State<'_, Workspace>,
+    exports: State<'_, Exports>,
+    path: PathBuf,
+) -> Result<(), String> {
+    let mut running = exports.lock();
+    if running.is_some() {
+        return Err("an export is already running".into());
+    }
+    let project = Arc::new(workspace.lock().session.project().clone());
+    let cancel = Arc::new(AtomicBool::new(false));
+    *running = Some(cancel.clone());
+    let thread_app = app.clone();
+    let spawned = std::thread::Builder::new().name("montague-export".into()).spawn(move || {
+        let app = thread_app;
+        let mut reported = Instant::now() - Duration::from_secs(1);
+        let result = export::export(project, &path, &mut |fraction| {
+            if reported.elapsed() >= Duration::from_millis(100) {
+                reported = Instant::now();
+                let _ = app.emit("export://progress", ExportProgress { fraction });
+            }
+            !cancel.load(Ordering::Relaxed)
+        });
+        app.state::<Exports>().lock().take();
+        let _ = match result {
+            Ok(exported) => app.emit("export://done", exported),
+            Err(ExportError::Cancelled) => app.emit("export://cancelled", ()),
+            Err(e) => app.emit("export://failed", format!("could not export: {e}")),
+        };
+    });
+    if let Err(e) = spawned {
+        running.take();
+        return Err(format!("could not start the export: {e}"));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn export_cancel(exports: State<'_, Exports>) {
+    if let Some(cancel) = exports.lock().as_ref() {
+        cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+#[tauri::command]
+pub async fn project_import(app: AppHandle, paths: Vec<PathBuf>) -> Result<(), String> {
+    import(&app, paths)
+}
+
+#[tauri::command]
+pub fn project_edit(app: AppHandle, workspace: State<'_, Workspace>, edit: Edit) -> Result<(), String> {
+    let mut inner = workspace.lock();
+    inner.session.edit(&edit).map_err(|e| e.to_string())?;
+    inner.publish(&app, true)
+}
+
+#[tauri::command]
+pub fn project_undo(app: AppHandle, workspace: State<'_, Workspace>) -> Result<Option<String>, String> {
+    let mut inner = workspace.lock();
+    let undone = inner.session.undo();
+    if undone.is_some() {
+        inner.publish(&app, true)?;
+    }
+    Ok(undone)
+}
+
+#[tauri::command]
+pub fn project_redo(app: AppHandle, workspace: State<'_, Workspace>) -> Result<Option<String>, String> {
+    let mut inner = workspace.lock();
+    let redone = inner.session.redo();
+    if redone.is_some() {
+        inner.publish(&app, true)?;
+    }
+    Ok(redone)
+}
+
+/// The app menu. Keys without a modifier (Space, S, Delete) stay with the
+/// page so they never fire while typing in a text field.
+pub fn menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
+    let item = |id: &str, text: &str, accelerator: Option<&str>| {
+        let mut b = MenuItemBuilder::with_id(id, text);
+        if let Some(a) = accelerator {
+            b = b.accelerator(a);
+        }
+        b.build(app)
+    };
+    let quit = item("quit", "Quit Montague", Some("CmdOrCtrl+Q"))?;
+
+    let menu = Menu::new(app)?;
+    #[cfg(target_os = "macos")]
+    {
+        let app_menu = SubmenuBuilder::new(app, "Montague")
+            .about(None)
+            .separator()
+            .services()
+            .separator()
+            .hide()
+            .hide_others()
+            .show_all()
+            .separator()
+            .item(&quit)
+            .build()?;
+        menu.append(&app_menu)?;
+    }
+    let file = SubmenuBuilder::new(app, "File")
+        .item(&item("new", "New Project", Some("CmdOrCtrl+N"))?)
+        .item(&item("open", "Open Project…", Some("CmdOrCtrl+O"))?)
+        .separator()
+        .item(&item("save", "Save", Some("CmdOrCtrl+S"))?)
+        .item(&item("save_as", "Save As…", Some("CmdOrCtrl+Shift+S"))?)
+        .separator()
+        .item(&item("import", "Import Media…", Some("CmdOrCtrl+I"))?)
+        .item(&item("export", "Export…", Some("CmdOrCtrl+E"))?)
+        .separator()
+        .close_window();
+    #[cfg(not(target_os = "macos"))]
+    let file = file.separator().item(&quit);
+    menu.append(&file.build()?)?;
+
+    let edit = SubmenuBuilder::new(app, "Edit")
+        .item(&item("undo", "Undo", Some("CmdOrCtrl+Z"))?)
+        .item(&item("redo", "Redo", Some("CmdOrCtrl+Shift+Z"))?)
+        .separator()
+        .cut()
+        .copy()
+        .paste()
+        .select_all()
+        .separator()
+        .item(&item("split", "Split at Playhead (S)", None)?)
+        .item(&item("delete", "Delete (⌫)", None)?)
+        .item(&item("ripple_delete", "Ripple Delete (⇧⌫)", None)?)
+        .item(&item("detach_sound", "Detach Sound", None)?)
+        .build()?;
+    menu.append(&edit)?;
+
+    let mark = SubmenuBuilder::new(app, "Mark")
+        .item(&item("mark_in", "Set Range Start (I)", None)?)
+        .item(&item("mark_out", "Set Range End (O)", None)?)
+        .item(&item("clear_marks", "Clear Range", Some("Alt+X"))?)
+        .separator()
+        .item(&item("go_in", "Go to Range Start (⇧I)", None)?)
+        .item(&item("go_out", "Go to Range End (⇧O)", None)?)
+        .separator()
+        .item(&item("toggle_loop", "Loop Playback", Some("CmdOrCtrl+L"))?)
+        .build()?;
+    menu.append(&mark)?;
+
+    let view = SubmenuBuilder::new(app, "View")
+        .item(&item("toggle_proxies", "Preview from Proxies", None)?)
+        .item(&item("toggle_safe_areas", "Safe Areas", None)?)
+        .build()?;
+    menu.append(&view)?;
+
+    let window = SubmenuBuilder::new(app, "Window").minimize().fullscreen().build()?;
+    menu.append(&window)?;
+    Ok(menu)
+}
+
+pub fn on_menu_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
+    if id == "quit" {
+        // Closing the window lets the page ask about unsaved changes; the
+        // app exits when its last window closes.
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.close();
+        }
+        return;
+    }
+    let _ = app.emit("menu", id);
+}

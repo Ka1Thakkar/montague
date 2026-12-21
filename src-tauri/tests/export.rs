@@ -1,0 +1,232 @@
+//! Headless tests of export: the file has the timeline's frames, size and
+//! sound, and a cancelled export leaves nothing behind. Footage is generated
+//! with the `ffmpeg` CLI; the tests are skipped when it isn't installed.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, OnceLock};
+
+use montague_lib::export::{ExportError, export};
+use montague_lib::preview::audio::AudioDecoder;
+use montague_lib::preview::decode;
+use montague_lib::preview::frames::FrameSource;
+use montague_lib::project::{Clip, ClipId, Op, Project, Rate, Settings, Time, TrackKind, edit};
+
+const RATE: u32 = 48_000;
+
+fn ffmpeg_available() -> bool {
+    Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success())
+}
+
+fn dir() -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("montague-export-tests-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// 4 s of 320×240 at 30 fps, long GOP, silent until 2 s and then a tone.
+fn source() -> PathBuf {
+    static CLIP: OnceLock<PathBuf> = OnceLock::new();
+    CLIP.get_or_init(|| {
+        let path = dir().join("source.mp4");
+        let status = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args(["-f", "lavfi", "-i", "testsrc=size=320x240:rate=30"])
+            .args(["-f", "lavfi", "-i", "aevalsrc=if(gte(t\\,2)\\,0.8*sin(2*PI*440*t)\\,0):s=48000", "-t", "4"])
+            .args(["-c:v", "libx264", "-preset", "ultrafast", "-g", "60", "-bf", "2", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+            .arg(&path)
+            .status()
+            .expect("run ffmpeg");
+        assert!(status.success());
+        path
+    })
+    .clone()
+}
+
+fn secs(s: f64) -> Time {
+    Time::from_secs_f64(s)
+}
+
+/// A 640×240 timeline (wider than the 4:3 footage) at 30 fps: a silent
+/// second, half a second of tone, a half-second gap, then silence again.
+fn project(path: &Path) -> Project {
+    decode::init().unwrap();
+    let (_, info) = decode::Media::open(path).unwrap();
+    let mut p = Project::default();
+    let settings = Settings { width: 640, height: 240, rate: Rate { num: 30, den: 1 }, ..Settings::default() };
+    p.apply(Op::SetSettings { settings }).unwrap();
+    let op = edit::add_media(&p, path.to_path_buf(), secs(info.duration), true, true);
+    let Op::AddMedia { media: ref m } = op else { unreachable!() };
+    let media = m.id;
+    p.apply(op).unwrap();
+    let op = edit::add_track(&p, TrackKind::Video, "V1", 0);
+    let Op::AddTrack { track: ref t, .. } = op else { unreachable!() };
+    let track = t.id;
+    p.apply(op).unwrap();
+    for (start, source_in, duration) in [(0.0, 1.0, 1.0), (1.0, 3.0, 0.5), (2.0, 0.5, 0.5)] {
+        let clip =
+            Clip { id: ClipId(p.new_id()), media, start: secs(start), source_in: secs(source_in), duration: secs(duration), sound: true };
+        p.apply(Op::AddClip { track, clip }).unwrap();
+    }
+    p
+}
+
+/// Mean luma of a column band, for telling black bars from picture.
+fn luma(frame: &montague_lib::preview::VideoFrame, x0: u32, x1: u32) -> f64 {
+    let y = &frame.planes[0];
+    let mut sum = 0u64;
+    let mut n = 0u64;
+    for row in 0..y.height {
+        for x in x0..x1 {
+            sum += u64::from(y.data[(row * y.stride + x) as usize]);
+            n += 1;
+        }
+    }
+    sum as f64 / n as f64
+}
+
+#[test]
+fn export_writes_the_timeline_picture_and_sound() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let out = dir().join("timeline.mp4");
+    let _ = std::fs::remove_file(&out);
+    let mut last = 0.0;
+    let exported = export(Arc::new(project(&source())), &out, &mut |f| {
+        assert!(f >= last, "progress goes forward");
+        last = f;
+        true
+    })
+    .unwrap();
+    assert_eq!((exported.frames, exported.width, exported.height), (75, 640, 240));
+    assert!((last - 1.0).abs() < 1e-9);
+    assert!(!dir().join(".timeline.mp4.part").exists(), "the partial file is renamed");
+
+    let (mut frames, info) = FrameSource::open(&out).unwrap();
+    assert_eq!((info.width, info.height), (640, 240));
+    assert!((info.duration - 2.5).abs() < 0.05, "duration {}", info.duration);
+    let mut shown = vec![frames.seek(0.0).unwrap().unwrap().frame];
+    while let Some(f) = frames.next(None).unwrap() {
+        shown.push(f);
+    }
+    assert_eq!(shown.len(), 75, "one output frame per timeline frame");
+    // 4:3 footage in a 640×240 frame: 320 wide in the middle, black bars.
+    let first = &shown[0];
+    assert!(luma(first, 0, 150) < 20.0, "left bar is black: {}", luma(first, 0, 150));
+    assert!(luma(first, 490, 640) < 20.0, "right bar is black");
+    assert!(luma(first, 200, 440) > 40.0, "the picture is in the middle");
+    // The gap (1.5–2 s) is black all over.
+    assert!(luma(&shown[50], 0, 640) < 20.0, "gap frame is black");
+    assert!(luma(&shown[65], 200, 440) > 40.0, "picture again after the gap");
+
+    let (mut sound, _) = AudioDecoder::open_aligned(&out, RATE, 2).unwrap().expect("the file has sound");
+    let mut mix = Vec::new();
+    while sound.read(&mut mix).unwrap() {}
+    let peak = |a: f64, b: f64| {
+        let (i, j) = ((a * f64::from(RATE)) as usize * 2, (b * f64::from(RATE)) as usize * 2);
+        mix[i.min(mix.len())..j.min(mix.len())].iter().fold(0.0f32, |m, s| m.max(s.abs()))
+    };
+    assert!(peak(0.1, 0.9) < 0.05, "first clip is silent: {}", peak(0.1, 0.9));
+    assert!(peak(1.1, 1.4) > 0.4, "tone in the second clip: {}", peak(1.1, 1.4));
+    assert!(peak(1.6, 1.9) < 0.05, "gap is silent");
+    assert!((mix.len() as f64 / 2.0 / f64::from(RATE) - 2.5).abs() < 0.05, "sound lasts as long as the picture");
+}
+
+#[test]
+fn a_cancelled_export_leaves_nothing_behind() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let out = dir().join("cancelled.mp4");
+    let _ = std::fs::remove_file(&out);
+    let mut calls = 0;
+    let err = export(Arc::new(project(&source())), &out, &mut |_| {
+        calls += 1;
+        calls < 10
+    })
+    .unwrap_err();
+    assert!(matches!(err, ExportError::Cancelled), "{err}");
+    assert!(!out.exists());
+    assert!(!dir().join(".cancelled.mp4.part").exists());
+}
+
+#[test]
+fn an_empty_timeline_is_refused() {
+    let out = dir().join("empty.mp4");
+    let err = export(Arc::new(Project::default()), &out, &mut |_| true).unwrap_err();
+    assert!(matches!(err, ExportError::Empty), "{err}");
+    assert!(!out.exists());
+}
+
+#[test]
+fn an_export_never_replaces_a_source() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let source = source();
+    let before = std::fs::metadata(&source).unwrap().len();
+    // The same file by another spelling of its path.
+    let out = source.parent().unwrap().join(".").join(source.file_name().unwrap());
+    let err = export(Arc::new(project(&source)), &out, &mut |_| true).unwrap_err();
+    assert!(matches!(err, ExportError::WouldOverwriteSource(_)), "{err}");
+    assert_eq!(std::fs::metadata(&source).unwrap().len(), before);
+}
+
+/// The middle pixel of `path`'s first frame as RGB, decoded by the FFmpeg CLI
+/// with the file's own colour matrix.
+fn middle_rgb(path: &Path, width: usize, height: usize) -> [i32; 3] {
+    let out = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(path)
+        .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+        .output()
+        .expect("run ffmpeg");
+    assert!(out.status.success());
+    let i = (height / 2 * width + width / 2) * 3;
+    [i32::from(out.stdout[i]), i32::from(out.stdout[i + 1]), i32::from(out.stdout[i + 2])]
+}
+
+#[test]
+fn an_sd_source_keeps_its_colours_in_the_bt709_export() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    decode::init().unwrap();
+    // A saturated orange, SD and untagged, so it is read as BT.601.
+    let sd = dir().join("orange-sd.mp4");
+    let status = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-f", "lavfi", "-i", "color=c=0xE06010:size=320x240:rate=30", "-t", "0.5"])
+        .args(["-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-pix_fmt", "yuv420p"])
+        .arg(&sd)
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success());
+
+    let (_, info) = decode::Media::open(&sd).unwrap();
+    let mut p = Project::default();
+    let settings = Settings { width: 320, height: 240, rate: Rate { num: 30, den: 1 }, ..Settings::default() };
+    p.apply(Op::SetSettings { settings }).unwrap();
+    let op = edit::add_media(&p, sd.clone(), secs(info.duration), true, false);
+    let Op::AddMedia { media: ref m } = op else { unreachable!() };
+    let media = m.id;
+    p.apply(op).unwrap();
+    let op = edit::add_track(&p, TrackKind::Video, "V1", 0);
+    let Op::AddTrack { track: ref t, .. } = op else { unreachable!() };
+    let track = t.id;
+    p.apply(op).unwrap();
+    let clip = Clip { id: ClipId(p.new_id()), media, start: Time::ZERO, source_in: Time::ZERO, duration: secs(0.3), sound: true };
+    p.apply(Op::AddClip { track, clip }).unwrap();
+
+    let out = dir().join("orange-export.mp4");
+    export(Arc::new(p), &out, &mut |_| true).unwrap();
+    let (before, after) = (middle_rgb(&sd, 320, 240), middle_rgb(&out, 320, 240));
+    for (a, b) in before.iter().zip(&after) {
+        assert!((a - b).abs() <= 6, "{before:?} became {after:?}");
+    }
+}

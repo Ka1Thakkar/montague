@@ -1,14 +1,129 @@
-// Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-#[tauri::command]
-fn greet(name: &str) -> String {
-    format!("Hello, {}! You've been greeted from Rust!", name)
-}
+pub mod adapter;
+mod agents;
+mod conversations;
+pub mod export;
+pub mod index;
+mod layout;
+pub mod mcp;
+pub mod preview;
+pub mod project;
+pub mod proxy;
+mod recovery;
+mod speech;
+mod windows;
+mod workspace;
+
+use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![greet])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .on_window_event(|window, event| match event {
+            // Back in front: the badge has done its job.
+            tauri::WindowEvent::Focused(true) => {
+                let _ = window.set_badge_count(None);
+            }
+            tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
+                windows::changed(window.app_handle(), window.label());
+            }
+            tauri::WindowEvent::Destroyed => match window.label() {
+                // The others go with it, so Montague quits.
+                "main" => {
+                    windows::quitting(window.app_handle());
+                    for label in [preview::PREVIEW_WINDOW, agents::AGENT_WINDOW] {
+                        if let Some(other) = window.app_handle().get_webview_window(label) {
+                            let _ = other.destroy();
+                        }
+                    }
+                }
+                preview::PREVIEW_WINDOW if window.app_handle().get_webview_window("main").is_some() => {
+                    windows::changed(window.app_handle(), window.label());
+                    if let Err(e) = preview::host_in(window.app_handle(), "main") {
+                        eprintln!("[preview] {e}");
+                    }
+                }
+                agents::AGENT_WINDOW => {
+                    windows::changed(window.app_handle(), window.label());
+                    let _ = tauri::Emitter::emit(window.app_handle(), "agent-window://closed", ());
+                }
+                _ => {}
+            },
+            _ => {}
+        })
+        .menu(workspace::menu)
+        .on_menu_event(|app, event| workspace::on_menu_event(app, event.id().as_ref()))
+        .setup(|app| {
+            preview::setup(app.handle())?;
+            speech::setup(app.handle())?;
+            workspace::setup(app.handle())?;
+            recovery::setup(app.handle())?;
+            agents::setup(app.handle())?;
+            windows::setup(app.handle())?;
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            preview::preview_set_rect,
+            preview::preview_detach,
+            preview::preview_host_here,
+            preview::preview_host,
+            preview::preview_attach,
+            preview::preview_displays,
+            preview::preview_fullscreen,
+            agents::agent_detach,
+            agents::agent_detached,
+            preview::preview_play,
+            preview::preview_shuttle,
+            preview::preview_pause,
+            preview::preview_seek,
+            preview::preview_set_loop,
+            preview::preview_set_volume,
+            workspace::project_snapshot,
+            workspace::project_new,
+            workspace::project_open,
+            workspace::project_save,
+            workspace::project_import,
+            workspace::project_edit,
+            workspace::project_undo,
+            workspace::project_redo,
+            workspace::project_export,
+            workspace::export_cancel,
+            workspace::proxy_statuses,
+            workspace::proxy_set_enabled,
+            agents::agent_connection,
+            agents::changeset_apply,
+            agents::changeset_reject,
+            agents::agent_start,
+            agents::agent_stop,
+            agents::agent_new_conversation,
+            agents::agent_log,
+            agents::agent_conversations,
+            agents::agent_close_conversation,
+            speech::transcript_statuses,
+            speech::transcript_get,
+            speech::speech_models,
+            speech::speech_model_use,
+            speech::speech_model_download,
+            speech::speech_model_cancel,
+            recovery::recovery_list,
+            recovery::recovery_restore,
+            recovery::recovery_discard,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(agents) = app.try_state::<agents::Agents>() {
+                    agents::stop(&agents);
+                }
+                if let Some(exports) = app.try_state::<workspace::Exports>() {
+                    exports.stop();
+                }
+                if let Some(recoveries) = app.try_state::<recovery::Recoveries>() {
+                    recovery::clear(&recoveries);
+                }
+            }
+        });
 }

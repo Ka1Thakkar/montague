@@ -1,0 +1,779 @@
+//! Montague's MCP server: the only way an agent touches the edit.
+//!
+//! Served over Streamable HTTP on 127.0.0.1, to the agents Montague spawns
+//! and to agent apps the user connects. Every request needs a bearer token,
+//! and the token says who is calling. Browsers are turned away (any request
+//! with an `Origin` header), so a web page can't reach it.
+//!
+//! Reading is free. Every change an agent asks for goes into its open
+//! changeset for the user to apply or reject in Montague; no tool applies
+//! anything itself. Independent of Tauri: the app provides a [`Desk`].
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+
+use http_body_util::BodyExt;
+use http_body_util::combinators::BoxBody;
+use hyper::body::{Bytes, Incoming};
+use hyper::service::service_fn;
+use hyper::{Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
+use rmcp::schemars::{self, JsonSchema};
+use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
+use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
+use rmcp::{ErrorData, ServerHandler, tool, tool_handler, tool_router};
+use serde::Deserialize;
+use serde_json::json;
+use tokio::net::TcpListener;
+
+use crate::index::{Index, stills};
+use crate::index::transcript::{Status as TranscriptStatus, Transcripts};
+use crate::project::changeset::Intent;
+use crate::project::edit::Edge;
+use crate::project::session::{Edit, Session};
+use crate::project::{ClipId, MediaId, Project, TrackId, TrackKind};
+
+/// What a call to [`Desk::with_session`] changed, so the app can tell the UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Changed {
+    Nothing,
+    /// Proposals or changesets, not the project itself.
+    Changesets,
+}
+
+/// Where the tools find the open project and what is known about its media.
+pub trait Desk: Send + Sync + 'static {
+    /// Runs `f` with the session locked, then tells whoever is watching
+    /// about what it changed.
+    fn with_session(&self, f: &mut dyn FnMut(&mut Session) -> Changed);
+    fn index(&self) -> &Index;
+    /// Transcripts of the media, when the app transcribes.
+    fn transcripts(&self) -> Option<&Transcripts>;
+}
+
+/// Who is calling, from their token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Caller {
+    /// Shown as the author of their changesets.
+    pub name: String,
+}
+
+/// The tokens that may call, and who each one is.
+#[derive(Default)]
+pub struct Callers(Mutex<HashMap<String, Caller>>);
+
+impl Callers {
+    /// Lets `token` call as `name`.
+    pub fn allow(&self, token: &str, name: &str) {
+        self.lock().insert(token.into(), Caller { name: name.into() });
+    }
+
+    pub fn revoke(&self, token: &str) {
+        self.lock().remove(token);
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Caller>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn find(&self, token: &str) -> Option<Caller> {
+        // Compare every token in full, so timing says nothing about them.
+        let mut found = None;
+        for (known, caller) in self.lock().iter() {
+            let same = known.len() == token.len() && known.bytes().zip(token.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0;
+            if same {
+                found = Some(caller.clone());
+            }
+        }
+        found
+    }
+}
+
+/// A random token, as hex.
+pub fn new_token() -> std::io::Result<String> {
+    use std::io::Read;
+    let mut bytes = [0u8; 24];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// The running server.
+pub struct Server {
+    pub addr: SocketAddr,
+    stop: tokio::sync::watch::Sender<bool>,
+}
+
+impl Server {
+    pub fn url(&self) -> String {
+        format!("http://{}/mcp", self.addr)
+    }
+
+    pub fn stop(&self) {
+        let _ = self.stop.send(true);
+    }
+}
+
+/// Serves the tools on 127.0.0.1:`port` (0 picks a free port).
+pub async fn serve(desk: Arc<dyn Desk>, callers: Arc<Callers>, port: u16) -> std::io::Result<Server> {
+    let listener = TcpListener::bind(("127.0.0.1", port)).await?;
+    let addr = listener.local_addr()?;
+    let config = StreamableHttpServerConfig::default()
+        // Stateless: everything an agent leaves behind lives in the session.
+        .with_legacy_session_mode(false)
+        .with_json_response(true)
+        .enforce_origin_validation()
+        .with_sse_keep_alive(None);
+    let service = Arc::new(StreamableHttpService::new(
+        move || Ok(Tools::new(desk.clone())),
+        Arc::new(NeverSessionManager::default()),
+        config,
+    ));
+    let (stop, mut stopped) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = tokio::select! {
+                accepted = listener.accept() => match accepted {
+                    Ok(a) => a,
+                    // Usually out of file descriptors: give some time back
+                    // rather than spin.
+                    Err(_) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        continue;
+                    }
+                },
+                _ = stopped.changed() => return,
+            };
+            let (service, callers) = (service.clone(), callers.clone());
+            tokio::spawn(async move {
+                let handle = service_fn(move |request: Request<Incoming>| {
+                    let (service, callers) = (service.clone(), callers.clone());
+                    async move { Ok::<_, Infallible>(answer(&service, &callers, request).await) }
+                });
+                let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(stream), handle).await;
+            });
+        }
+    });
+    Ok(Server { addr, stop })
+}
+
+async fn answer(
+    service: &StreamableHttpService<Tools, NeverSessionManager>,
+    callers: &Callers,
+    mut request: Request<Incoming>,
+) -> Response<BoxBody<Bytes, Infallible>> {
+    let token = request
+        .headers()
+        .get(hyper::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    let Some(caller) = token.and_then(|t| callers.find(t)) else {
+        let body = http_body_util::Full::new(Bytes::from_static(b"Montague needs the token from its Connect an Agent screen.\n"));
+        let mut response = Response::new(body.boxed());
+        *response.status_mut() = StatusCode::UNAUTHORIZED;
+        return response;
+    };
+    request.extensions_mut().insert(caller);
+    service.handle(request).await
+}
+
+/// The tools, for one request.
+#[derive(Clone)]
+pub struct Tools {
+    desk: Arc<dyn Desk>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct FindShots {
+    /// The media file's id, from get_timeline.
+    media: u64,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct GetFrames {
+    /// Seconds: timeline time, or the media file's own time when media is
+    /// given. At most 6.
+    times: Vec<f64>,
+    /// Look inside this media file instead of at the timeline.
+    media: Option<u64>,
+    /// Width of each picture in pixels. Default 512, at most 1280.
+    width: Option<u32>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct DescribeMedia {
+    /// The media file's id.
+    media: u64,
+    /// Seconds of the media file's own time.
+    start: f64,
+    end: f64,
+    /// What is on screen: people, places, objects, text, shot type, action.
+    /// Plain words that someone might later search for.
+    text: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct GetDescriptions {
+    /// The media file's id.
+    media: u64,
+    /// Only from here on, seconds of media time. Default the start.
+    start: Option<f64>,
+    /// Only before here. Default the end.
+    end: Option<f64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SearchDescriptions {
+    /// Words that must all appear, in any order. Case doesn't matter.
+    words: String,
+    /// Only this media file. Default all of the project's video.
+    media: Option<u64>,
+}
+
+/// At most this many pictures per get_frames call.
+const MAX_FRAMES: usize = 6;
+
+#[derive(Deserialize, JsonSchema)]
+pub struct FindSilences {
+    /// The media file's id, from get_timeline.
+    media: u64,
+    /// Quieter than this counts as silence, in dBFS. Default -40; try -35
+    /// for noisy rooms or -50 for very clean audio.
+    threshold_db: Option<f32>,
+    /// Shortest silence to report, seconds. Default 0.5.
+    min_duration: Option<f64>,
+    /// Room tone to keep next to the sound on each side, seconds. Default
+    /// 0.1. Each reported silence is already shrunk by this much.
+    padding: Option<f64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct GetTranscript {
+    /// The media file's id, from get_timeline.
+    media: u64,
+    /// Only speech from here on, seconds of media time. Default the start.
+    start: Option<f64>,
+    /// Only speech before here, seconds of media time. Default the end.
+    end: Option<f64>,
+    /// Include each word's own times. Default false: segments only.
+    words: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SearchTranscript {
+    /// Words to find, said in this order. Case and punctuation don't matter.
+    phrase: String,
+    /// Only this media file. Default all of the project's media.
+    media: Option<u64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct Range {
+    /// Seconds.
+    start: f64,
+    /// Seconds.
+    end: f64,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct CutMedia {
+    /// The media file's id.
+    media: u64,
+    /// Stretches of the media file's own time (seconds from its start, as
+    /// find_silences reports them) to take out of the timeline wherever
+    /// clips show them. The gaps close on every track.
+    ranges: Vec<Range>,
+    /// A few words for the user's checklist, e.g. "Cut 14 silences".
+    label: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct Split {
+    /// Timeline time, seconds.
+    at: f64,
+    /// Clip ids to split. Empty or left out splits every clip under `at`.
+    clips: Option<Vec<u64>>,
+    label: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct DeleteClips {
+    clips: Vec<u64>,
+    /// Close the gap on every track, moving later clips up.
+    ripple: bool,
+    label: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum EdgeParam {
+    Start,
+    End,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct TrimClip {
+    clip: u64,
+    /// Which end of the clip to move.
+    edge: EdgeParam,
+    /// Timeline time to move it to, seconds.
+    to: f64,
+    label: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct MoveClips {
+    clips: Vec<u64>,
+    /// Seconds to move by; negative is earlier.
+    by: f64,
+    /// Track to move them onto, if another one.
+    track: Option<u64>,
+    label: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct NameChangeset {
+    /// What the changes are for, e.g. "Tighten the intro".
+    title: String,
+}
+
+fn ok(value: serde_json::Value) -> Result<CallToolResult, ErrorData> {
+    Ok(CallToolResult::structured(value))
+}
+
+fn refuse(message: impl Into<String>) -> Result<CallToolResult, ErrorData> {
+    Ok(CallToolResult::error(vec![ContentBlock::text(message.into())]))
+}
+
+/// Seconds, to the microsecond.
+fn secs(t: crate::project::Time) -> f64 {
+    (t.as_secs_f64() * 1e6).round() / 1e6
+}
+
+fn caller(context: &rmcp::service::RequestContext<rmcp::RoleServer>) -> Caller {
+    context
+        .extensions
+        .get::<http::request::Parts>()
+        .and_then(|p| p.extensions.get::<Caller>())
+        .cloned()
+        .unwrap_or_else(|| Caller { name: "Agent".into() })
+}
+
+/// The caller's open changeset, if any.
+fn open_changeset(session: &Session, caller: &Caller) -> Option<u64> {
+    session.changesets().iter().rev().find(|c| c.author == caller.name).map(|c| c.id)
+}
+
+fn describe(project: &Project) -> serde_json::Value {
+    let fps = f64::from(project.settings.rate.num) / f64::from(project.settings.rate.den);
+    let mut media: Vec<_> = project.media.values().collect();
+    media.sort_by_key(|m| m.path.clone());
+    json!({
+        "settings": { "width": project.settings.width, "height": project.settings.height, "fps": fps },
+        "duration": secs(project.duration()),
+        "media": media.iter().map(|m| json!({
+            "id": m.id.0,
+            "name": m.path.file_name().map(|n| n.to_string_lossy().into_owned()),
+            "duration": secs(m.duration),
+            "hasVideo": m.has_video,
+            "hasAudio": m.has_audio,
+        })).collect::<Vec<_>>(),
+        "tracks": project.tracks.iter().map(|t| json!({
+            "id": t.id.0,
+            "kind": match t.kind { TrackKind::Video => "video", TrackKind::Audio => "audio" },
+            "name": t.name,
+            "clips": t.clips.iter().map(|c| json!({
+                "id": c.id.0,
+                "media": c.media.0,
+                "start": secs(c.start),
+                "end": secs(c.end()),
+                "sourceIn": secs(c.source_in),
+                "sourceOut": secs(c.source_in + c.duration),
+            })).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+impl Tools {
+    pub fn new(desk: Arc<dyn Desk>) -> Self {
+        Self { desk }
+    }
+
+    /// Adds a proposal to the caller's open changeset, opening one if needed.
+    fn propose(&self, caller: &Caller, label: String, intent: Intent) -> Result<CallToolResult, ErrorData> {
+        let mut result = None;
+        self.desk.with_session(&mut |session| {
+            let (id, opened) = match open_changeset(session, caller) {
+                Some(id) => (id, false),
+                None => (session.open_changeset(&format!("Changes from {}", caller.name), &caller.name), true),
+            };
+            match session.propose(id, &label, intent.clone()) {
+                Ok(proposal) => {
+                    result = Some(ok(json!({
+                        "changeset": id,
+                        "proposal": proposal,
+                        "note": "Proposed. The user reviews and applies changesets in Montague; call get_timeline to see the timeline as it would be.",
+                    })));
+                    Changed::Changesets
+                }
+                Err(e) => {
+                    if opened {
+                        let _ = session.reject_changeset(id);
+                    }
+                    result = Some(refuse(e.to_string()));
+                    Changed::Nothing
+                }
+            }
+        });
+        result.expect("with_session runs its closure")
+    }
+
+    fn propose_edit(&self, context: &rmcp::service::RequestContext<rmcp::RoleServer>, label: Option<String>, default: &str, edit: Edit) -> Result<CallToolResult, ErrorData> {
+        self.propose(&caller(context), label.unwrap_or_else(|| default.into()), Intent::Edit { edit })
+    }
+}
+
+impl Tools {
+    fn media_path(&self, media: u64) -> Option<std::path::PathBuf> {
+        let mut path = None;
+        self.desk.with_session(&mut |session| {
+            path = session.project().media.get(&MediaId(media)).map(|m| m.path.clone());
+            Changed::Nothing
+        });
+        path
+    }
+
+    /// `path`'s transcript, or why there isn't one (asking for it if it
+    /// hasn't been yet).
+    fn transcript(&self, path: &std::path::Path) -> Result<Arc<crate::index::transcript::Transcript>, String> {
+        let Some(transcripts) = self.desk.transcripts() else { return Err("transcription isn't available here".into()) };
+        if let Some(t) = transcripts.get(path) {
+            return Ok(t);
+        }
+        // Ask for it only if it was never asked for: asking again would
+        // queue a failed file afresh and hide why it failed.
+        if transcripts.status(path).is_none() {
+            transcripts.request(path);
+        }
+        Err(match transcripts.status(path) {
+            Some(TranscriptStatus::NeedsModel) => {
+                "no speech model is downloaded yet; ask the user to choose one in Montague's Speech settings".into()
+            }
+            Some(TranscriptStatus::NoSound) => "that file has no sound".into(),
+            Some(TranscriptStatus::Failed { error }) => format!("transcribing failed: {error}"),
+            Some(TranscriptStatus::Working { fraction }) => {
+                format!("still transcribing ({}% done); try again shortly", (fraction * 100.0).floor())
+            }
+            _ => "queued for transcription; try again shortly".into(),
+        })
+    }
+}
+
+#[tool_router]
+impl Tools {
+    #[tool(description = "The timeline as it would be with your proposed changes applied: settings, media files (ids, names, durations) and tracks with their clips. Times are seconds; a clip shows its media from sourceIn to sourceOut, placed from start to end on the timeline. Also lists your open changeset.")]
+    fn get_timeline(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>) -> Result<CallToolResult, ErrorData> {
+        let caller = caller(&context);
+        let mut result = None;
+        self.desk.with_session(&mut |session| {
+            let changeset = open_changeset(session, &caller).and_then(|id| session.changesets().iter().find(|c| c.id == id));
+            let project = match changeset {
+                Some(c) => session.staged(c.id).unwrap_or(session.project()),
+                None => session.project(),
+            };
+            let mut value = describe(project);
+            value["changeset"] = match changeset {
+                Some(c) => json!({
+                    "id": c.id,
+                    "title": c.title,
+                    "proposals": c.proposals.iter().map(|p| json!({ "id": p.id, "label": p.label, "conflict": p.conflict })).collect::<Vec<_>>(),
+                }),
+                None => serde_json::Value::Null,
+            };
+            result = Some(ok(value));
+            Changed::Nothing
+        });
+        result.expect("with_session runs its closure")
+    }
+
+    #[tool(description = "Quiet stretches in a media file's sound, in the media's own time (seconds from the start of the file). Measured once per file, so trying other thresholds is cheap.")]
+    async fn find_silences(&self, Parameters(p): Parameters<FindSilences>) -> Result<CallToolResult, ErrorData> {
+        let mut path = None;
+        self.desk.with_session(&mut |session| {
+            path = session.project().media.get(&MediaId(p.media)).map(|m| m.path.clone());
+            Changed::Nothing
+        });
+        let Some(path) = path else { return refuse(format!("no media {}; get_timeline lists them", p.media)) };
+        let desk = self.desk.clone();
+        let measured = tokio::task::spawn_blocking(move || desk.index().loudness(&path))
+            .await
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        let loudness = match measured {
+            Ok(Some(l)) => l,
+            Ok(None) => return refuse("that file has no sound"),
+            Err(e) => return refuse(format!("couldn't read the sound: {e}")),
+        };
+        let silences = loudness.silences(p.threshold_db.unwrap_or(-40.0), p.min_duration.unwrap_or(0.5), p.padding.unwrap_or(0.1));
+        let total: f64 = silences.iter().map(|s| s.end - s.start).sum();
+        ok(json!({
+            "media": p.media,
+            "duration": loudness.duration(),
+            "silences": silences.iter().map(|s| json!({
+                "start": (s.start * 1000.0).round() / 1000.0,
+                "end": (s.end * 1000.0).round() / 1000.0,
+                "peakDb": (s.peak_db * 10.0).round() / 10.0,
+            })).collect::<Vec<_>>(),
+            "total": (total * 1000.0).round() / 1000.0,
+        }))
+    }
+
+    #[tool(description = "The shots in a media file's picture: where it cuts to something else, in the media's own time (seconds from the start of the file). Found once per file; the first call on a long file takes a while.")]
+    async fn find_shots(&self, Parameters(p): Parameters<FindShots>) -> Result<CallToolResult, ErrorData> {
+        let Some(path) = self.media_path(p.media) else { return refuse(format!("no media {}; get_timeline lists them", p.media)) };
+        let desk = self.desk.clone();
+        let found = tokio::task::spawn_blocking(move || desk.index().shots(&path))
+            .await
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        let shots = match found {
+            Ok(Some(s)) => s,
+            Ok(None) => return refuse("that file has no picture"),
+            Err(e) => return refuse(format!("couldn't read the picture: {e}")),
+        };
+        let round = |t: f64| (t * 1000.0).round() / 1000.0;
+        ok(json!({
+            "media": p.media,
+            "duration": round(shots.duration),
+            "shots": shots.spans().iter().map(|&(a, b)| json!({ "start": round(a), "end": round(b) })).collect::<Vec<_>>(),
+        }))
+    }
+
+    #[tool(description = "Look at the picture: JPEG frames at the given times, on the timeline (as it would be with your proposed changes) or inside one media file. Use it to check what is on screen, find a moment, or see how a cut looks.")]
+    async fn get_frames(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<GetFrames>) -> Result<CallToolResult, ErrorData> {
+        if p.times.is_empty() || p.times.len() > MAX_FRAMES {
+            return refuse(format!("give between 1 and {MAX_FRAMES} times"));
+        }
+        if p.times.iter().any(|t| !t.is_finite() || *t < 0.0) {
+            return refuse("times are seconds from 0");
+        }
+        let width = p.width.unwrap_or(512).clamp(64, 1280);
+        let source = match p.media {
+            Some(id) => match self.media_path(id) {
+                Some(path) => Ok(path),
+                None => return refuse(format!("no media {id}; get_timeline lists them")),
+            },
+            None => {
+                let caller = caller(&context);
+                let mut project = None;
+                self.desk.with_session(&mut |session| {
+                    let staged = open_changeset(session, &caller).and_then(|id| session.staged(id).ok());
+                    project = Some(Arc::new(staged.unwrap_or(session.project()).clone()));
+                    Changed::Nothing
+                });
+                let project = project.expect("with_session runs the closure");
+                if project.duration().0 <= 0 {
+                    return refuse("the timeline is empty");
+                }
+                Err(project)
+            }
+        };
+        let times = p.times.clone();
+        let made = tokio::task::spawn_blocking(move || -> Result<Vec<Vec<u8>>, String> {
+            let frames: Vec<Arc<crate::preview::VideoFrame>> = match source {
+                Ok(path) => times
+                    .iter()
+                    .map(|&t| stills::media_frame(&path, t).map(Arc::new))
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| e.to_string())?,
+                Err(project) => stills::timeline_frames(project, &times).map_err(|e| e.to_string())?,
+            };
+            frames.iter().map(|f| stills::jpeg(f, width).map_err(|e| e.to_string())).collect()
+        })
+        .await
+        .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        let jpegs = match made {
+            Ok(j) => j,
+            Err(e) => return refuse(format!("couldn't make the pictures: {e}")),
+        };
+        let place = if p.media.is_some() { "media time" } else { "timeline" };
+        let mut content = Vec::new();
+        for (t, jpeg) in p.times.iter().zip(&jpegs) {
+            content.push(ContentBlock::text(format!("{place} {t:.3} s")));
+            content.push(ContentBlock::image(stills::base64(jpeg), "image/jpeg"));
+        }
+        Ok(CallToolResult::success(content))
+    }
+
+    #[tool(description = "Write down what you saw in a stretch of a media file (from get_frames), so you and later sessions can search it with search_descriptions instead of looking again. Describing exactly the same stretch again replaces your earlier words. Doesn't change the edit.")]
+    fn describe_media(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<DescribeMedia>) -> Result<CallToolResult, ErrorData> {
+        let Some(path) = self.media_path(p.media) else { return refuse(format!("no media {}; get_timeline lists them", p.media)) };
+        match self.desk.index().descriptions.describe(&path, p.start, p.end, &p.text, &caller(&context).name) {
+            Ok(()) => ok(json!({ "media": p.media, "start": p.start, "end": p.end, "kept": true })),
+            Err(e) => refuse(e.to_string()),
+        }
+    }
+
+    #[tool(description = "What has been written about a media file's picture with describe_media, in media time order.")]
+    fn get_descriptions(&self, Parameters(p): Parameters<GetDescriptions>) -> Result<CallToolResult, ErrorData> {
+        let Some(path) = self.media_path(p.media) else { return refuse(format!("no media {}; get_timeline lists them", p.media)) };
+        let (start, end) = (p.start.unwrap_or(0.0), p.end.unwrap_or(f64::INFINITY));
+        if start.is_nan() || end.is_nan() || end < start {
+            return refuse("start must come before end");
+        }
+        let found = self.desk.index().descriptions.between(&path, start, end);
+        ok(json!({ "media": p.media, "descriptions": found }))
+    }
+
+    #[tool(description = "Find stretches of footage by what was written about their picture with describe_media. Every word must appear.")]
+    fn search_descriptions(&self, Parameters(p): Parameters<SearchDescriptions>) -> Result<CallToolResult, ErrorData> {
+        let mut media: Vec<(u64, std::path::PathBuf)> = Vec::new();
+        self.desk.with_session(&mut |session| {
+            media = session
+                .project()
+                .media
+                .values()
+                .filter(|m| m.has_video && p.media.is_none_or(|id| id == m.id.0))
+                .map(|m| (m.id.0, m.path.clone()))
+                .collect();
+            Changed::Nothing
+        });
+        if let Some(id) = p.media
+            && media.is_empty()
+        {
+            return refuse(format!("no video media {id}; get_timeline lists them"));
+        }
+        let mut matches = Vec::new();
+        for (id, path) in media {
+            for d in self.desk.index().descriptions.search(&path, &p.words) {
+                matches.push(json!({ "media": id, "start": d.start, "end": d.end, "text": d.text, "author": d.author }));
+            }
+        }
+        ok(json!({ "matches": matches }))
+    }
+
+    #[tool(description = "What is said in a media file: sentences (and optionally each word) with their times in the media's own seconds. Transcribed in the background; if it isn't ready yet this says so.")]
+    fn get_transcript(&self, Parameters(p): Parameters<GetTranscript>) -> Result<CallToolResult, ErrorData> {
+        let Some(path) = self.media_path(p.media) else { return refuse(format!("no media {}; get_timeline lists them", p.media)) };
+        let transcript = match self.transcript(&path) {
+            Ok(t) => t,
+            Err(why) => return refuse(why),
+        };
+        let (start, end) = (p.start.unwrap_or(0.0), p.end.unwrap_or(f64::INFINITY));
+        if start.is_nan() || end.is_nan() || end < start {
+            return refuse("start must come before end");
+        }
+        let with_words = p.words.unwrap_or(false);
+        let segments: Vec<_> = transcript
+            .between(start, end)
+            .map(|s| {
+                let mut value = json!({ "start": s.start, "end": s.end, "text": s.text.trim() });
+                if with_words {
+                    value["words"] = s.words.iter().map(|w| json!({ "start": w.start, "end": w.end, "text": w.text.trim() })).collect();
+                }
+                value
+            })
+            .collect();
+        ok(json!({ "media": p.media, "language": transcript.language, "segments": segments }))
+    }
+
+    #[tool(description = "Find where a phrase is said in the project's media, as whole words in order. Returns each place in media time with its sentence. Media not transcribed yet are listed separately.")]
+    fn search_transcript(&self, Parameters(p): Parameters<SearchTranscript>) -> Result<CallToolResult, ErrorData> {
+        let mut media: Vec<(u64, std::path::PathBuf)> = Vec::new();
+        self.desk.with_session(&mut |session| {
+            media = session
+                .project()
+                .media
+                .values()
+                .filter(|m| m.has_audio && p.media.is_none_or(|id| id == m.id.0))
+                .map(|m| (m.id.0, m.path.clone()))
+                .collect();
+            Changed::Nothing
+        });
+        if let Some(id) = p.media
+            && media.is_empty()
+        {
+            return refuse(format!("no media {id} with sound; get_timeline lists them"));
+        }
+        let mut matches = Vec::new();
+        let mut pending = Vec::new();
+        for (id, path) in media {
+            match self.transcript(&path) {
+                Ok(t) => matches.extend(t.search(&p.phrase).into_iter().map(|m| {
+                    json!({ "media": id, "start": m.start, "end": m.end, "text": m.text, "sentence": m.context })
+                })),
+                Err(why) => pending.push(json!({ "media": id, "why": why })),
+            }
+        }
+        ok(json!({ "matches": matches, "notTranscribed": pending }))
+    }
+
+    #[tool(description = "Propose taking stretches of a media file's own time out of the timeline, wherever its sound plays them (or its picture shows them, if it has no sound on the timeline), closing the gaps on every track so they stay in sync. Use this for silences, filler and retakes: media time stays right however the timeline changes. Goes into your changeset for the user to review.")]
+    fn cut_media_ranges(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<CutMedia>) -> Result<CallToolResult, ErrorData> {
+        if p.ranges.is_empty() {
+            return refuse("give at least one range");
+        }
+        if let Some(r) = p.ranges.iter().find(|r| !(r.start.is_finite() && r.end.is_finite() && r.start >= 0.0 && r.end > r.start)) {
+            return refuse(format!("{}–{} isn't a stretch of the media: each range needs 0 ≤ start < end", r.start, r.end));
+        }
+        let n = p.ranges.len();
+        let label = p.label.unwrap_or_else(|| format!("Cut {n} range{}", if n == 1 { "" } else { "s" }));
+        let ranges = p.ranges.iter().map(|r| (r.start, r.end)).collect();
+        self.propose(&caller(&context), label, Intent::CutSource { media: MediaId(p.media), ranges })
+    }
+
+    #[tool(description = "Propose splitting clips at a timeline time (seconds), or every clip under it when no clips are given.")]
+    fn split_clips(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<Split>) -> Result<CallToolResult, ErrorData> {
+        let clips = p.clips.unwrap_or_default().into_iter().map(ClipId).collect();
+        self.propose_edit(&context, p.label, "Split", Edit::Split { at: p.at, clips })
+    }
+
+    #[tool(description = "Propose removing clips. With ripple, their time is taken out of every track and later clips move up.")]
+    fn delete_clips(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<DeleteClips>) -> Result<CallToolResult, ErrorData> {
+        let clips = p.clips.into_iter().map(ClipId).collect();
+        let default = if p.ripple { "Ripple delete" } else { "Delete" };
+        self.propose_edit(&context, p.label, default, Edit::Delete { clips, ripple: p.ripple })
+    }
+
+    #[tool(description = "Propose moving one edge of a clip to a timeline time (seconds). It stops at the media's ends and at neighbouring clips.")]
+    fn trim_clip(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<TrimClip>) -> Result<CallToolResult, ErrorData> {
+        let edge = match p.edge {
+            EdgeParam::Start => Edge::Start,
+            EdgeParam::End => Edge::End,
+        };
+        self.propose_edit(&context, p.label, "Trim", Edit::Trim { clip: ClipId(p.clip), edge, to: p.to })
+    }
+
+    #[tool(description = "Propose moving clips by some seconds (negative is earlier), and onto another track if given. They stop against other clips.")]
+    fn move_clips(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<MoveClips>) -> Result<CallToolResult, ErrorData> {
+        let clips = p.clips.into_iter().map(ClipId).collect();
+        self.propose_edit(&context, p.label, "Move", Edit::Move { clips, by: p.by, track: p.track.map(TrackId) })
+    }
+
+    #[tool(description = "Give your open changeset a title the user will see, e.g. \"Cut the silences\".")]
+    fn name_changeset(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<NameChangeset>) -> Result<CallToolResult, ErrorData> {
+        let caller = caller(&context);
+        self.desk.with_session(&mut |session| {
+            let id = open_changeset(session, &caller).unwrap_or_else(|| session.open_changeset(&p.title, &caller.name));
+            let _ = session.rename_changeset(id, &p.title);
+            Changed::Changesets
+        });
+        ok(json!({ "title": p.title }))
+    }
+}
+
+#[tool_handler]
+impl ServerHandler for Tools {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("montague", env!("CARGO_PKG_VERSION")))
+            .with_instructions(
+                "Montague is a video editor. Read the timeline with get_timeline, what is said with get_transcript and search_transcript, quiet parts with find_silences, \
+                 shots with find_shots, and look at the picture with get_frames. Write down what you see with describe_media, and \
+                 check search_descriptions before looking again. \
+                 Changes you ask for are proposals: they go into your changeset, which the user reviews and applies in \
+                 Montague. Prefer cut_media_ranges for removing material, since media time stays right as the timeline changes.",
+            )
+    }
+}

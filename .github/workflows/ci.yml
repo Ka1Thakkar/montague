@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: System libraries (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg pkg-config cmake
+
+      - name: System libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev \
+            libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev libavfilter-dev libavdevice-dev \
+            ffmpeg libasound2-dev pkg-config clang cmake \
+            mesa-vulkan-drivers xvfb
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Build the UI
+        run: |
+          npm ci
+          npm run build
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      # The FFmpeg bindings' build script records where FFmpeg was found
+      # (on macOS, a versioned Homebrew folder), so a cache from another
+      # FFmpeg version fails to link.
+      - name: FFmpeg version
+        id: ffmpeg
+        run: echo "version=$(pkg-config --modversion libavutil libavcodec libavformat | tr '\n' '-')" >> "$GITHUB_OUTPUT"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: ffmpeg-${{ steps.ffmpeg.outputs.version }}
+
+      - name: Clippy
+        working-directory: src-tauri
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      # On Linux, a virtual display for the GTK test and Mesa's software
+      # Vulkan for the offscreen renderer's tests.
+      - name: Tests
+        working-directory: src-tauri
+        run: ${{ runner.os == 'Linux' && 'xvfb-run -a' || '' }} cargo test --locked

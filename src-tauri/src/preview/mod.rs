@@ -1,0 +1,407 @@
+//! The preview: decode with FFmpeg, draw with wgpu, and show the picture
+//! beneath the transparent webview, through a hole the UI leaves for it.
+//! On macOS that is a native view under the webview (`macos.rs`); on Linux, a
+//! GTK drawing area under it (`linux.rs`).
+//!
+//! Threads:
+//! - main: owns the native view (AppKit and GTK are main-thread-only).
+//! - player: demux, decode, playback clock. Sends frames to the renderer.
+//! - audio: decodes the audio track and owns the output device stream; its
+//!   playback position is the clock video follows.
+//! - render: owns the wgpu device; draws the latest frame.
+
+pub mod audio;
+pub mod decode;
+pub mod frames;
+pub mod timeline_audio;
+pub mod timeline_video;
+mod player;
+pub mod renderer;
+
+#[cfg(target_os = "linux")]
+pub mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+
+use tauri::{AppHandle, Emitter, Manager, State};
+
+use audio::Volume;
+use player::PlayerCmd;
+
+pub struct Plane {
+    pub data: Vec<u8>,
+    pub stride: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// A decoded planar YUV 4:2:0 frame.
+pub struct VideoFrame {
+    pub planes: [Plane; 3],
+    /// Presentation time in seconds.
+    pub pts: f64,
+    /// Width / height as displayed (sample aspect ratio applied).
+    pub display_aspect: f64,
+    /// 0 = BT.709, 1 = BT.601.
+    pub matrix: u32,
+    pub full_range: bool,
+}
+
+pub enum RenderMsg {
+    Resize { width: u32, height: u32 },
+    /// A new frame is waiting in the [`FrameSlot`].
+    FrameReady,
+}
+
+/// Latest-frame mailbox between the player and the renderer. A new frame
+/// replaces one the renderer hasn't picked up yet, so a stalled renderer holds
+/// at most one frame instead of a growing queue.
+#[derive(Default)]
+pub struct FrameSlot(Mutex<Option<Arc<VideoFrame>>>);
+
+impl FrameSlot {
+    pub fn put(&self, frame: Arc<VideoFrame>) {
+        *self.0.lock().unwrap() = Some(frame);
+    }
+
+    pub fn take(&self) -> Option<Arc<VideoFrame>> {
+        self.0.lock().unwrap().take()
+    }
+}
+
+pub struct Preview {
+    player: Mutex<Sender<PlayerCmd>>,
+    render: Mutex<Sender<RenderMsg>>,
+    /// Bumped on every player command so an in-flight seek can give way.
+    generation: Arc<AtomicU64>,
+    /// Read by the audio callback directly, so changing it never interrupts
+    /// the player (or cancels a seek).
+    volume: Arc<Volume>,
+    /// The window the picture is in: `main`, or [`PREVIEW_WINDOW`] when it
+    /// has been detached.
+    host: Mutex<String>,
+}
+
+/// The label of the preview's own window.
+pub const PREVIEW_WINDOW: &str = "preview";
+
+impl Preview {
+    /// Plays this version of the project from now on.
+    pub fn set_project(&self, project: Arc<crate::project::Project>) -> Result<(), String> {
+        self.player(PlayerCmd::SetProject(project))
+    }
+
+    /// Decodes the files `paths` picks, such as proxies, instead of the
+    /// media files; `None` goes back to the media files.
+    pub fn set_media_paths(&self, paths: Option<timeline_video::MediaPaths>) -> Result<(), String> {
+        self.send(PlayerCmd::SetMediaPaths(paths))
+    }
+
+    /// Sends a command that supersedes any seek underway.
+    fn player(&self, cmd: PlayerCmd) -> Result<(), String> {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.send(cmd)
+    }
+
+    /// Sends a command that leaves a seek underway to finish.
+    fn send(&self, cmd: PlayerCmd) -> Result<(), String> {
+        self.player.lock().unwrap().send(cmd).map_err(|_| "player thread stopped".to_string())
+    }
+}
+
+/// Creates the native preview view under the main webview and starts the
+/// player and render threads.
+pub fn setup(app: &AppHandle) -> Result<(), String> {
+    let (render_tx, render_rx) = mpsc::channel();
+    let (player_tx, player_rx) = mpsc::channel();
+
+    let slot = Arc::new(FrameSlot::default());
+    let generation = Arc::new(AtomicU64::new(0));
+    let volume = Arc::new(Volume::default());
+
+    let player_app = app.clone();
+    let player_render = render_tx.clone();
+    let player_slot = slot.clone();
+    let player_generation = generation.clone();
+    let player_volume = volume.clone();
+    std::thread::Builder::new()
+        .name("preview-player".into())
+        .spawn(move || player::run(player_rx, player_render, player_slot, player_generation, player_volume, player_app))
+        .map_err(|e| e.to_string())?;
+
+    app.manage(Preview {
+        player: Mutex::new(player_tx),
+        render: Mutex::new(render_tx),
+        generation,
+        volume,
+        host: Mutex::new("main".into()),
+    });
+
+    #[cfg(target_os = "macos")]
+    {
+        use raw_window_handle::{AppKitDisplayHandle, AppKitWindowHandle, RawDisplayHandle, RawWindowHandle};
+
+        let window = app.get_webview_window("main").ok_or("no main window")?;
+        let render_app = app.clone();
+        window
+            .with_webview(move |webview| {
+                let mtm = objc2::MainThreadMarker::new().expect("with_webview runs on the main thread");
+                let native = match unsafe { macos::NativeView::insert_below(webview.inner(), mtm) } {
+                    Ok(v) => v,
+                    Err(e) => return eprintln!("[preview] native view: {e}"),
+                };
+                let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+                let target = wgpu::SurfaceTargetUnsafe::RawHandle {
+                    raw_display_handle: Some(RawDisplayHandle::AppKit(AppKitDisplayHandle::new())),
+                    raw_window_handle: RawWindowHandle::AppKit(AppKitWindowHandle::new(native.ns_view_ptr())),
+                };
+                // SAFETY: the view outlives the surface; it is kept for the
+                // lifetime of the app in a main-thread thread-local.
+                let output = renderer::Output::Surface(match unsafe { instance.create_surface_unsafe(target) } {
+                    Ok(s) => s,
+                    Err(e) => return eprintln!("[preview] surface: {e}"),
+                });
+                native.install();
+                std::thread::Builder::new()
+                    .name("preview-render".into())
+                    .spawn(move || renderer::run(instance, output, render_rx, slot, render_app))
+                    .expect("spawn render thread");
+            })
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::prelude::Cast;
+
+        let window = app.get_webview_window("main").ok_or("no main window")?;
+        window
+            .with_webview(|webview| {
+                if let Err(e) = linux::install(webview.inner().upcast(), "main") {
+                    eprintln!("[preview] drawing area: {e}");
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let output = renderer::Output::Offscreen(Box::new(linux::show));
+        let render_app = app.clone();
+        std::thread::Builder::new()
+            .name("preview-render".into())
+            .spawn(move || renderer::run(instance, output, render_rx, slot, render_app))
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (render_rx, slot);
+        eprintln!("[preview] the preview only supports macOS and Linux");
+    }
+    Ok(())
+}
+
+/// Moves the picture into window `label`, which then places it with
+/// [`preview_set_rect`]. Windows hear `preview://host` with the label.
+pub fn host_in(app: &AppHandle, label: &str) -> Result<(), String> {
+    let label = label.to_string();
+    let announce = {
+        let app = app.clone();
+        move |label: String| {
+            *app.state::<Preview>().host.lock().unwrap() = label.clone();
+            let _ = app.emit("preview://host", label);
+        }
+    };
+    #[cfg(target_os = "macos")]
+    {
+        let window = app.get_webview_window(&label).ok_or_else(|| format!("no window {label}"))?;
+        window
+            .with_webview(move |webview| {
+                let inner = webview.inner();
+                // SAFETY: on the main thread, with the window's own webview.
+                match macos::NativeView::with_mut(|v| unsafe { v.move_below(inner) }) {
+                    Some(Ok(())) => announce(label),
+                    Some(Err(e)) => eprintln!("[preview] couldn't move the picture: {e}"),
+                    None => eprintln!("[preview] no picture to move"),
+                }
+            })
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::prelude::Cast;
+
+        let window = app.get_webview_window(&label).ok_or_else(|| format!("no window {label}"))?;
+        window
+            .with_webview(move |webview| match linux::install(webview.inner().upcast(), &label) {
+                Ok(()) => {
+                    linux::host(&label);
+                    announce(label);
+                }
+                Err(e) => eprintln!("[preview] couldn't move the picture: {e}"),
+            })
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    announce(label);
+    Ok(())
+}
+
+/// Opens the preview's own window (or brings it forward). Its page asks for
+/// the picture with [`preview_host_here`] once it is ready.
+#[tauri::command]
+pub fn preview_detach(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window(PREVIEW_WINDOW) {
+        return window.set_focus().map_err(|e| e.to_string());
+    }
+    tauri::WebviewWindowBuilder::new(&app, PREVIEW_WINDOW, tauri::WebviewUrl::default())
+        .title("Montague Preview")
+        .inner_size(960.0, 540.0)
+        .min_inner_size(320.0, 180.0)
+        .transparent(true)
+        .build()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Puts the picture in the calling window.
+#[tauri::command]
+pub fn preview_host_here(app: AppHandle, window: tauri::WebviewWindow) -> Result<(), String> {
+    host_in(&app, window.label())
+}
+
+/// Which window the picture is in.
+#[tauri::command]
+pub fn preview_host(preview: State<'_, Preview>) -> String {
+    preview.host.lock().unwrap().clone()
+}
+
+/// Closes the preview's window; the picture goes back to the main window.
+#[tauri::command]
+pub fn preview_attach(app: AppHandle) -> Result<(), String> {
+    match app.get_webview_window(PREVIEW_WINDOW) {
+        Some(window) => window.close().map_err(|e| e.to_string()),
+        None => host_in(&app, "main"),
+    }
+}
+
+#[derive(serde::Serialize)]
+pub struct Display {
+    name: String,
+    width: u32,
+    height: u32,
+}
+
+/// The displays, for showing the preview full screen on one of them.
+#[tauri::command]
+pub fn preview_displays(app: AppHandle) -> Result<Vec<Display>, String> {
+    let monitors = app.available_monitors().map_err(|e| e.to_string())?;
+    Ok(monitors
+        .iter()
+        .enumerate()
+        .map(|(i, m)| Display {
+            name: m.name().cloned().unwrap_or_else(|| format!("Display {}", i + 1)),
+            width: m.size().width,
+            height: m.size().height,
+        })
+        .collect())
+}
+
+/// Shows the preview's window full screen on display `display` (an index
+/// into [`preview_displays`]), or back in a window when `None`.
+#[tauri::command]
+pub fn preview_fullscreen(app: AppHandle, display: Option<usize>) -> Result<(), String> {
+    let window = app.get_webview_window(PREVIEW_WINDOW).ok_or("the preview isn't in its own window")?;
+    let Some(i) = display else { return window.set_fullscreen(false).map_err(|e| e.to_string()) };
+    let monitors = app.available_monitors().map_err(|e| e.to_string())?;
+    let monitor = monitors.get(i).ok_or("that display isn't connected")?;
+    fullscreen_on(&window, monitor)
+}
+
+/// Shows `window` full screen on `monitor`.
+pub(crate) fn fullscreen_on(window: &tauri::WebviewWindow, monitor: &tauri::Monitor) -> Result<(), String> {
+    if window.is_fullscreen().unwrap_or(false) {
+        window.set_fullscreen(false).map_err(|e| e.to_string())?;
+    }
+    // Into the display first: full screen fills the display the window is on.
+    let at = monitor.position();
+    window.set_position(tauri::PhysicalPosition::new(at.x + 40, at.y + 40)).map_err(|e| e.to_string())?;
+    window.set_fullscreen(true).map_err(|e| e.to_string())
+}
+
+/// Places the preview over a rect of the calling window's webview, in CSS
+/// pixels. Ignored from a window the picture isn't in.
+#[tauri::command]
+pub fn preview_set_rect(
+    window: tauri::WebviewWindow,
+    preview: State<'_, Preview>,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    scale: f64,
+) -> Result<(), String> {
+    if *preview.host.lock().unwrap() != window.label() {
+        return Ok(());
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let (app, label) = (window.app_handle().clone(), window.label().to_string());
+        window
+            .run_on_main_thread(move || {
+                // Checked again here, where moves happen: a rect sent just
+                // before the picture moved belongs to the old window.
+                if *app.state::<Preview>().host.lock().unwrap() == label {
+                    #[cfg(target_os = "macos")]
+                    macos::NativeView::with(|v| v.set_rect(x, y, width, height));
+                    #[cfg(target_os = "linux")]
+                    linux::set_rect(x, y, width, height);
+                }
+            })
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = (x, y);
+
+    let msg = RenderMsg::Resize {
+        width: (width * scale).round() as u32,
+        height: (height * scale).round() as u32,
+    };
+    preview.render.lock().unwrap().send(msg).map_err(|_| "render thread stopped".to_string())
+}
+
+#[tauri::command]
+pub fn preview_play(preview: State<'_, Preview>) -> Result<(), String> {
+    preview.player(PlayerCmd::Play)
+}
+
+/// Plays at `rate` times normal speed, negative backwards (J/K/L).
+#[tauri::command]
+pub fn preview_shuttle(preview: State<'_, Preview>, rate: f64) -> Result<(), String> {
+    if !rate.is_finite() {
+        return Err("the speed must be a number".into());
+    }
+    preview.player(PlayerCmd::Shuttle(rate))
+}
+
+#[tauri::command]
+pub fn preview_pause(preview: State<'_, Preview>) -> Result<(), String> {
+    preview.player(PlayerCmd::Pause)
+}
+
+/// Output volume from 0.0 to 1.0. Mute is volume 0.
+#[tauri::command]
+pub fn preview_set_volume(preview: State<'_, Preview>, volume: f32) {
+    preview.volume.set(volume);
+}
+
+#[tauri::command]
+pub fn preview_seek(preview: State<'_, Preview>, time: f64) -> Result<(), String> {
+    preview.player(PlayerCmd::Seek(time))
+}
+
+/// Loops playback over `[start, end]` timeline seconds; `None` stops.
+#[tauri::command]
+pub fn preview_set_loop(preview: State<'_, Preview>, range: Option<(f64, f64)>) -> Result<(), String> {
+    preview.send(PlayerCmd::SetLoop(range))
+}

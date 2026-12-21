@@ -1,0 +1,84 @@
+// The project as the backend sends it (see src-tauri/src/project). Times are
+// integer flicks; the UI converts to seconds only for display and input.
+
+export const FLICKS_PER_SECOND = 705_600_000;
+
+export type Rate = { num: number; den: number };
+export type Settings = { width: number; height: number; rate: Rate; sampleRate: number };
+export type Media = {
+  id: number;
+  path: string;
+  duration: number;
+  hasVideo: boolean;
+  hasAudio: boolean;
+};
+export type Clip = {
+  id: number;
+  media: number;
+  start: number;
+  sourceIn: number;
+  duration: number;
+  sound: boolean;
+};
+export type TrackKind = "video" | "audio";
+export type Track = { id: number; kind: TrackKind; name: string; clips: Clip[] };
+export type Project = {
+  version: number;
+  settings: Settings;
+  // JSON object keys are strings.
+  media: Record<string, Media>;
+  tracks: Track[];
+};
+export type Snapshot = {
+  /// Counts snapshots sent; a lower number is an older state.
+  seq: number;
+  /// Changes when a different project is started or opened.
+  session: number;
+  project: Project;
+  path: string | null;
+  dirty: boolean;
+  undo: string | null;
+  redo: string | null;
+  /// Changes agents have proposed, waiting for the user.
+  changesets: Changeset[];
+};
+
+/// What a proposal does (see `Intent` in changeset.rs).
+export type Intent =
+  | { kind: "cutSource"; media: number; ranges: [number, number][] }
+  | { kind: "edit"; edit: Edit };
+export type Proposal = {
+  id: number;
+  label: string;
+  intent: Intent;
+  /// Why it no longer fits the project, if it doesn't.
+  conflict: string | null;
+};
+export type Changeset = { id: number; title: string; author: string; proposals: Proposal[] };
+
+/// An edit the UI asks the backend for (see `Edit` in session.rs). Times are
+/// timeline seconds; the backend snaps them to frames.
+export type Edit =
+  | { kind: "split"; at: number; clips: number[] }
+  | { kind: "delete"; clips: number[]; ripple: boolean }
+  | { kind: "detachSound"; clips: number[] }
+  | { kind: "trim"; clip: number; edge: "start" | "end"; to: number }
+  | { kind: "move"; clips: number[]; by: number; track: number | null };
+
+export const secs = (flicks: number) => flicks / FLICKS_PER_SECOND;
+export const fps = (rate: Rate) => rate.num / rate.den;
+
+export function duration(project: Project) {
+  let end = 0;
+  for (const t of project.tracks) {
+    const last = t.clips[t.clips.length - 1];
+    if (last) end = Math.max(end, last.start + last.duration);
+  }
+  return secs(end);
+}
+
+export const baseName = (path: string) => path.split(/[\\/]/).pop() ?? path;
+
+/// "Talk" for ".../Talk.montague".
+export const projectName = (path: string | null) =>
+  path ? baseName(path).replace(/\.montague$/, "") : "Untitled";

@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2c2c2f"/>
+      <stop offset="1" stop-color="#141415"/>
+    </linearGradient>
+    <linearGradient id="glyph" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#d9d9dc"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Tile on the macOS icon grid: 824 px body, 100 px margin. -->
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bg)"/>
+  <rect x="101.5" y="101.5" width="821" height="821" rx="184.5" fill="none" stroke="#ffffff" stroke-opacity="0.09" stroke-width="3"/>
+
+  <!-- Track lanes, as on a timeline. -->
+  <g fill="#ffffff" fill-opacity="0.06">
+    <rect x="196" y="752" width="250" height="44" rx="10"/>
+    <rect x="460" y="752" width="368" height="44" rx="10"/>
+  </g>
+
+  <!-- The M. -->
+  <path d="M302 668 V356 L512 566 L722 356 V668" fill="none" stroke="url(#glyph)" stroke-width="100" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Playhead, with a gap cut out of the M so it reads at small sizes. -->
+  <g stroke="#1d1d1f" stroke-width="26" stroke-linejoin="round">
+    <rect x="501" y="262" width="22" height="552" rx="11"/>
+    <path d="M462 214 H562 V268 L512 314 L462 268 Z"/>
+  </g>
+  <g fill="#e8a33d">
+    <rect x="501" y="262" width="22" height="552" rx="11"/>
+    <path d="M462 214 H562 V268 L512 314 L462 268 Z" stroke="#e8a33d" stroke-width="12" stroke-linejoin="round"/>
+  </g>
+</svg>

@@ -1,0 +1,648 @@
+//! Headless tests of the editing session behind the timeline UI: import,
+//! split, delete, ripple delete, detach sound, trim, move, undo and redo, and whether
+//! the project counts as changed since it was saved.
+
+use std::path::PathBuf;
+
+use montague_lib::project::edit::Edge;
+use montague_lib::project::session::{Edit, Probe, Session, SessionError, project_dir};
+use montague_lib::project::{ClipId, EditError, Project, Rate, Time, TrackKind};
+
+fn video(name: &str, secs: f64) -> Probe {
+    Probe {
+        path: PathBuf::from(format!("/media/{name}.mp4")),
+        duration: Time::from_secs_f64(secs),
+        has_video: true,
+        has_audio: true,
+        width: 1280,
+        height: 720,
+        fps: 25.0,
+    }
+}
+
+fn music(name: &str, secs: f64) -> Probe {
+    Probe {
+        path: PathBuf::from(format!("/media/{name}.mp3")),
+        duration: Time::from_secs_f64(secs),
+        has_video: false,
+        has_audio: true,
+        width: 0,
+        height: 0,
+        fps: 0.0,
+    }
+}
+
+fn track(p: &Project, kind: TrackKind, n: usize) -> &montague_lib::project::Track {
+    p.tracks.iter().filter(|t| t.kind == kind).nth(n).expect("track exists")
+}
+
+fn clip_ids(p: &Project, kind: TrackKind) -> Vec<ClipId> {
+    track(p, kind, 0).clips.iter().map(|c| c.id).collect()
+}
+
+fn secs(s: f64) -> Time {
+    Time::from_secs_f64(s)
+}
+
+#[test]
+fn import_places_picture_and_sound_and_sets_the_format() {
+    let mut s = Session::default();
+    s.import(&[video("a", 4.0), music("song", 10.0), video("b", 2.0)]).unwrap();
+    let p = s.project();
+    p.validate().unwrap();
+    assert_eq!(p.settings.rate, Rate { num: 25, den: 1 });
+    assert_eq!((p.settings.width, p.settings.height), (1280, 720));
+    let v = track(p, TrackKind::Video, 0);
+    assert_eq!(v.clips.len(), 2);
+    assert_eq!(v.clips[1].start, secs(4.0));
+    let a = track(p, TrackKind::Audio, 0);
+    assert_eq!(a.clips.len(), 1);
+    assert_eq!(a.clips[0].duration, secs(10.0));
+
+    // A second import of the same file reuses its media entry and doesn't
+    // touch the settings again.
+    s.import(&[Probe { fps: 60.0, ..video("a", 4.0) }]).unwrap();
+    let p = s.project();
+    assert_eq!(p.media.len(), 3);
+    assert_eq!(p.settings.rate, Rate { num: 25, den: 1 });
+    assert_eq!(track(p, TrackKind::Video, 0).clips.len(), 3);
+    assert_eq!(s.undo().as_deref(), Some("Import"));
+    assert_eq!(s.project().media.len(), 3);
+}
+
+#[test]
+fn split_without_a_selection_cuts_every_track_at_the_frame() {
+    let mut s = Session::default();
+    s.import(&[video("a", 4.0), music("song", 10.0)]).unwrap();
+    let before = s.project().clone();
+    // 1.01 s snaps to frame 25 at 25 fps: 1.0 s.
+    s.edit(&Edit::Split { at: 1.01, clips: vec![] }).unwrap();
+    let p = s.project();
+    p.validate().unwrap();
+    for kind in [TrackKind::Video, TrackKind::Audio] {
+        let clips = &track(p, kind, 0).clips;
+        assert_eq!(clips.len(), 2, "{kind:?}");
+        assert_eq!(clips[1].start, secs(1.0));
+        assert_eq!(clips[1].source_in, secs(1.0));
+    }
+    assert_eq!(s.snapshot().undo, Some("Split"));
+    s.undo();
+    assert_eq!(s.project(), &before);
+}
+
+#[test]
+fn split_with_a_selection_only_cuts_the_selection() {
+    let mut s = Session::default();
+    s.import(&[video("a", 4.0), music("song", 10.0)]).unwrap();
+    let selected = clip_ids(s.project(), TrackKind::Audio);
+    s.edit(&Edit::Split { at: 2.0, clips: selected }).unwrap();
+    assert_eq!(track(s.project(), TrackKind::Video, 0).clips.len(), 1);
+    assert_eq!(track(s.project(), TrackKind::Audio, 0).clips.len(), 2);
+}
+
+#[test]
+fn split_at_an_edge_or_in_a_gap_does_nothing() {
+    let mut s = Session::default();
+    s.import(&[video("a", 4.0)]).unwrap();
+    for at in [0.0, 4.0, 6.0] {
+        let err = s.edit(&Edit::Split { at, clips: vec![] }).unwrap_err();
+        assert!(matches!(err, SessionError::Nothing(_)), "at {at}: {err}");
+    }
+    assert_eq!(s.snapshot().undo, Some("Import"));
+}
+
+#[test]
+fn delete_leaves_a_gap_and_ripple_delete_closes_it_on_every_track() {
+    let mut s = Session::default();
+    s.import(&[video("a", 6.0), music("song", 10.0)]).unwrap();
+    s.edit(&Edit::Split { at: 2.0, clips: vec![] }).unwrap();
+    s.edit(&Edit::Split { at: 3.0, clips: vec![] }).unwrap();
+    let middle = clip_ids(s.project(), TrackKind::Video)[1];
+
+    s.edit(&Edit::Delete { clips: vec![middle], ripple: false }).unwrap();
+    let p = s.project();
+    assert_eq!(track(p, TrackKind::Video, 0).clips.len(), 2);
+    assert_eq!(track(p, TrackKind::Video, 0).clips[1].start, secs(3.0));
+    assert_eq!(p.duration(), secs(10.0));
+    s.undo();
+
+    s.edit(&Edit::Delete { clips: vec![middle], ripple: true }).unwrap();
+    let p = s.project();
+    p.validate().unwrap();
+    let v = &track(p, TrackKind::Video, 0).clips;
+    assert_eq!(v.len(), 2);
+    assert_eq!((v[1].start, v[1].source_in), (secs(2.0), secs(3.0)));
+    // The music lost the same second, so it stays in sync with the picture.
+    let a = &track(p, TrackKind::Audio, 0).clips;
+    assert_eq!(a.iter().map(|c| c.duration).fold(Time::ZERO, |x, y| x + y), secs(9.0));
+    assert_eq!(p.duration(), secs(9.0));
+}
+
+#[test]
+fn ripple_deleting_several_clips_removes_each_range_once() {
+    let mut s = Session::default();
+    s.import(&[video("a", 6.0)]).unwrap();
+    for at in [1.0, 2.0, 3.0, 4.0] {
+        s.edit(&Edit::Split { at, clips: vec![] }).unwrap();
+    }
+    let ids = clip_ids(s.project(), TrackKind::Video);
+    // [0,1) [1,2) [2,3) [3,4) [4,6): drop the second and the fourth.
+    s.edit(&Edit::Delete { clips: vec![ids[3], ids[1]], ripple: true }).unwrap();
+    let v = &track(s.project(), TrackKind::Video, 0).clips;
+    let got: Vec<(Time, Time, Time)> = v.iter().map(|c| (c.start, c.source_in, c.duration)).collect();
+    assert_eq!(
+        got,
+        vec![(secs(0.0), secs(0.0), secs(1.0)), (secs(1.0), secs(2.0), secs(1.0)), (secs(2.0), secs(4.0), secs(2.0))]
+    );
+}
+
+#[test]
+fn detach_sound_finds_a_free_audio_track_or_adds_one() {
+    let mut s = Session::default();
+    s.import(&[video("a", 4.0)]).unwrap();
+    let clip = clip_ids(s.project(), TrackKind::Video)[0];
+    s.edit(&Edit::DetachSound { clips: vec![clip] }).unwrap();
+    let p = s.project();
+    assert!(!track(p, TrackKind::Video, 0).clips[0].sound);
+    assert_eq!(track(p, TrackKind::Audio, 0).clips.len(), 1);
+    assert!(matches!(s.edit(&Edit::DetachSound { clips: vec![clip] }), Err(SessionError::Nothing(_))));
+    s.undo();
+
+    // With music in the way, the sound goes on a new track.
+    s.import(&[music("song", 10.0)]).unwrap();
+    s.edit(&Edit::DetachSound { clips: vec![clip] }).unwrap();
+    let p = s.project();
+    p.validate().unwrap();
+    let a2 = track(p, TrackKind::Audio, 1);
+    assert_eq!(a2.name, "A2");
+    assert_eq!(a2.clips.len(), 1);
+    s.undo();
+    assert_eq!(s.project().tracks.iter().filter(|t| t.kind == TrackKind::Audio).count(), 1);
+}
+
+#[test]
+fn dirty_follows_the_saved_state_through_undo_and_redo() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("montague-session-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = Session::default();
+    assert!(!s.dirty());
+    s.import(&[video("a", 4.0)]).unwrap();
+    assert!(s.dirty());
+
+    let saved = s.save(Some(&dir.join("Cut"))).unwrap();
+    assert_eq!(saved, dir.join("Cut.montague"));
+    assert!(!s.dirty());
+    s.edit(&Edit::Split { at: 1.0, clips: vec![] }).unwrap();
+    assert!(s.dirty());
+    s.undo();
+    assert!(!s.dirty(), "back at the saved state");
+    s.undo();
+    assert!(s.dirty());
+    s.redo();
+    assert!(!s.dirty());
+    s.redo();
+    assert!(s.dirty());
+    // A different edit from the saved state is a change, even at the same
+    // depth of history.
+    s.undo();
+    s.edit(&Edit::Split { at: 2.0, clips: vec![] }).unwrap();
+    assert!(s.dirty());
+
+    // Saving again goes where it went before; opening finds it by folder or
+    // by its project file.
+    s.save(None).unwrap();
+    for path in [saved.clone(), saved.join("project.json")] {
+        let opened = Session::open(&path).unwrap();
+        assert_eq!(opened.project(), s.project());
+        assert_eq!(opened.path(), Some(saved.as_path()));
+        assert!(!opened.dirty());
+    }
+    assert!(matches!(Session::default().save(None), Err(SessionError::Nothing(_))));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn project_folders_always_end_in_montague() {
+    assert_eq!(project_dir("/a/Cut".as_ref()), PathBuf::from("/a/Cut.montague"));
+    assert_eq!(project_dir("/a/Cut.montague".as_ref()), PathBuf::from("/a/Cut.montague"));
+    assert_eq!(project_dir("/a/v1.2".as_ref()), PathBuf::from("/a/v1.2.montague"));
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+/// Random edits, undos and redos: every state is valid, the timeline length
+/// only changes by what ripple delete and import say, and undoing everything
+/// gets back to the blank project.
+#[test]
+fn random_edits_stay_valid_and_undo_completely() {
+    let mut useful = 0;
+    for seed in 1..=40u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut s = Session::default();
+        let blank = s.project().clone();
+        let mut states = vec![blank.clone()];
+        for _ in 0..30 {
+            let p = s.project().clone();
+            let all: Vec<ClipId> = p.tracks.iter().flat_map(|t| t.clips.iter().map(|c| c.id)).collect();
+            let pick = |rng: &mut Rng| -> Vec<ClipId> {
+                if all.is_empty() { vec![] } else { (0..1 + rng.below(2)).map(|_| all[rng.below(all.len())]).collect() }
+            };
+            let tracks: Vec<_> = p.tracks.iter().map(|t| t.id).collect();
+            let result = match rng.below(10) {
+                0 => s.import(&[if rng.below(2) == 0 { video("a", 3.0) } else { music("m", 5.0) }]),
+                1 | 2 => s.edit(&Edit::Split { at: rng.below(300) as f64 / 25.0, clips: vec![] }),
+                3 => s.edit(&Edit::Split { at: rng.below(300) as f64 / 25.0, clips: pick(&mut rng) }),
+                4 => s.edit(&Edit::Delete { clips: pick(&mut rng), ripple: false }),
+                5 => {
+                    let clips = pick(&mut rng);
+                    // The union of the deleted clips' ranges comes out of
+                    // every track: each surviving clip's end moves up by the
+                    // part of it before that end.
+                    let mut cut: Vec<(Time, Time)> =
+                        clips.iter().filter_map(|&id| p.clip(id)).map(|(_, c)| (c.start, c.end())).collect();
+                    cut.sort();
+                    let before = |t: Time| {
+                        let mut total = Time::ZERO;
+                        let mut reach = Time::ZERO;
+                        for &(a, b) in &cut {
+                            let (a, b) = (a.max(reach), b.min(t));
+                            if b > a {
+                                total += b - a;
+                            }
+                            reach = reach.max(b);
+                        }
+                        total
+                    };
+                    let expected = p
+                        .tracks
+                        .iter()
+                        .flat_map(|t| &t.clips)
+                        .filter(|c| before(c.end()) - before(c.start) < c.duration)
+                        .map(|c| c.end() - before(c.end()))
+                        .max()
+                        .unwrap_or(Time::ZERO);
+                    let out = s.edit(&Edit::Delete { clips, ripple: true });
+                    if out.is_ok() {
+                        assert_eq!(s.project().duration(), expected, "seed {seed}");
+                    }
+                    out
+                }
+                6 => s.edit(&Edit::DetachSound { clips: pick(&mut rng) }),
+                7 => match pick(&mut rng).first() {
+                    Some(&clip) => s.edit(&Edit::Trim {
+                        clip,
+                        edge: if rng.below(2) == 0 { Edge::Start } else { Edge::End },
+                        to: rng.below(300) as f64 / 25.0,
+                    }),
+                    None => Ok(()),
+                },
+                8 => {
+                    let track = (rng.below(3) == 0 && !tracks.is_empty()).then(|| tracks[rng.below(tracks.len())]);
+                    let out = s.edit(&Edit::Move {
+                        clips: pick(&mut rng),
+                        by: (rng.below(200) as f64 - 100.0) / 25.0,
+                        track,
+                    });
+                    // A clip that has nothing to play on the chosen track is
+                    // refused as a whole.
+                    match out {
+                        Err(SessionError::Edit(EditError::WrongTrackKind { .. })) => {
+                            assert_eq!(s.project(), &p, "seed {seed}");
+                            Ok(())
+                        }
+                        out => out,
+                    }
+                }
+                _ => {
+                    if rng.below(2) == 0 {
+                        if s.undo().is_some() {
+                            states.pop();
+                        }
+                    } else if s.redo().is_some() {
+                        states.push(s.project().clone());
+                    }
+                    Ok(())
+                }
+            };
+            match result {
+                Ok(()) if s.project() != states.last().unwrap() => {
+                    states.push(s.project().clone());
+                    useful += 1;
+                }
+                Ok(()) => {}
+                Err(SessionError::Nothing(_)) => assert_eq!(s.project(), &p, "seed {seed}"),
+                Err(e) => panic!("seed {seed}: {e}"),
+            }
+            s.project().validate().unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            assert_eq!(s.project(), states.last().unwrap(), "seed {seed}");
+        }
+        while s.undo().is_some() {}
+        assert_eq!(s.project(), &blank, "seed {seed}");
+    }
+    assert!(useful > 250, "only {useful} edits changed anything");
+}
+
+#[test]
+fn a_save_only_marks_the_state_it_wrote_as_saved() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("montague-save-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = Session::default();
+    s.import(&[video("a", 4.0)]).unwrap();
+
+    // An edit lands while the save is being written.
+    let save = s.prepare_save(Some(&dir.join("Cut"))).unwrap();
+    s.edit(&Edit::Split { at: 1.0, clips: vec![] }).unwrap();
+    save.write().unwrap();
+    s.finish_save(&save);
+    assert!(s.dirty(), "the split isn't on disk");
+    assert_eq!(s.path(), Some(save.dir.as_path()));
+    s.undo();
+    assert!(!s.dirty(), "the state on disk");
+
+    // A save that finishes after another project was opened leaves the new
+    // one alone.
+    let save = s.prepare_save(None).unwrap();
+    let mut other = Session::default();
+    other.import(&[video("b", 2.0)]).unwrap();
+    assert_ne!(other.id(), s.id());
+    save.write().unwrap();
+    other.finish_save(&save);
+    assert!(other.dirty());
+    assert_eq!(other.path(), None);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn trim_stops_at_the_media_and_the_neighbours() {
+    let mut s = Session::default();
+    s.import(&[video("a", 4.0), video("b", 2.0)]).unwrap();
+    let [a, b] = clip_ids(s.project(), TrackKind::Video)[..] else { panic!("two clips") };
+    let get = |s: &Session, id| s.project().clip(id).unwrap().1.clone();
+
+    // The end in to 3 s, then out as far as it goes: the media ends at 4 s,
+    // where b also starts.
+    s.edit(&Edit::Trim { clip: a, edge: Edge::End, to: 3.0 }).unwrap();
+    assert_eq!(get(&s, a).duration, secs(3.0));
+    s.edit(&Edit::Trim { clip: a, edge: Edge::End, to: 10.0 }).unwrap();
+    assert_eq!(get(&s, a).end(), secs(4.0));
+
+    // b's start in by a second hides its first second of media; out again
+    // it can't go past the media's start, even with room before it.
+    s.edit(&Edit::Trim { clip: a, edge: Edge::End, to: 2.0 }).unwrap();
+    s.edit(&Edit::Trim { clip: b, edge: Edge::Start, to: 5.0 }).unwrap();
+    let c = get(&s, b);
+    assert_eq!((c.start, c.source_in, c.duration), (secs(5.0), secs(1.0), secs(1.0)));
+    s.edit(&Edit::Trim { clip: b, edge: Edge::Start, to: 0.0 }).unwrap();
+    let c = get(&s, b);
+    assert_eq!((c.start, c.source_in, c.duration), (secs(4.0), Time::ZERO, secs(2.0)));
+    let err = s.edit(&Edit::Trim { clip: b, edge: Edge::Start, to: 3.0 }).unwrap_err();
+    assert!(matches!(err, SessionError::Nothing(_)), "{err}");
+
+    // Never shorter than a frame (25 fps).
+    s.edit(&Edit::Trim { clip: b, edge: Edge::Start, to: 9.0 }).unwrap();
+    assert_eq!(get(&s, b).duration, secs(0.04));
+    s.project().validate().unwrap();
+    assert_eq!(s.snapshot().undo, Some("Trim"));
+}
+
+#[test]
+fn move_keeps_spacing_and_stops_against_other_clips() {
+    let mut s = Session::default();
+    s.import(&[video("a", 6.0)]).unwrap();
+    s.edit(&Edit::Split { at: 2.0, clips: vec![] }).unwrap();
+    s.edit(&Edit::Split { at: 4.0, clips: vec![] }).unwrap();
+    let ids = clip_ids(s.project(), TrackKind::Video);
+    let starts = |s: &Session| track(s.project(), TrackKind::Video, 0).clips.iter().map(|c| c.start).collect::<Vec<_>>();
+
+    // The first and last clips move together and keep 4 s between them;
+    // 10.01 s snaps to a frame.
+    s.edit(&Edit::Move { clips: vec![ids[0], ids[2]], by: 10.01, track: None }).unwrap();
+    assert_eq!(starts(&s), vec![secs(2.0), secs(10.0), secs(14.0)]);
+    s.undo();
+
+    // The last clip moved away, then dragged back into the middle one:
+    // it stops at the middle clip's end, and can't go further.
+    s.edit(&Edit::Move { clips: vec![ids[2]], by: 3.0, track: None }).unwrap();
+    s.edit(&Edit::Move { clips: vec![ids[2]], by: -4.5, track: None }).unwrap();
+    assert_eq!(starts(&s), vec![Time::ZERO, secs(2.0), secs(4.0)]);
+    let err = s.edit(&Edit::Move { clips: vec![ids[2]], by: -1.5, track: None }).unwrap_err();
+    assert!(matches!(err, SessionError::Nothing(_)), "{err}");
+
+    // Into free space it goes exactly where asked.
+    s.edit(&Edit::Move { clips: vec![ids[1]], by: 5.0, track: None }).unwrap();
+    assert_eq!(starts(&s), vec![Time::ZERO, secs(4.0), secs(7.0)]);
+    s.project().validate().unwrap();
+}
+
+#[test]
+fn moving_to_another_track_finds_room_and_checks_the_kind() {
+    let mut s = Session::default();
+    s.import(&[video("a", 4.0), music("song", 3.0)]).unwrap();
+    let v = clip_ids(s.project(), TrackKind::Video)[0];
+    // A1 holds the song, so the picture's sound goes to a new A2.
+    s.edit(&Edit::DetachSound { clips: vec![v] }).unwrap();
+    let a1 = track(s.project(), TrackKind::Audio, 0).id;
+    let sound = track(s.project(), TrackKind::Audio, 1).clips[0].id;
+
+    // Onto A1 at the same time it would overlap the song, so it lands
+    // right after it.
+    s.edit(&Edit::Move { clips: vec![sound], by: 0.0, track: Some(a1) }).unwrap();
+    let a = &track(s.project(), TrackKind::Audio, 0).clips;
+    assert_eq!(a.len(), 2);
+    assert_eq!(a[1].start, secs(3.0));
+    assert!(track(s.project(), TrackKind::Audio, 1).clips.is_empty());
+
+    // Picture can't go on an audio track; nothing changes.
+    let before = s.project().clone();
+    let err = s.edit(&Edit::Move { clips: vec![v], by: 0.0, track: Some(a1) }).unwrap_err();
+    assert!(matches!(err, SessionError::Edit(EditError::WrongTrackKind { .. })), "{err}");
+    assert_eq!(s.project(), &before);
+}
+
+fn media_id(p: &Project, name: &str) -> montague_lib::project::MediaId {
+    p.media.values().find(|m| m.path.to_string_lossy().contains(name)).expect("media").id
+}
+
+#[test]
+fn a_changeset_waits_for_the_user_and_applies_as_one_step() {
+    use montague_lib::project::changeset::Intent;
+    let mut s = Session::default();
+    s.import(&[video("talk", 10.0), music("song", 20.0)]).unwrap();
+    let before = s.project().clone();
+    let talk = media_id(&before, "talk");
+
+    let c = s.open_changeset("Cut the silences", "claude");
+    s.propose(c, "Cut 2–3 s", Intent::CutSource { media: talk, ranges: vec![(2.0, 3.0)] }).unwrap();
+    // The second proposal is in media time, so it needn't know the first
+    // already moved things up.
+    s.propose(c, "Cut 6–8 s", Intent::CutSource { media: talk, ranges: vec![(6.0, 8.0)] }).unwrap();
+    assert_eq!(s.project(), &before, "nothing changes until the user applies it");
+    assert_eq!(s.changesets()[0].proposals.len(), 2);
+    let staged = s.staged(c).unwrap().clone();
+    assert_eq!(track(&staged, TrackKind::Video, 0).clips.iter().map(|c| c.duration.0).sum::<i64>(), secs(7.0).0);
+    // Every track loses the same time, so the music stays in sync.
+    assert_eq!(track(&staged, TrackKind::Audio, 0).clips.iter().map(|c| c.duration.0).sum::<i64>(), secs(17.0).0);
+
+    // Proposing something that doesn't fit is refused.
+    let nowhere = s.propose(c, "Cut 30 s", Intent::CutSource { media: talk, ranges: vec![(30.0, 31.0)] });
+    assert!(matches!(nowhere, Err(SessionError::Nothing(_))), "{nowhere:?}");
+
+    s.apply_changeset(c, None).unwrap();
+    assert_eq!(s.project(), &staged);
+    assert!(s.changesets().is_empty());
+    assert_eq!(s.undo().as_deref(), Some("Cut the silences"));
+    assert_eq!(s.project(), &before);
+}
+
+#[test]
+fn a_media_cut_follows_the_sound_when_it_is_slipped() {
+    use montague_lib::project::changeset::Intent;
+    let mut s = Session::default();
+    s.import(&[video("talk", 10.0)]).unwrap();
+    let talk = media_id(s.project(), "talk");
+    let picture = clip_ids(s.project(), TrackKind::Video)[0];
+    s.edit(&Edit::DetachSound { clips: vec![picture] }).unwrap();
+    // The sound now plays a second after the picture.
+    let sound = clip_ids(s.project(), TrackKind::Audio)[0];
+    s.edit(&Edit::Move { clips: vec![sound], by: 1.0, track: None }).unwrap();
+
+    let c = s.open_changeset("Cut a pause", "claude");
+    s.propose(c, "Cut 2–3 s", Intent::CutSource { media: talk, ranges: vec![(2.0, 3.0)] }).unwrap();
+    s.apply_changeset(c, None).unwrap();
+    // Taken out once, where it is heard (3–4 s on the timeline), not also
+    // where the picture shows it.
+    let sound = &track(s.project(), TrackKind::Audio, 0).clips;
+    let heard: Vec<(f64, f64)> =
+        sound.iter().map(|c| (c.source_in.as_secs_f64(), (c.source_in + c.duration).as_secs_f64())).collect();
+    assert_eq!(heard, vec![(0.0, 2.0), (3.0, 10.0)]);
+    let picture: i64 = track(s.project(), TrackKind::Video, 0).clips.iter().map(|c| c.duration.0).sum();
+    assert_eq!(picture, secs(9.0).0);
+}
+
+#[test]
+fn applying_part_of_a_changeset_cuts_the_right_media_time() {
+    use montague_lib::project::changeset::Intent;
+    let mut s = Session::default();
+    s.import(&[video("talk", 10.0)]).unwrap();
+    let talk = media_id(s.project(), "talk");
+    let c = s.open_changeset("Tighten", "claude");
+    s.propose(c, "Cut 2–3 s", Intent::CutSource { media: talk, ranges: vec![(2.0, 3.0)] }).unwrap();
+    let second = s.propose(c, "Cut 6–8 s", Intent::CutSource { media: talk, ranges: vec![(6.0, 8.0)] }).unwrap();
+
+    // The user trims the first second off meanwhile, then applies only the
+    // second proposal: 6–8 s of the media goes, wherever it now sits.
+    let first = clip_ids(s.project(), TrackKind::Video)[0];
+    s.edit(&Edit::Trim { clip: first, edge: Edge::Start, to: 1.0 }).unwrap();
+    s.apply_changeset(c, Some(&[second])).unwrap();
+    let clips = &track(s.project(), TrackKind::Video, 0).clips;
+    let shown: Vec<(f64, f64)> =
+        clips.iter().map(|c| (c.source_in.as_secs_f64(), (c.source_in + c.duration).as_secs_f64())).collect();
+    assert_eq!(shown, vec![(1.0, 6.0), (8.0, 10.0)]);
+    assert_eq!(clips[0].start, secs(1.0));
+    assert_eq!(clips[1].start, clips[0].end());
+}
+
+#[test]
+fn a_proposal_that_no_longer_fits_blocks_the_whole_changeset() {
+    use montague_lib::project::changeset::Intent;
+    let mut s = Session::default();
+    s.import(&[video("a", 4.0), video("b", 4.0)]).unwrap();
+    let [a, b] = clip_ids(s.project(), TrackKind::Video)[..] else { panic!() };
+    let c = s.open_changeset("Rearrange", "claude");
+    s.propose(c, "Delete a", Intent::Edit { edit: Edit::Delete { clips: vec![a], ripple: false } }).unwrap();
+    s.propose(c, "Trim b", Intent::Edit { edit: Edit::Trim { clip: b, edge: Edge::End, to: 7.0 } }).unwrap();
+    let before = s.project().clone();
+
+    // The user deletes b; trimming it can't happen any more.
+    s.edit(&Edit::Delete { clips: vec![b], ripple: false }).unwrap();
+    let after_delete = s.project().clone();
+    let shown = &s.changesets()[0].proposals;
+    assert_eq!((shown[0].conflict.is_some(), shown[1].conflict.is_some()), (false, true), "the UI can show which");
+    let result = s.apply_changeset(c, None);
+    assert!(matches!(&result, Err(SessionError::Conflict { label, .. }) if label == "Trim b"), "{result:?}");
+    assert_eq!(s.project(), &after_delete, "nothing applied");
+    assert_eq!(s.changesets().len(), 1, "still open");
+
+    // Undoing the delete makes it fit again.
+    s.undo();
+    assert!(s.changesets()[0].proposals.iter().all(|p| p.conflict.is_none()));
+    s.redo();
+    s.reject_changeset(c).unwrap();
+    assert!(s.changesets().is_empty());
+    s.undo();
+    assert_eq!(s.project(), &before);
+    assert!(matches!(s.apply_changeset(c, None), Err(SessionError::UnknownChangeset(_))));
+}
+
+#[test]
+fn a_proposal_can_name_a_clip_an_earlier_one_made() {
+    use montague_lib::project::changeset::Intent;
+    let mut s = Session::default();
+    s.import(&[video("talk", 10.0)]).unwrap();
+    let talk = media_id(s.project(), "talk");
+    let c = s.open_changeset("Tighten", "claude");
+    s.propose(c, "Cut 4–5 s", Intent::CutSource { media: talk, ranges: vec![(4.0, 5.0)] }).unwrap();
+    // The cut made a new clip for the part after it; delete that.
+    let tail = track(s.staged(c).unwrap(), TrackKind::Video, 0).clips[1].id;
+    s.propose(c, "Drop the rest", Intent::Edit { edit: Edit::Delete { clips: vec![tail], ripple: false } }).unwrap();
+    let staged = s.staged(c).unwrap().clone();
+    assert_eq!(track(&staged, TrackKind::Video, 0).clips.len(), 1);
+    s.apply_changeset(c, None).unwrap();
+    assert_eq!(s.project(), &staged);
+}
+
+/// The same, when the proposals are worked out again: some left out, or the
+/// user edited first. The later proposal still finds the clip it names.
+#[test]
+fn a_dependent_proposal_survives_partial_apply_and_user_edits() {
+    use montague_lib::project::changeset::Intent;
+    for edit_first in [false, true] {
+        let mut s = Session::default();
+        s.import(&[video("talk", 10.0), music("song", 20.0)]).unwrap();
+        let talk = media_id(s.project(), "talk");
+        let c = s.open_changeset("Tighten", "claude");
+        let cut = s.propose(c, "Cut 4–5 s", Intent::CutSource { media: talk, ranges: vec![(4.0, 5.0)] }).unwrap();
+        let tail = track(s.staged(c).unwrap(), TrackKind::Video, 0).clips[1].id;
+        let drop = s.propose(c, "Drop the rest", Intent::Edit { edit: Edit::Delete { clips: vec![tail], ripple: false } }).unwrap();
+        let song = clip_ids(s.project(), TrackKind::Audio)[0];
+        let other = s.propose(c, "Split the music", Intent::Edit { edit: Edit::Split { at: 2.0, clips: vec![song] } }).unwrap();
+        if edit_first {
+            // Unrelated: split the music after everything else.
+            s.edit(&Edit::Split { at: 18.0, clips: vec![] }).unwrap();
+            assert!(s.changesets()[0].proposals.iter().all(|p| p.conflict.is_none()), "{:?}", s.changesets()[0].proposals);
+        }
+        s.apply_changeset(c, Some(&[cut, drop])).unwrap();
+        let v = &track(s.project(), TrackKind::Video, 0).clips;
+        assert_eq!(v.len(), 1, "the tail was dropped (edit first: {edit_first})");
+        assert_eq!(v[0].duration, secs(4.0));
+        let _ = other;
+    }
+}
+
+/// A proposal naming a clip the user has since deleted is shown as a
+/// conflict rather than quietly doing nothing.
+#[test]
+fn a_proposal_whose_clip_is_gone_is_a_conflict() {
+    use montague_lib::project::changeset::Intent;
+    let mut s = Session::default();
+    s.import(&[video("talk", 10.0)]).unwrap();
+    let clip = clip_ids(s.project(), TrackKind::Video)[0];
+    let c = s.open_changeset("Tidy", "claude");
+    s.propose(c, "Split", Intent::Edit { edit: Edit::Split { at: 2.0, clips: vec![clip] } }).unwrap();
+    s.edit(&Edit::Delete { clips: vec![clip], ripple: false }).unwrap();
+    assert!(s.changesets()[0].proposals[0].conflict.is_some());
+    assert!(s.apply_changeset(c, None).is_err());
+}

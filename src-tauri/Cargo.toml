@@ -1,9 +1,10 @@
 [package]
 name = "montague"
 version = "0.1.0"
-description = "A Tauri App"
-authors = ["you"]
+description = "Local-first agentic video editor"
+authors = ["Kavan Thakkar"]
 edition = "2024"
+default-run = "montague"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -17,11 +18,29 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
+[dev-dependencies]
+tauri = { version = "2", features = ["test"] }
+
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["macos-private-api"] }
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+wgpu = "31.0.1"
+pollster = "1.0.3"
+raw-window-handle = "0.6"
+bytemuck = { version = "1.25.2", features = ["derive"] }
+ffmpeg-next = { version = "9.1", default-features = false, features = ["codec", "format", "software-scaling", "software-resampling"] }
+tauri-plugin-dialog = "2.9.0"
+cpal = "0.18.2"
+rmcp = { version = "3.13", default-features = false, features = ["base64", "macros", "server", "transport-streamable-http-server"] }
+hyper = { version = "1", features = ["server", "http1"] }
+http = "1"
+http-body-util = "0.1"
+tokio = { version = "1", features = ["net", "rt", "macros", "sync", "time"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "http1"] }
+whisper-rs = "0.16"
+tauri-plugin-notification = "2"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
@@ -31,3 +50,14 @@ lto = true
 opt-level = 3
 panic = "abort"
 strip = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", features = ["NSView", "NSResponder", "NSWindow"] }
+objc2-foundation = { version = "0.3.2", features = ["NSGeometry"] }
+# Transcribe on the GPU on Macs.
+whisper-rs = { version = "0.16", features = ["metal"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The preview's drawing area under the webview. The version Tauri uses.
+gtk = "0.19"
