@@ -10,6 +10,7 @@ pub mod project;
 pub mod proxy;
 mod recovery;
 pub mod script;
+mod scripts;
 mod speech;
 mod windows;
 mod workspace;
@@ -93,6 +94,13 @@ pub fn run() {
             workspace::export_cancel,
             workspace::proxy_statuses,
             workspace::proxy_set_enabled,
+            scripts::script_parse,
+            scripts::script_new,
+            scripts::script_type,
+            scripts::script_rename,
+            scripts::script_remove,
+            scripts::script_import,
+            scripts::script_export,
             agents::agent_connection,
             agents::changeset_apply,
             agents::changeset_reject,

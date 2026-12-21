@@ -45,6 +45,7 @@ pub struct Word {
 
 /// An edit cue, `_{…}_`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Cue {
     /// Counts from 1, in script order.
     pub number: usize,
@@ -61,6 +62,7 @@ pub struct Cue {
 
 /// A note for the author, `[CHECK: …]`: never spoken, never shown in a cut.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Note {
     pub text: String,
     pub span: Span,

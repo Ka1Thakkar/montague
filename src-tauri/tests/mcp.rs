@@ -245,3 +245,41 @@ async fn an_agent_finds_shots_and_looks_at_frames() {
     assert_eq!(listed["descriptions"].as_array().unwrap().len(), 1, "{listed}");
     assert!(call(addr, "secret", "describe_media", json!({"media": media, "start": 3.0, "end": 1.0, "text": "x"})).await.is_err());
 }
+
+#[tokio::test]
+async fn an_agent_reads_the_script() {
+    let desk = Arc::new(TestDesk::default());
+    let callers = Arc::new(Callers::default());
+    callers.allow("secret", "Claude Code");
+    let server = mcp::serve(desk.clone(), callers, 0).await.unwrap();
+    let addr = server.addr;
+
+    let none = call(addr, "secret", "read_script", json!({})).await;
+    assert!(none.is_err(), "{none:?}");
+
+    let source = "# Launch\n\nHi, I'm Kavan. _{wave at camera}_ This is the app.\n\n## Demo\n\nOpen it. [CHECK: which build?]\n";
+    let id = desk.session.lock().unwrap().add_script("Launch script", source).unwrap();
+    let before = desk.session.lock().unwrap().project().clone();
+
+    let listed = call(addr, "secret", "list_scripts", json!({})).await.unwrap();
+    assert_eq!(listed["scripts"][0]["id"], id.0);
+    assert_eq!(listed["scripts"][0]["words"], 9);
+
+    let read = call(addr, "secret", "read_script", json!({"script": id.0, "words": true})).await.unwrap();
+    assert_eq!(read["title"], "Launch");
+    assert_eq!(read["sections"][0]["spoken"], "Hi, I'm Kavan. This is the app.");
+    assert_eq!(read["sections"][1]["heading"], "Demo");
+    let cue = &read["cues"][0];
+    assert_eq!(cue["text"], "wave at camera");
+    assert_eq!((cue["afterWord"].as_u64(), cue["beforeWord"].as_u64()), (Some(2), Some(3)));
+    assert_eq!(cue["after"], "Hi, I'm Kavan.");
+    assert_eq!(read["notes"][0]["text"], "which build?");
+    assert_eq!(read["notes"][0]["after"], "This is the app. Open it.");
+    assert_eq!(read["spokenWords"][3], "This");
+
+    // The first script is the default, and reading changes nothing.
+    assert_eq!(call(addr, "secret", "read_script", json!({})).await.unwrap()["id"], id.0);
+    assert!(call(addr, "secret", "read_script", json!({"script": 999})).await.is_err());
+    assert_eq!(desk.session.lock().unwrap().project(), &before);
+    server.stop();
+}

@@ -251,6 +251,14 @@ pub struct FindSilences {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct ReadScript {
+    /// The script's id, from list_scripts. Default the first script.
+    script: Option<u64>,
+    /// Include every spoken word with its index (cues point at word indices). Default false.
+    words: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct GetTranscript {
     /// The media file's id, from get_timeline.
     media: u64,
@@ -365,6 +373,44 @@ fn caller(context: &rmcp::service::RequestContext<rmcp::RoleServer>) -> Caller {
 /// The caller's open changeset, if any.
 fn open_changeset(session: &Session, caller: &Caller) -> Option<u64> {
     session.changesets().iter().rev().find(|c| c.author == caller.name).map(|c| c.id)
+}
+
+/// A script as an agent reads it: what's spoken in each section, and where
+/// each cue and note sits among the spoken words.
+fn describe_script(doc: &crate::project::ScriptDoc, with_words: bool) -> serde_json::Value {
+    let script = crate::script::parse(&doc.source);
+    let spoken = |range: std::ops::Range<usize>| script.words[range].iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+    // The few words before a place, so it can be found in a transcript.
+    let lead_in = |after: Option<usize>| after.map(|i| spoken(i.saturating_sub(5)..i + 1));
+    json!({
+        "id": doc.id.0,
+        "name": doc.name,
+        "title": script.title.as_ref().map(|t| &t.text),
+        "preamble": script.preamble.as_ref().map(|t| &t.text),
+        "wordCount": script.words.len(),
+        "sections": script.sections.iter().enumerate().map(|(i, s)| json!({
+            "index": i,
+            "heading": s.heading.as_ref().map(|h| &h.text),
+            "words": [s.words.start, s.words.end],
+            "spoken": spoken(s.words.clone()),
+        })).collect::<Vec<_>>(),
+        "cues": script.cues.iter().map(|c| json!({
+            "number": c.number,
+            "text": c.text,
+            "section": c.section,
+            "afterWord": c.after_word,
+            "beforeWord": c.before_word,
+            "after": lead_in(c.after_word),
+        })).collect::<Vec<_>>(),
+        "notes": script.notes.iter().map(|n| json!({
+            "text": n.text,
+            "section": n.section,
+            "afterWord": n.after_word,
+            "after": lead_in(n.after_word),
+        })).collect::<Vec<_>>(),
+        "warnings": script.warnings.iter().map(|w| &w.message).collect::<Vec<_>>(),
+        "spokenWords": with_words.then(|| script.words.iter().map(|w| &w.text).collect::<Vec<_>>()),
+    })
 }
 
 fn describe(project: &Project) -> serde_json::Value {
@@ -651,6 +697,39 @@ impl Tools {
             }
         }
         ok(json!({ "matches": matches }))
+    }
+
+    #[tool(description = "The project's scripts: ids, names and how long each is in spoken words.")]
+    fn list_scripts(&self) -> Result<CallToolResult, ErrorData> {
+        let mut scripts = Vec::new();
+        self.desk.with_session(&mut |session| {
+            scripts = session.project().scripts.iter().map(|d| json!({
+                "id": d.id.0,
+                "name": d.name,
+                "words": crate::script::parse(&d.source).words.len(),
+            })).collect();
+            Changed::Nothing
+        });
+        ok(json!({ "scripts": scripts }))
+    }
+
+    #[tool(description = "Read a script the user wrote for this video. Paragraphs are spoken lines; cues (`_{...}_` in the text) are instructions for the edit, anchored between spoken words (afterWord/beforeWord are word indices, `after` is the words just before); notes are questions for the author, never spoken. Sections follow `## Heading` or `---`. Reading only: scripts aren't changed through tools.")]
+    fn read_script(&self, Parameters(p): Parameters<ReadScript>) -> Result<CallToolResult, ErrorData> {
+        let mut result = None;
+        self.desk.with_session(&mut |session| {
+            let scripts = &session.project().scripts;
+            let doc = match p.script {
+                Some(id) => scripts.iter().find(|d| d.id.0 == id),
+                None => scripts.first(),
+            };
+            result = Some(match doc {
+                Some(doc) => ok(describe_script(doc, p.words.unwrap_or(false))),
+                None if scripts.is_empty() => refuse("this project has no scripts yet"),
+                None => refuse(format!("no script {}; list_scripts lists them", p.script.unwrap_or_default())),
+            });
+            Changed::Nothing
+        });
+        result.expect("with_session runs its closure")
     }
 
     #[tool(description = "What is said in a media file: sentences (and optionally each word) with their times in the media's own seconds. Transcribed in the background; if it isn't ready yet this says so.")]
