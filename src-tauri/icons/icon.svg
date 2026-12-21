@@ -1,35 +1,66 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#2c2c2f"/>
-      <stop offset="1" stop-color="#141415"/>
+    <!-- Ink tile, lit from above. -->
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2a3a63"/>
+      <stop offset="1" stop-color="#121a30"/>
     </linearGradient>
-    <linearGradient id="glyph" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#ffffff"/>
-      <stop offset="1" stop-color="#d9d9dc"/>
+    <radialGradient id="light" cx="0.5" cy="0" r="0.9">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.2"/>
+      <stop offset="0.6" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.35"/>
+      <stop offset="0.25" stop-color="#ffffff" stop-opacity="0.06"/>
+      <stop offset="1" stop-color="#000000" stop-opacity="0.25"/>
     </linearGradient>
+
+    <!-- The two shots: a warm dusk and a blue hillside. -->
+    <linearGradient id="dusk" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f6b27a"/>
+      <stop offset="1" stop-color="#c4567c"/>
+    </linearGradient>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#9cc8e4"/>
+      <stop offset="1" stop-color="#3f73a3"/>
+    </linearGradient>
+
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="150%">
+      <feDropShadow dx="0" dy="18" stdDeviation="20" flood-color="#000000" flood-opacity="0.4"/>
+    </filter>
+    <filter id="glow" x="-50%" y="-20%" width="200%" height="140%">
+      <feDropShadow dx="0" dy="0" stdDeviation="12" flood-color="#f2a93b" flood-opacity="0.55"/>
+    </filter>
+
+    <!-- The frame, and the diagonal cut through it. -->
+    <clipPath id="frame"><rect x="232" y="322" width="560" height="380" rx="56"/></clipPath>
+    <clipPath id="left"><polygon points="0,0 586,0 430,1024 0,1024"/></clipPath>
+    <clipPath id="right"><polygon points="634,0 1024,0 1024,1024 478,1024"/></clipPath>
   </defs>
 
   <!-- Tile on the macOS icon grid: 824 px body, 100 px margin. -->
-  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bg)"/>
-  <rect x="101.5" y="101.5" width="821" height="821" rx="184.5" fill="none" stroke="#ffffff" stroke-opacity="0.09" stroke-width="3"/>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#tile)"/>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#light)"/>
+  <rect x="102" y="102" width="820" height="820" rx="184" fill="none" stroke="url(#edge)" stroke-width="4"/>
 
-  <!-- Track lanes, as on a timeline. -->
-  <g fill="#ffffff" fill-opacity="0.06">
-    <rect x="196" y="752" width="250" height="44" rx="10"/>
-    <rect x="460" y="752" width="368" height="44" rx="10"/>
+  <!-- One frame cut in two, the halves pushed apart: the outgoing shot and the incoming one. -->
+  <g filter="url(#shadow)">
+    <g clip-path="url(#left)" transform="translate(-20 13)">
+      <g clip-path="url(#frame)">
+        <rect x="150" y="300" width="560" height="440" fill="url(#dusk)"/>
+        <circle cx="372" cy="520" r="62" fill="#ffe6b0"/>
+        <path d="M150 640 Q300 560 450 610 T720 590 V760 H150 Z" fill="#5b2a4a"/>
+      </g>
+    </g>
+    <g clip-path="url(#right)" transform="translate(20 -13)">
+      <g clip-path="url(#frame)">
+        <rect x="380" y="300" width="560" height="440" fill="url(#sky)"/>
+        <path d="M380 600 L540 470 L640 560 L720 500 L900 640 V760 H380 Z" fill="#1d3b5c"/>
+        <path d="M380 660 Q560 610 900 670 V760 H380 Z" fill="#14283f"/>
+      </g>
+    </g>
   </g>
 
-  <!-- The M. -->
-  <path d="M302 668 V356 L512 566 L722 356 V668" fill="none" stroke="url(#glyph)" stroke-width="100" stroke-linecap="round" stroke-linejoin="round"/>
-
-  <!-- Playhead, with a gap cut out of the M so it reads at small sizes. -->
-  <g stroke="#1d1d1f" stroke-width="26" stroke-linejoin="round">
-    <rect x="501" y="262" width="22" height="552" rx="11"/>
-    <path d="M462 214 H562 V268 L512 314 L462 268 Z"/>
-  </g>
-  <g fill="#e8a33d">
-    <rect x="501" y="262" width="22" height="552" rx="11"/>
-    <path d="M462 214 H562 V268 L512 314 L462 268 Z" stroke="#e8a33d" stroke-width="12" stroke-linejoin="round"/>
-  </g>
+  <!-- The edit point. -->
+  <polygon points="602,220 620,220 460,806 442,806" fill="#f2a93b" filter="url(#glow)"/>
 </svg>
