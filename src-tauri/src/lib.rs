@@ -9,6 +9,7 @@ pub mod preview;
 pub mod project;
 pub mod proxy;
 mod recovery;
+pub mod script;
 mod speech;
 mod windows;
 mod workspace;
