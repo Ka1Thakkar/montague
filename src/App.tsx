@@ -11,6 +11,8 @@ import { AgentPanel } from "./AgentPanel";
 import { Speech } from "./Speech";
 import { nextShuttleRate } from "./shuttle";
 import { SafeAreas } from "./SafeAreas";
+import { ScriptPage } from "./ScriptPage";
+import { editorUndo } from "./ScriptEditor";
 import "./App.css";
 
 /// Where playback is. `rate` is its speed: 1 normally, 2 for twice as
@@ -39,6 +41,11 @@ type ProxyStatus =
   | { state: "failed"; error: string };
 type ProxyEvent = ProxyStatus & { original: string };
 const PROXIES_KEY = "montague.proxies";
+const PAGE_KEY = "montague.page";
+type Page = "script" | "edit";
+/// Menu actions that act on the timeline; on the Script page they'd change
+/// something out of sight, so they wait for the Edit page.
+const TIMELINE_ACTIONS = new Set(["split", "delete", "ripple_delete", "detach_sound", "mark_in", "mark_out", "clear_marks", "go_in", "go_out", "toggle_loop", "toggle_safe_areas"]);
 
 function loadProxiesEnabled(): boolean {
   try {
@@ -148,6 +155,8 @@ function App() {
   const [agentDetached, setAgentDetached] = useState(false);
   /// The window the preview picture is in.
   const [previewHost, setPreviewHost] = useState("main");
+  const [page, setPage] = useState<Page>(() => (localStorage.getItem(PAGE_KEY) === "script" ? "script" : "edit"));
+  useEffect(() => localStorage.setItem(PAGE_KEY, page), [page]);
   const changesets = snapshot?.changesets ?? [];
 
   useEffect(() => {
@@ -263,8 +272,16 @@ function App() {
   // Keep the native preview view glued to the transparent hole in the page,
   // while the picture is in this window.
   useLayoutEffect(() => {
+    if (previewHost !== "main") return;
+    const scale = window.devicePixelRatio;
+    if (page === "script") {
+      // The page has no hole for it; shrink it to nothing until it's back.
+      invoke("preview_set_rect", { x: 0, y: 0, width: 0, height: 0, scale }).catch(fail);
+      if (latest.current.position.playing) invoke("preview_pause").catch(fail);
+      return;
+    }
     const hole = holeRef.current;
-    if (!hole || previewHost !== "main") return;
+    if (!hole) return;
     const send = () => {
       const r = hole.getBoundingClientRect();
       invoke("preview_set_rect", {
@@ -283,7 +300,7 @@ function App() {
       observer.disconnect();
       window.removeEventListener("resize", send);
     };
-  }, [fail, previewHost]);
+  }, [fail, previewHost, page]);
 
   /// Asks before throwing away unsaved changes.
   const confirmDiscard = useCallback(async () => {
@@ -385,8 +402,10 @@ function App() {
     if (latest.current.selection.size) edit({ kind: "delete", clips: selected(), ripple });
   };
   const detachSound = () => edit({ kind: "detachSound", clips: selected() });
-  const undo = () => invoke("project_undo").catch(fail);
-  const redo = () => invoke("project_redo").catch(fail);
+  // While the script editor has focus, Undo and Redo are its own: finer
+  // steps than the project's, and they never touch the timeline.
+  const undo = () => editorUndo("undo") || invoke("project_undo").catch(fail);
+  const redo = () => editorUndo("redo") || invoke("project_redo").catch(fail);
 
   const togglePlay = useCallback(() => {
     if (!latest.current.hasClips) return;
@@ -436,8 +455,8 @@ function App() {
     toggle_proxies: () => setUseProxies((p) => !p),
     toggle_safe_areas: () => setGuides((g) => !g),
   };
-  const latest = useRef({ snapshot, selection, position, duration, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, typedTime });
-  latest.current = { snapshot, selection, position, duration, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, typedTime };
+  const latest = useRef({ snapshot, selection, position, duration, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, typedTime, page });
+  latest.current = { snapshot, selection, position, duration, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, typedTime, page };
 
   useEffect(() => {
     const changes = listen<Snapshot>("project://changed", (e) => applySnapshot(e.payload));
@@ -465,7 +484,10 @@ function App() {
       listen<Stats>("preview://stats", (e) => setStats(e.payload)),
       listen<SeekTiming>("preview://seek", (e) => setSeek(e.payload)),
       listen<string>("preview://error", (e) => setError(e.payload)),
-      listen<string>("menu", (e) => latest.current.actions[e.payload]?.()),
+      listen<string>("menu", (e) => {
+        if (latest.current.page === "script" && TIMELINE_ACTIONS.has(e.payload)) return;
+        latest.current.actions[e.payload]?.();
+      }),
       proxyEvents,
       listen<{ fraction: number }>("export://progress", (e) => setExporting(e.payload.fraction)),
       listen<Exported>("export://done", (e) => {
@@ -514,7 +536,10 @@ function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const { position, togglePlay, shuttle, seekTo, toggleMute, actions, fps, duration } = latest.current;
-      if (e.target instanceof HTMLInputElement && e.target.type === "text") return;
+      // Keys typed into the script, a field or anything editable are text.
+      if (latest.current.page === "script") return;
+      const target = e.target instanceof HTMLElement ? e.target : null;
+      if (target?.closest('input[type="text"], input[type="number"], textarea, [contenteditable="true"], .cm-editor')) return;
       // Modified keys belong to the menu.
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.code === "KeyM") {
@@ -612,6 +637,13 @@ function App() {
         <button onClick={openProject} title="Open Project (⌘O)">Open…</button>
         <button onClick={saveProject} title="Save (⌘S)">Save</button>
         <button onClick={importMedia} title="Import Media (⌘I)">Import…</button>
+        <nav className="pages" role="tablist" aria-label="Pages">
+          {(["script", "edit"] as const).map((p) => (
+            <button key={p} role="tab" aria-selected={page === p} className={page === p ? "on" : undefined} onClick={() => setPage(p)}>
+              {p === "script" ? "Script" : "Edit"}
+            </button>
+          ))}
+        </nav>
         <span className="title">
           {name}
           {snapshot?.dirty && <span className="dirty" title="Unsaved changes"> •</span>}
@@ -685,7 +717,10 @@ function App() {
       </header>
 
       <div className="stage">
-        {/* Transparent: the wgpu view below the webview shows through here. */}
+        {page === "script" ? (
+          <ScriptPage scripts={project?.scripts ?? []} session={snapshot?.session ?? null} onSave={saveProject} onError={fail} />
+        ) : (
+        /* Transparent: the wgpu view below the webview shows through here. */
         <div className="preview-hole" ref={holeRef}>
           {guides && hasClips && previewHost === "main" && project && (
             <SafeAreas width={project.settings.width} height={project.settings.height} />
@@ -718,12 +753,13 @@ function App() {
               </button>
             </div>
           )}
-          {error && (
-            <div className="error" onClick={() => setError(null)}>
-              {error}
-            </div>
-          )}
         </div>
+        )}
+        {error && (
+          <div className="error" onClick={() => setError(null)}>
+            {error}
+          </div>
+        )}
         <AgentPanel
           changesets={changesets}
           session={snapshot?.session ?? null}
@@ -733,6 +769,7 @@ function App() {
         />
       </div>
 
+      {page === "edit" && (
       <div className="bar controls">
         <button onClick={togglePlay} disabled={!hasClips} className="play" title="Play or pause (Space); J, K and L shuttle">
           {position.playing ? "Pause" : "Play"}
@@ -825,7 +862,9 @@ function App() {
         />
       </div>
 
-      {project && (
+      )}
+
+      {page === "edit" && project && (
         <Timeline
           project={project}
           duration={duration}

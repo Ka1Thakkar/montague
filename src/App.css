@@ -428,6 +428,7 @@ button.on {
   display: flex;
   flex: 1;
   min-height: 0;
+  position: relative;
 }
 
 .stage .preview-hole {
@@ -889,4 +890,379 @@ button.warn {
   background:
     linear-gradient(rgba(255, 255, 255, 0.55), rgba(255, 255, 255, 0.55)) center / 1px 100% no-repeat,
     linear-gradient(rgba(255, 255, 255, 0.55), rgba(255, 255, 255, 0.55)) center / 100% 1px no-repeat;
+}
+
+/* Pages */
+.pages {
+  display: flex;
+  border: 1px solid #3f3f46;
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.pages button {
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted);
+  padding: 4px 12px;
+}
+
+.pages button + button {
+  border-left: 1px solid #3f3f46;
+}
+
+.pages button.on {
+  background: #27272a;
+  color: var(--text);
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+
+/* Script page: scripts and outline, the editor, the cue sheet. */
+.script-page {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr) 300px;
+  background: #111113;
+  user-select: text;
+}
+
+.script-side,
+.cue-sheet {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--panel);
+}
+
+.script-side {
+  border-right: 1px solid var(--border);
+}
+
+.cue-sheet {
+  border-left: 1px solid var(--border);
+}
+
+.side-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 30px;
+  padding: 0 10px;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+  border-bottom: 1px solid var(--border);
+  flex: none;
+}
+
+button.ghost {
+  background: transparent;
+  border-color: transparent;
+}
+
+button.ghost:hover:not(:disabled) {
+  background: #27272a;
+}
+
+button.small {
+  padding: 1px 6px;
+  font-size: 11px;
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #18181b;
+  font-weight: 600;
+}
+
+.script-list {
+  flex: none;
+  max-height: 40%;
+  overflow: auto;
+  padding: 4px 0;
+}
+
+.list-row,
+.outline-row,
+.cue-row,
+.warning-row {
+  display: grid;
+  width: 100%;
+  text-align: left;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+}
+
+.list-row {
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  padding: 5px 10px;
+}
+
+.list-row .name,
+.outline-row .name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.list-row:hover:not(:disabled),
+.outline-row:hover:not(:disabled),
+.cue-row:hover:not(:disabled),
+.list-row.current {
+  background: #27272a;
+}
+
+.row-action {
+  color: var(--muted);
+  padding: 0 4px;
+  border-radius: 4px;
+}
+
+.row-action:hover {
+  color: var(--text);
+  background: #3f3f46;
+}
+
+input.rename {
+  margin: 2px 6px;
+  width: calc(100% - 12px);
+}
+
+.outline {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 4px 0;
+}
+
+.outline-row {
+  grid-template-columns: 1fr auto;
+  gap: 2px 8px;
+  padding: 6px 10px;
+}
+
+.outline-row .small {
+  grid-column: 1 / -1;
+}
+
+.small {
+  font-size: 11px;
+}
+
+.side-foot {
+  display: grid;
+  gap: 3px;
+  padding: 10px;
+  border-top: 1px solid var(--border);
+}
+
+input.wpm {
+  width: 48px;
+  padding: 1px 4px;
+}
+
+.script-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.script-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 38px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+  flex: none;
+}
+
+.script-editor {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+
+.script-editor .cm-editor {
+  flex: 1;
+  min-width: 0;
+  background: #111113;
+  color: var(--text);
+  font-size: 15px;
+  line-height: 1.75;
+}
+
+.script-editor .cm-editor.cm-focused {
+  outline: none;
+}
+
+.script-editor .cm-scroller {
+  font-family: inherit;
+  padding: 28px 0 120px;
+}
+
+.script-editor .cm-content {
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 0 40px;
+  caret-color: var(--accent);
+}
+
+.script-editor .cm-cursor {
+  border-left-color: var(--accent);
+}
+
+.script-editor .cm-selectionBackground,
+.script-editor .cm-editor.cm-focused .cm-selectionBackground {
+  background: rgba(167, 139, 250, 0.28);
+}
+
+.script-editor .cm-placeholder {
+  color: #71717a;
+}
+
+.script-editor .cm-panels {
+  background: var(--panel);
+  color: var(--text);
+  border-color: var(--border);
+}
+
+.script-editor .cm-panels input {
+  font: inherit;
+}
+
+.script-editor .cm-searchMatch {
+  background: rgba(250, 204, 21, 0.25);
+}
+
+.script-editor .cm-selectionMatch {
+  background: rgba(167, 139, 250, 0.15);
+}
+
+/* What the parser found */
+.sc-cue {
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 0.86em;
+  color: #e3c48a;
+  background: rgba(227, 196, 138, 0.08);
+  border-radius: 3px;
+}
+
+.sc-note {
+  color: #a1a1aa;
+  font-style: italic;
+  background: rgba(161, 161, 170, 0.1);
+  border-radius: 3px;
+}
+
+.sc-title {
+  font-size: 1.5em;
+  font-weight: 700;
+}
+
+.sc-heading {
+  font-weight: 650;
+  color: #d4d4d8;
+  letter-spacing: 0.02em;
+}
+
+.sc-preamble {
+  color: var(--muted);
+  font-style: italic;
+}
+
+.sc-emphasis {
+  font-weight: 700;
+}
+
+.sc-warning {
+  text-decoration: wavy underline #f87171;
+  text-underline-offset: 3px;
+}
+
+.script-editor .cm-vim-panel {
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 12px;
+  padding: 2px 10px;
+}
+
+.cues {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.cue-row {
+  grid-template-columns: 22px 1fr;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  line-height: 1.4;
+}
+
+.cue-row .num {
+  color: #e3c48a;
+}
+
+.cue-row.note .num {
+  color: var(--muted);
+}
+
+.cue-row .small {
+  display: block;
+  margin-top: 2px;
+}
+
+.warnings {
+  border-bottom: 1px solid var(--border);
+}
+
+.warning-row {
+  padding: 6px 10px;
+  color: #fca5a5;
+  line-height: 1.4;
+}
+
+.hint {
+  padding: 10px;
+  line-height: 1.5;
+}
+
+.empty-scripts {
+  display: grid;
+  place-items: center;
+  grid-template-columns: 1fr;
+}
+
+.empty-card {
+  max-width: 460px;
+  padding: 24px;
+  line-height: 1.6;
+}
+
+.empty-card h2 {
+  margin: 0 0 8px;
+  font-size: 18px;
+}
+
+.empty-card .row {
+  display: flex;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+code {
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 0.92em;
+  color: #e3c48a;
 }

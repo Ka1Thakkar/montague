@@ -22,12 +22,15 @@ export type Clip = {
 };
 export type TrackKind = "video" | "audio";
 export type Track = { id: number; kind: TrackKind; name: string; clips: Clip[] };
+/// A script, as the Markdown it was written in.
+export type ScriptDoc = { id: number; name: string; source: string };
 export type Project = {
   version: number;
   settings: Settings;
   // JSON object keys are strings.
   media: Record<string, Media>;
   tracks: Track[];
+  scripts: ScriptDoc[];
 };
 export type Snapshot = {
   /// Counts snapshots sent; a lower number is an older state.
@@ -82,3 +85,28 @@ export const baseName = (path: string) => path.split(/[\\/]/).pop() ?? path;
 /// "Talk" for ".../Talk.montague".
 export const projectName = (path: string | null) =>
   path ? baseName(path).replace(/\.montague$/, "") : "Untitled";
+
+// A parsed script (see src-tauri/src/script.rs). `from`/`to` are UTF-16
+// offsets into the source, which is how the editor counts.
+export type Span = { start: number; end: number; from: number; to: number };
+export type ScriptText = { text: string; span: Span };
+export type ScriptWord = { text: string; span: Span; section: number; emphasis: boolean };
+export type Cue = {
+  number: number;
+  text: string;
+  span: Span;
+  section: number;
+  afterWord: number | null;
+  beforeWord: number | null;
+};
+export type Note = { text: string; span: Span; section: number; afterWord: number | null };
+export type Section = { heading: ScriptText | null; span: Span; words: { start: number; end: number } };
+export type Parsed = {
+  title: ScriptText | null;
+  preamble: ScriptText | null;
+  sections: Section[];
+  words: ScriptWord[];
+  cues: Cue[];
+  notes: Note[];
+  warnings: { message: string; span: Span }[];
+};
