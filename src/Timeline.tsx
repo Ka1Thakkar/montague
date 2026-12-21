@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { baseName, Clip, type Edit, Project, secs, Track } from "./project";
 
 /// Width of the track name column, px.
-const HEAD = 56;
+const HEAD = 64;
 const ROW = { video: 56, audio: 40 } as const;
 /// Ruler label spacing never gets tighter than this, px.
 const LABEL_GAP = 90;
@@ -393,7 +393,10 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
         }
       return (
         <div className={`tl-row ${track.kind}`} key={track.id} data-track={track.id} style={{ height: ROW[track.kind] }}>
-          <div className="tl-head">{track.name}</div>
+          <div className="tl-head">
+            <span className={`sw ${track.kind}`} aria-hidden />
+            {track.name}
+          </div>
           <div className="tl-lane" style={{ width }} onPointerDown={(e) => startScrub(e, true)}>
             {shown.map(({ clip, from }) => {
               const media = project.media[String(clip.media)];

@@ -7,6 +7,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { ask, open, save } from "@tauri-apps/plugin-dialog";
 import { ScriptEditor, revealInScript } from "./ScriptEditor";
 import type { Parsed, ScriptDoc } from "./project";
+import { Icon } from "./Icon";
 
 const WPM_KEY = "montague.script.wpm";
 const VIM_KEY = "montague.script.vim";
@@ -113,14 +114,19 @@ export function ScriptPage({
   }
 
   const words = parsed?.words.length ?? 0;
+  const total = (words / wpm) * 60;
   return (
     <div className="script-page">
       <aside className="script-side">
-        <div className="side-head">
+        <div className="head">
           Scripts
           <span className="spacer" />
-          <button className="ghost small" onClick={newScript} title="New script">New</button>
-          <button className="ghost small" onClick={importScript} title="Import a Markdown file as a new script">Import…</button>
+          <button className="ghost icon" onClick={newScript} aria-label="New script" title="New script">
+            <Icon name="plus" />
+          </button>
+          <button className="ghost icon" onClick={importScript} aria-label="Import Markdown" title="Import a Markdown file as a new script">
+            <Icon name="import" />
+          </button>
         </div>
         <div className="script-list">
           {scripts.map((doc) =>
@@ -142,7 +148,8 @@ export function ScriptPage({
             ) : (
               <button
                 key={doc.id}
-                className={`list-row${doc.id === script.id ? " current" : ""}`}
+                className="list-row"
+                aria-current={doc.id === script.id}
                 onClick={() => setCurrent(doc.id)}
                 onDoubleClick={() => setRenaming(doc.id)}
                 title="Double-click to rename"
@@ -160,28 +167,33 @@ export function ScriptPage({
                       removeScript(doc);
                     }}
                   >
-                    ×
+                    <Icon name="close" />
                   </span>
                 )}
               </button>
             ),
           )}
         </div>
-        <div className="side-head">Outline</div>
+        <div className="head">Outline</div>
         <div className="outline">
           {outline.map((s, i) => (
-            <button key={i} className="outline-row" onClick={() => revealInScript(s.span.from, s.span.from)}>
+            <button key={i} className="outline-item" onClick={() => revealInScript(s.span.from, s.span.from)}>
               <span className="name">{s.name}</span>
-              <span className="mono meta">{clock(s.seconds)}</span>
-              <span className="meta small">
-                {s.words} words{s.cues ? ` · ${s.cues} cue${s.cues === 1 ? "" : "s"}` : ""}
+              <span className="mono faint">{clock(s.seconds)}</span>
+              <span className="cov" aria-hidden>
+                <i style={{ width: `${total > 0 ? Math.max(2, (s.seconds / total) * 100) : 0}%` }} />
+              </span>
+              <span className="faint small">
+                {s.words} {plural(s.words, "word")}
+                {s.cues ? ` · ${s.cues} ${plural(s.cues, "cue")}` : ""}
               </span>
             </button>
           ))}
+          {parsed && !outline.length && <p className="faint hint">Start a section with <code>## Heading</code>.</p>}
         </div>
         <div className="side-foot">
           <span>
-            <b className="mono">{clock((words / wpm) * 60)}</b> spoken at{" "}
+            <b className="mono">{clock(total)}</b> <span className="dim">spoken at</span>{" "}
             <input
               className="wpm"
               type="number"
@@ -191,27 +203,27 @@ export function ScriptPage({
               aria-label="Speaking speed in words per minute"
               onChange={(e) => setWpm(Math.min(300, Math.max(60, Number(e.currentTarget.value) || 150)))}
             />{" "}
-            wpm
-          </span>
-          <span className="meta">
-            {words} words · {parsed?.cues.length ?? 0} cues · {parsed?.notes.length ?? 0} notes
+            <span className="dim">wpm</span>
           </span>
         </div>
       </aside>
 
       <section className="script-main">
-        <div className="script-tools">
-          <span className="title">{script.name}</span>
+        <div className="modebar">
+          <span className="doc-name">{script.name}</span>
+          <span className="faint">Markdown · saved with the project</span>
           <span className="spacer" />
           <button
-            className={vimMode ? "on" : undefined}
+            className="ghost"
             aria-pressed={vimMode}
             onClick={() => setVimMode((v) => !v)}
             title="Vim motions: normal, insert and visual modes, operators, text objects, registers, macros and :w to save"
           >
             Vim
           </button>
-          <button onClick={exportScript} title="Save a copy as a Markdown file">Export…</button>
+          <button className="ghost" onClick={exportScript} title="Save a copy as a Markdown file">
+            Export…
+          </button>
         </div>
         <ScriptEditor
           key={`${session}-${script.id}`}
@@ -225,45 +237,82 @@ export function ScriptPage({
       </section>
 
       <aside className="cue-sheet">
-        <div className="side-head">Cue sheet</div>
-        {!!parsed?.warnings.length && (
-          <div className="warnings">
-            {parsed.warnings.map((w, i) => (
-              <button key={i} className="warning-row" onClick={() => revealInScript(w.span.from, w.span.to)}>
-                {w.message}
-              </button>
-            ))}
-          </div>
-        )}
-        <div className="cues">
-          {parsed?.cues.map((c) => (
-            <button key={c.number} className="cue-row" onClick={() => revealInScript(c.span.from, c.span.to)}>
-              <span className="mono num">{c.number}</span>
-              <span>
-                {c.text}
-                <span className="meta small">
-                  {sectionName(c.section)} · {leadIn(c.afterWord)}
-                </span>
-              </span>
-            </button>
-          ))}
-          {parsed?.notes.map((n, i) => (
-            <button key={`n${i}`} className="cue-row note" onClick={() => revealInScript(n.span.from, n.span.to)}>
-              <span className="mono num">✎</span>
-              <span>
-                {n.text}
-                <span className="meta small">Note for you · {sectionName(n.section)}</span>
-              </span>
-            </button>
-          ))}
+        <div className="head">Cue sheet</div>
+        <div className="sum">
+          <span>
+            <b>{words}</b>
+            {plural(words, "word")}
+          </span>
+          <span>
+            <b>{parsed?.cues.length ?? 0}</b>
+            {plural(parsed?.cues.length ?? 0, "cue")}
+          </span>
+          <span>
+            <b>{parsed?.notes.length ?? 0}</b>
+            {plural(parsed?.notes.length ?? 0, "note")}
+          </span>
+          {!!parsed?.warnings.length && (
+            <span className="st-need">
+              <b>{parsed.warnings.length}</b>to fix
+            </span>
+          )}
+        </div>
+        <div className="scroll">
+          {!!parsed?.warnings.length && (
+            <div className="warnings">
+              {parsed.warnings.map((w, i) => (
+                <button key={i} className="warning-row" onClick={() => revealInScript(w.span.from, w.span.to)}>
+                  {w.message}
+                </button>
+              ))}
+            </div>
+          )}
+          {!!parsed && parsed.cues.length + parsed.notes.length > 0 && (
+            <table className="sheet">
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>Cue</th>
+                  <th>Where</th>
+                </tr>
+              </thead>
+              <tbody>
+                {parsed.cues.map((c) => (
+                  <tr key={c.number} onClick={() => revealInScript(c.span.from, c.span.to)}>
+                    <td className="n">{c.number}</td>
+                    <td className="cue-text">{c.text}</td>
+                    <td className="dim">
+                      {sectionName(c.section)}
+                      <div className="faint">{leadIn(c.afterWord)}</div>
+                    </td>
+                  </tr>
+                ))}
+                {parsed.notes.map((n, i) => (
+                  <tr key={`n${i}`} onClick={() => revealInScript(n.span.from, n.span.to)}>
+                    <td className="n">✎</td>
+                    <td className="st-note">{n.text}</td>
+                    <td className="dim">
+                      {sectionName(n.section)}
+                      <div className="faint">note for you</div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
           {parsed && !parsed.cues.length && !parsed.notes.length && (
-            <p className="meta hint">Cues you write as <code>_{"{…}"}_</code> show up here, in order, with where they fall.</p>
+            <p className="faint hint">
+              Cues you write as <code>_{"{…}"}_</code> show up here in order, with where they fall. Notes in{" "}
+              <code>[CHECK: …]</code> show up too.
+            </p>
           )}
         </div>
       </aside>
     </div>
   );
 }
+
+const plural = (n: number, word: string) => (n === 1 ? word : `${word}s`);
 
 function nextName(scripts: ScriptDoc[]) {
   const taken = new Set(scripts.map((s) => s.name));

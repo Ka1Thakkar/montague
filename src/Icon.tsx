@@ -1,0 +1,48 @@
+// Line icons, drawn on a 16-point grid in the text colour.
+
+const PATHS = {
+  play: <path d="M5 3.5v9l7-4.5z" fill="currentColor" stroke="none" />,
+  pause: (
+    <>
+      <path d="M5.5 3.5v9M10.5 3.5v9" strokeWidth={2.2} />
+    </>
+  ),
+  back: <path d="M10 4 6 8l4 4" />,
+  forward: <path d="M6 4l4 4-4 4" />,
+  chat: <path d="M2.5 3.5h11v7h-6l-3 2.5v-2.5h-2z" />,
+  fold: <path d="M6 4l4 4-4 4" />,
+  pop: <path d="M9 2.5h4.5V7M13.5 2.5 8 8M7 3.5H3.5v9h9V9" />,
+  dock: (
+    <>
+      <rect x="2" y="3" width="12" height="10" rx="1.5" />
+      <path d="M10 3v10" />
+    </>
+  ),
+  import: <path d="M8 2.5v8M4.5 7 8 10.5 11.5 7M2.5 13.5h11" />,
+  split: <path d="M8 2v12M4 5l-2 3 2 3M12 5l2 3-2 3" />,
+  undo: <path d="M5.5 4 2.5 7l3 3M3 7h6.5a3.5 3.5 0 0 1 0 7H8" />,
+  redo: <path d="M10.5 4l3 3-3 3M13 7H6.5a3.5 3.5 0 0 0 0 7H8" />,
+  loop: <path d="M3 7V6a2 2 0 0 1 2-2h7l-2-2M13 9v1a2 2 0 0 1-2 2H4l2 2" />,
+  safe: (
+    <>
+      <rect x="2" y="3.5" width="12" height="9" rx="1" />
+      <rect x="4.5" y="5.5" width="7" height="5" rx=".5" strokeDasharray="1.5 1.5" />
+    </>
+  ),
+  sound: <path d="M2.5 6h2.5l3.5-3v10L5 10H2.5zM11 5.5a3.5 3.5 0 0 1 0 5" />,
+  muted: <path d="M2.5 6h2.5l3.5-3v10L5 10H2.5zM11 6l3 4M14 6l-3 4" />,
+  plus: <path d="M8 3v10M3 8h10" />,
+  close: <path d="M4 4l8 8M12 4l-8 8" />,
+  speech: <path d="M8 2.5a2 2 0 0 1 2 2V8a2 2 0 0 1-4 0V4.5a2 2 0 0 1 2-2zM4 7.5a4 4 0 0 0 8 0M8 11.5v2" />,
+  link: <path d="M7 9a2.5 2.5 0 0 0 3.5 0l2-2A2.5 2.5 0 0 0 9 3.5l-.5.5M9 7a2.5 2.5 0 0 0-3.5 0l-2 2A2.5 2.5 0 0 0 7 12.5l.5-.5" />,
+} as const;
+
+export type IconName = keyof typeof PATHS;
+
+export function Icon({ name }: { name: IconName }) {
+  return (
+    <svg className="i" viewBox="0 0 16 16" aria-hidden>
+      {PATHS[name]}
+    </svg>
+  );
+}

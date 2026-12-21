@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { baseName, Media } from "./project";
+import { Icon } from "./Icon";
 
 /// A media file's transcript, as `transcript://status` reports it.
 type TranscriptStatus =
@@ -90,14 +91,14 @@ export function Speech({ media, onError }: { media: Media[]; onError: (e: unknow
     <>
       <button
         onClick={() => setOpen(true)}
-        className={warn ? "warn" : undefined}
+        className={warn ? "ghost warn" : "ghost"}
         title={
           work.needsModel
             ? "Download a speech model to transcribe this project's sound"
             : "Transcripts of what is said, for searching and for the agent"
         }
       >
-        {label}
+        <Icon name="speech" /> {label}
         {warn ? " ⚠" : ""}
       </button>
       {open && (

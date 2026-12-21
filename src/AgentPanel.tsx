@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { Changeset } from "./project";
+import { Icon } from "./Icon";
 
 /// What an agent run reports (see `AgentEvent` in adapter.rs).
 type AgentEvent =
@@ -80,6 +81,7 @@ export function AgentPanel({
   shown,
   onError,
   onDetach,
+  onFold,
 }: {
   changesets: Changeset[];
   /// The open project's session; ticks belong to it.
@@ -89,6 +91,8 @@ export function AgentPanel({
   onError: (e: unknown) => void;
   /// Opens the panel in a window of its own; absent when it is in one.
   onDetach?: () => void;
+  /// Folds the panel to the rail beside it; absent in a window of its own.
+  onFold?: () => void;
 }) {
   const [entries, setEntries] = useState<Entry[]>([]);
   const [conversations, setConversations] = useState<Conversation[]>([]);
@@ -185,18 +189,25 @@ export function AgentPanel({
       <div className="agent-head">
         <span className="agent-title">Agent</span>
         <span className="spacer" />
-        <button onClick={newConversation} title="Start another conversation; others carry on">
-          New
+        <button className="ghost icon" onClick={newConversation} aria-label="New conversation" title="Start another conversation; others carry on">
+          <Icon name="plus" />
         </button>
         <button
+          className="ghost icon"
           onClick={() => invoke<Connection>("agent_connection").then(setConnecting).catch(onError)}
+          aria-label="Connect another agent app"
           title="Use Montague from another agent app"
         >
-          Connect…
+          <Icon name="link" />
         </button>
         {onDetach && (
-          <button onClick={onDetach} title="Open the agent panel in a window of its own, for another screen">
-            Pop out
+          <button className="ghost icon" onClick={onDetach} aria-label="Pop out" title="Open the agent panel in a window of its own, for another screen">
+            <Icon name="pop" />
+          </button>
+        )}
+        {onFold && (
+          <button className="ghost icon" onClick={onFold} aria-label="Fold" title="Fold to a rail">
+            <Icon name="fold" />
           </button>
         )}
       </div>

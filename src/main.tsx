@@ -4,6 +4,9 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import App from "./App";
 import { AgentWindow } from "./AgentWindow";
 import { PreviewWindow } from "./PreviewWindow";
+import { followTheme } from "./theme";
+
+followTheme();
 
 // Every window loads this page; its label says which view it is.
 const label = getCurrentWindow().label;
