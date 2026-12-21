@@ -3,12 +3,14 @@ mod agents;
 mod conversations;
 pub mod export;
 pub mod index;
+mod layout;
 pub mod mcp;
 pub mod preview;
 pub mod project;
 pub mod proxy;
 mod recovery;
 mod speech;
+mod windows;
 mod workspace;
 
 use tauri::Manager;
@@ -24,9 +26,13 @@ pub fn run() {
             tauri::WindowEvent::Focused(true) => {
                 let _ = window.set_badge_count(None);
             }
+            tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
+                windows::changed(window.app_handle(), window.label());
+            }
             tauri::WindowEvent::Destroyed => match window.label() {
                 // The others go with it, so Montague quits.
                 "main" => {
+                    windows::quitting(window.app_handle());
                     for label in [preview::PREVIEW_WINDOW, agents::AGENT_WINDOW] {
                         if let Some(other) = window.app_handle().get_webview_window(label) {
                             let _ = other.destroy();
@@ -34,11 +40,13 @@ pub fn run() {
                     }
                 }
                 preview::PREVIEW_WINDOW if window.app_handle().get_webview_window("main").is_some() => {
+                    windows::changed(window.app_handle(), window.label());
                     if let Err(e) = preview::host_in(window.app_handle(), "main") {
                         eprintln!("[preview] {e}");
                     }
                 }
                 agents::AGENT_WINDOW => {
+                    windows::changed(window.app_handle(), window.label());
                     let _ = tauri::Emitter::emit(window.app_handle(), "agent-window://closed", ());
                 }
                 _ => {}
@@ -53,6 +61,7 @@ pub fn run() {
             workspace::setup(app.handle())?;
             recovery::setup(app.handle())?;
             agents::setup(app.handle())?;
+            windows::setup(app.handle())?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -64,6 +73,7 @@ pub fn run() {
             preview::preview_displays,
             preview::preview_fullscreen,
             agents::agent_detach,
+            agents::agent_detached,
             preview::preview_play,
             preview::preview_shuttle,
             preview::preview_pause,

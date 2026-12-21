@@ -241,9 +241,16 @@ function App() {
       .then(setPreviewHost)
       .catch(fail);
     const agentClosed = listen("agent-window://closed", () => setAgentDetached(false));
+    // The remembered window layout may open the agent's window at startup.
+    const agentOpened = listen("agent-window://opened", () => setAgentDetached(true));
+    Promise.all([agentClosed, agentOpened])
+      .then(() => invoke<boolean>("agent_detached"))
+      .then(setAgentDetached)
+      .catch(fail);
     return () => {
       host.then((f) => f());
       agentClosed.then((f) => f());
+      agentOpened.then((f) => f());
     };
   }, [fail]);
 

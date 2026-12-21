@@ -60,6 +60,8 @@ from the agent panel, in as many conversations as you like at once, each with
 its own changeset and a state at a glance (working, waiting for you, done or
 failed). The panel can pop out into a window of its own, as can the preview,
 which goes full screen on any display with optional safe-area guides.
+Window layouts are remembered for each arrangement of displays, and windows
+on a display you unplug move to one that's still there.
 Montague notifies you when an agent finishes in the background. Other MCP
 apps can connect with a token. Speech is transcribed locally with
 whisper.cpp, with word-level times, once you download a speech model from the

@@ -359,7 +359,8 @@ pub fn stop(agents: &Agents) {
 pub const AGENT_WINDOW: &str = "agent";
 
 /// Opens the agent panel in a window of its own (or brings it forward). The
-/// main window hears `agent-window://closed` when it goes.
+/// main window hears `agent-window://opened`, and `agent-window://closed`
+/// when it goes.
 #[tauri::command]
 pub fn agent_detach(app: AppHandle) -> Result<(), String> {
     if let Some(window) = app.get_webview_window(AGENT_WINDOW) {
@@ -370,8 +371,16 @@ pub fn agent_detach(app: AppHandle) -> Result<(), String> {
         .inner_size(420.0, 720.0)
         .min_inner_size(320.0, 360.0)
         .build()
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("agent-window://opened", ());
+    Ok(())
+}
+
+/// Whether the agent panel is in its own window, for the main window when
+/// it starts: the window may have been reopened before the page loaded.
+#[tauri::command]
+pub fn agent_detached(app: AppHandle) -> bool {
+    app.get_webview_window(AGENT_WINDOW).is_some()
 }
 
 /// Starts an empty conversation and returns its id.

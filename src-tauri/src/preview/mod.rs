@@ -315,6 +315,11 @@ pub fn preview_fullscreen(app: AppHandle, display: Option<usize>) -> Result<(), 
     let Some(i) = display else { return window.set_fullscreen(false).map_err(|e| e.to_string()) };
     let monitors = app.available_monitors().map_err(|e| e.to_string())?;
     let monitor = monitors.get(i).ok_or("that display isn't connected")?;
+    fullscreen_on(&window, monitor)
+}
+
+/// Shows `window` full screen on `monitor`.
+pub(crate) fn fullscreen_on(window: &tauri::WebviewWindow, monitor: &tauri::Monitor) -> Result<(), String> {
     if window.is_fullscreen().unwrap_or(false) {
         window.set_fullscreen(false).map_err(|e| e.to_string())?;
     }
