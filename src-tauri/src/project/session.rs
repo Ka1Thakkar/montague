@@ -6,16 +6,19 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use super::changeset::{Changeset, Intent, Proposal, intent_ops};
 use super::edit;
-use super::model::{Clip, ClipId, EditError, History, MediaId, Op, Project, Settings, TrackId, TrackKind, Transaction};
+use super::model::{Clip, ClipId, EditError, History, MediaId, Op, Project, ScriptDoc, ScriptId, Settings, TrackId, TrackKind, Transaction};
 use super::store::{self, StoreError};
 use super::time::{Rate, Time};
 
 pub const PROJECT_EXTENSION: &str = "montague";
+
+const TYPING_LABEL: &str = "Typing";
 
 /// What import needs to know about a file, read by the caller.
 #[derive(Clone, Debug)]
@@ -205,7 +208,14 @@ pub struct Session {
     saved: Option<u64>,
     changesets: Vec<Changeset>,
     next_id: u64,
+    /// The script last typed into, and when: more typing soon after joins
+    /// the same undo step.
+    typing: Option<(ScriptId, Instant)>,
 }
+
+/// Typing into a script within this long of the last change is the same
+/// undo step.
+const TYPING_STEP: Duration = Duration::from_secs(2);
 
 impl Default for Session {
     fn default() -> Self {
@@ -228,6 +238,7 @@ impl Session {
             saved: Some(0),
             changesets: Vec::new(),
             next_id: 1,
+            typing: None,
         }
     }
 
@@ -318,6 +329,7 @@ impl Session {
         if ops.is_empty() {
             return Ok(());
         }
+        self.typing = None;
         self.history.apply(&mut self.project, Transaction { label: label.into(), ops })?;
         self.undo_states.push(self.state);
         self.redo_states.clear();
@@ -329,6 +341,7 @@ impl Session {
 
     /// Returns the label of what was undone.
     pub fn undo(&mut self) -> Option<String> {
+        self.typing = None;
         let label = self.history.undo(&mut self.project)?;
         self.redo_states.push(self.state);
         self.state = self.undo_states.pop().expect("one state per undo step");
@@ -337,6 +350,7 @@ impl Session {
     }
 
     pub fn redo(&mut self) -> Option<String> {
+        self.typing = None;
         let label = self.history.redo(&mut self.project)?;
         self.undo_states.push(self.state);
         self.state = self.redo_states.pop().expect("one state per redo step");
@@ -391,6 +405,54 @@ impl Session {
     pub fn edit(&mut self, edit: &Edit) -> Result<(), SessionError> {
         let (label, ops) = edit_ops(&self.project, edit)?;
         self.commit(label, ops)
+    }
+
+    /// Adds a script at the end of the list and returns its id.
+    pub fn add_script(&mut self, name: &str, source: &str) -> Result<ScriptId, SessionError> {
+        let script = ScriptDoc { id: ScriptId(self.project.new_id()), name: name.into(), source: source.into() };
+        let id = script.id;
+        self.commit("New Script", vec![Op::AddScript { index: self.project.scripts.len(), script }])?;
+        Ok(id)
+    }
+
+    pub fn rename_script(&mut self, id: ScriptId, name: &str) -> Result<(), SessionError> {
+        let old = self.project.script(id).ok_or(EditError::UnknownScript(id))?;
+        if old.name == name {
+            return Ok(());
+        }
+        let script = ScriptDoc { name: name.into(), ..old.clone() };
+        self.commit("Rename Script", vec![Op::SetScript { script }])
+    }
+
+    pub fn remove_script(&mut self, id: ScriptId) -> Result<(), SessionError> {
+        self.project.script(id).ok_or(EditError::UnknownScript(id))?;
+        self.commit("Delete Script", vec![Op::RemoveScript { id }])
+    }
+
+    /// Replaces a script's text. Changes that follow each other quickly are
+    /// one undo step, so the editor can send its text as the user types.
+    pub fn type_script(&mut self, id: ScriptId, source: &str) -> Result<(), SessionError> {
+        let old = self.project.script(id).ok_or(EditError::UnknownScript(id))?;
+        if old.source == source {
+            return Ok(());
+        }
+        let ops = vec![Op::SetScript { script: ScriptDoc { source: source.into(), ..old.clone() } }];
+        let now = Instant::now();
+        let joins = self.typing.is_some_and(|(last, at)| last == id && now.duration_since(at) < TYPING_STEP)
+            && self.history.undo_label() == Some(TYPING_LABEL)
+            && !self.history.can_redo();
+        if joins {
+            self.history.amend_last(&mut self.project, ops)?;
+            // A new state (it differs from the saved one), but undo still
+            // goes back to before the typing started.
+            self.state = self.next_state;
+            self.next_state += 1;
+            self.rebase_changesets();
+        } else {
+            self.commit(TYPING_LABEL, ops)?;
+        }
+        self.typing = Some((id, now));
+        Ok(())
     }
 
     pub fn changesets(&self) -> &[Changeset] {

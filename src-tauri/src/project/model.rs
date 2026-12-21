@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use super::time::{Rate, Time};
 
-pub const FORMAT_VERSION: u32 = 1;
+/// 2 added scripts.
+pub const FORMAT_VERSION: u32 = 2;
 
 /// Ids fit in 53 bits so they survive a round trip through JavaScript
 /// numbers in the UI.
@@ -50,6 +51,16 @@ macro_rules! id {
 id!(MediaId, "media-");
 id!(TrackId, "track-");
 id!(ClipId, "clip-");
+id!(ScriptId, "script-");
+
+/// A script, as the Markdown it was written in (see [`crate::script`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptDoc {
+    pub id: ScriptId,
+    pub name: String,
+    pub source: String,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -167,11 +178,14 @@ pub struct Project {
     pub media: BTreeMap<MediaId, Media>,
     /// Top to bottom.
     pub tracks: Vec<Track>,
+    /// In the order the user sees them.
+    #[serde(default)]
+    pub scripts: Vec<ScriptDoc>,
 }
 
 impl Default for Project {
     fn default() -> Self {
-        Self { version: FORMAT_VERSION, settings: Settings::default(), media: BTreeMap::new(), tracks: Vec::new() }
+        Self { version: FORMAT_VERSION, settings: Settings::default(), media: BTreeMap::new(), tracks: Vec::new(), scripts: Vec::new() }
     }
 }
 
@@ -191,6 +205,10 @@ pub enum Op {
     /// moves and slips are all this.
     SetClip { track: TrackId, clip: Clip },
     SetSettings { settings: Settings },
+    AddScript { index: usize, script: ScriptDoc },
+    RemoveScript { id: ScriptId },
+    /// Replaces the script with the same id: its name, its text, or both.
+    SetScript { script: ScriptDoc },
 }
 
 impl Op {
@@ -200,6 +218,7 @@ impl Op {
             Op::AddMedia { media } => vec![media.id.0],
             Op::AddTrack { track, .. } => std::iter::once(track.id.0).chain(track.clips.iter().map(|c| c.id.0)).collect(),
             Op::AddClip { clip, .. } => vec![clip.id.0],
+            Op::AddScript { script, .. } => vec![script.id.0],
             _ => Vec::new(),
         }
     }
@@ -219,6 +238,9 @@ impl Op {
             Op::RemoveClip { id } => Op::RemoveClip { id: ClipId(f(id.0)) },
             Op::SetClip { track, clip: c } => Op::SetClip { track: TrackId(f(track.0)), clip: clip(c) },
             Op::SetSettings { settings } => Op::SetSettings { settings },
+            Op::AddScript { index, script } => Op::AddScript { index, script: ScriptDoc { id: ScriptId(f(script.id.0)), ..script } },
+            Op::RemoveScript { id } => Op::RemoveScript { id: ScriptId(f(id.0)) },
+            Op::SetScript { script } => Op::SetScript { script: ScriptDoc { id: ScriptId(f(script.id.0)), ..script } },
         }
     }
 }
@@ -237,6 +259,8 @@ pub enum EditError {
     BadSettings,
     BadMedia(MediaId),
     InvalidTrack(TrackId),
+    UnknownScript(ScriptId),
+    BadScriptIndex(usize),
 }
 
 impl fmt::Display for EditError {
@@ -254,6 +278,8 @@ impl fmt::Display for EditError {
             EditError::BadSettings => write!(f, "settings need a size, an exact frame rate and a sample rate"),
             EditError::BadMedia(id) => write!(f, "{id} needs a duration and a video or audio stream"),
             EditError::InvalidTrack(id) => write!(f, "{id} has invalid clips"),
+            EditError::UnknownScript(id) => write!(f, "no script {id}"),
+            EditError::BadScriptIndex(i) => write!(f, "no script position {i}"),
         }
     }
 }
@@ -273,6 +299,14 @@ impl Project {
 
     pub fn track(&self, id: TrackId) -> Option<&Track> {
         self.tracks.iter().find(|t| t.id == id)
+    }
+
+    fn script_index(&self, id: ScriptId) -> Result<usize, EditError> {
+        self.scripts.iter().position(|s| s.id == id).ok_or(EditError::UnknownScript(id))
+    }
+
+    pub fn script(&self, id: ScriptId) -> Option<&ScriptDoc> {
+        self.scripts.iter().find(|s| s.id == id)
     }
 
     fn track_index(&self, id: TrackId) -> Result<usize, EditError> {
@@ -299,6 +333,7 @@ impl Project {
     fn id_in_use(&self, id: u64) -> bool {
         self.media.contains_key(&MediaId(id))
             || self.tracks.iter().any(|t| t.id.0 == id || t.clips.iter().any(|c| c.id.0 == id))
+            || self.scripts.iter().any(|s| s.id.0 == id)
     }
 
     fn check_new_id(&self, id: u64) -> Result<(), EditError> {
@@ -413,6 +448,25 @@ impl Project {
                 let old = std::mem::replace(&mut self.settings, settings);
                 Ok(Op::SetSettings { settings: old })
             }
+            Op::AddScript { index, script } => {
+                if index > self.scripts.len() {
+                    return Err(EditError::BadScriptIndex(index));
+                }
+                self.check_new_id(script.id.0)?;
+                let id = script.id;
+                self.scripts.insert(index, script);
+                Ok(Op::RemoveScript { id })
+            }
+            Op::RemoveScript { id } => {
+                let index = self.script_index(id)?;
+                let script = self.scripts.remove(index);
+                Ok(Op::AddScript { index, script })
+            }
+            Op::SetScript { script } => {
+                let index = self.script_index(script.id)?;
+                let old = std::mem::replace(&mut self.scripts[index], script);
+                Ok(Op::SetScript { script: old })
+            }
         }
     }
 
@@ -447,6 +501,9 @@ impl Project {
             }
             check_media(media)?;
             claim(media.id.0)?;
+        }
+        for script in &self.scripts {
+            claim(script.id.0)?;
         }
         for track in &self.tracks {
             claim(track.id.0)?;
@@ -495,6 +552,15 @@ impl History {
     pub fn apply(&mut self, project: &mut Project, tx: Transaction) -> Result<(), EditError> {
         let inverse = project.apply_all(tx.ops)?;
         self.undo.push(Transaction { label: tx.label, ops: inverse });
+        self.redo.clear();
+        Ok(())
+    }
+
+    /// Applies `ops` as part of the last transaction, so one undo takes back
+    /// both: for edits that come in bursts, like typing. Only right for ops
+    /// whose inverse in that transaction already restores what they change.
+    pub fn amend_last(&mut self, project: &mut Project, ops: Vec<Op>) -> Result<(), EditError> {
+        project.apply_all(ops)?;
         self.redo.clear();
         Ok(())
     }
