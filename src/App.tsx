@@ -669,28 +669,15 @@ function App() {
           <Icon name="import" /> Import
         </button>
         <Speech media={speechMedia} onError={fail} />
-        <button
-          className="runs"
-          onClick={() => (agentDetached ? detachAgent() : setAgentShown(!agentShown))}
-          title={agentDetached ? "Bring the agent window forward" : "Show or fold the agent"}
-        >
-          {changesets.length ? (
-            <span>
-              <span className="dot wait" /> {changesets.length} to review
-            </span>
-          ) : (
-            <span className="faint">Agent</span>
-          )}
-        </button>
-        <button
-          className="ghost icon"
-          aria-pressed={agentShown || agentDetached}
-          aria-label="Agent panel"
-          title={agentDetached ? "The agent is in its own window" : agentShown ? "Fold the agent to a rail" : "Open the agent"}
-          onClick={() => (agentDetached ? detachAgent() : setAgentShown(!agentShown))}
-        >
-          <Icon name="dock" />
-        </button>
+        {changesets.length > 0 && (
+          <button
+            className="runs"
+            onClick={() => (agentDetached ? detachAgent() : setAgentShown(true))}
+            title="Changes the agent proposed, waiting for you"
+          >
+            <span className="dot wait" /> {changesets.length} to review
+          </button>
+        )}
       </header>
 
       <div className={`body${agentShown && !agentDetached ? "" : " rail"}`}>
