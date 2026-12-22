@@ -96,6 +96,7 @@ pub fn run() {
             workspace::proxy_statuses,
             workspace::proxy_set_enabled,
             scripts::script_parse,
+            scripts::script_pace,
             scripts::script_new,
             scripts::script_type,
             scripts::script_rename,

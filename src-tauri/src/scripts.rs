@@ -17,6 +17,31 @@ pub fn script_parse(source: String) -> Script {
     script::parse(&source)
 }
 
+/// How fast the script is spoken in its takes, from the transcripts ready
+/// so far, or None until enough of it has been recorded.
+/// Off the main thread: lining up a long transcript takes a moment.
+#[tauri::command]
+pub async fn script_pace(
+    workspace: State<'_, Workspace>,
+    speech: State<'_, crate::speech::Speech>,
+    id: ScriptId,
+) -> Result<Option<crate::align::Pace>, String> {
+    let (source, media) = {
+        let inner = workspace.lock();
+        let project = inner.session.project();
+        let Some(script) = project.script(id) else { return Ok(None) };
+        let source = script.source.clone();
+        let media: Vec<(u64, PathBuf)> = project.media.values().filter(|m| m.has_audio).map(|m| (m.id.0, m.path.clone())).collect();
+        (source, media)
+    };
+    let heard: Vec<(u64, Vec<crate::index::transcript::Word>)> =
+        media.iter().filter_map(|(id, path)| Some((*id, speech.transcripts.get(path)?.words().cloned().collect()))).collect();
+    let parsed = script::parse(&source);
+    let words: Vec<String> = parsed.words.iter().map(|w| w.text.clone()).collect();
+    let lists: Vec<(u64, &[crate::index::transcript::Word])> = heard.iter().map(|(id, w)| (*id, w.as_slice())).collect();
+    Ok(crate::align::pace(&crate::align::align(&words, &crate::align::sentences(&parsed.words), &lists)))
+}
+
 /// Adds a script to the project and returns its id.
 #[tauri::command]
 pub fn script_new(app: AppHandle, workspace: State<'_, Workspace>, name: String, source: Option<String>) -> Result<ScriptId, String> {

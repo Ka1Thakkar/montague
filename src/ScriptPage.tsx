@@ -7,8 +7,9 @@ import { invoke } from "@tauri-apps/api/core";
 import { ask, open, save } from "@tauri-apps/plugin-dialog";
 import { ScriptEditor, revealInScript } from "./ScriptEditor";
 import { ScriptRead, revealInRead } from "./ScriptRead";
-import { useScriptView, useVim, useWpm } from "./prefs";
-import { filled, type CueEntry, type CueKind, type Parsed, type Project, type ScriptDoc } from "./project";
+import { usePaceFromTakes, useScriptView, useVim, useWpm } from "./prefs";
+import { listen } from "@tauri-apps/api/event";
+import { filled, type CueEntry, type Pace, type CueKind, type Parsed, type Project, type ScriptDoc } from "./project";
 import { Icon } from "./Icon";
 
 const SCRIPT_KEY = "montague.script.current";
@@ -65,7 +66,9 @@ export function ScriptPage({
   });
   const [parsed, setParsed] = useState<Parsed | null>(null);
   const [vimMode, setVimMode] = useVim();
-  const [wpm, setWpm] = useWpm();
+  const [setWpmValue, setWpm] = useWpm();
+  const [fromTakes] = usePaceFromTakes();
+  const [pace, setPace] = useState<Pace | null>(null);
   const [renaming, setRenaming] = useState<number | null>(null);
   const [view, setView] = useScriptView();
   const readRef = useRef<HTMLDivElement>(null);
@@ -80,6 +83,29 @@ export function ScriptPage({
 
   // The script shown: the one picked, or the first if that one is gone.
   const script = scripts.find((s) => s.id === current) ?? scripts[0] ?? null;
+  // How fast this script is spoken in its takes, measured again as
+  // transcripts finish and as the script changes.
+  const scriptId = script?.id ?? null;
+  const source = script?.source ?? "";
+  useEffect(() => {
+    if (scriptId === null) return setPace(null);
+    let alive = true;
+    const measure = () =>
+      invoke<Pace | null>("script_pace", { id: scriptId })
+        .then((p) => alive && setPace(p))
+        .catch(() => {});
+    const timer = setTimeout(measure, 1200);
+    const ready = listen<{ state: string }>("transcript://status", (e) => {
+      if (e.payload.state === "ready") measure();
+    });
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+      ready.then((f) => f());
+    };
+  }, [scriptId, source]);
+  const measured = fromTakes && pace ? Math.round(pace.wpm) : null;
+  const wpm = measured ?? setWpmValue;
   useEffect(() => {
     if (script) localStorage.setItem(SCRIPT_KEY, String(script.id));
   }, [script]);
@@ -259,8 +285,17 @@ export function ScriptPage({
         <div className="side-foot">
           <span>
             <b className="mono">{clock(total)}</b> <span className="dim">spoken at</span>{" "}
-            <WpmInput wpm={wpm} onChange={setWpm} />{" "}
-            <span className="dim">wpm</span>
+            {measured !== null && pace ? (
+              <span
+                title={`Your pace in this script's takes: ${pace.words} words over ${pace.sentences} lines. Settings › Script editor turns this off.`}
+              >
+                <b>{measured}</b> <span className="dim">wpm, yours</span>
+              </span>
+            ) : (
+              <>
+                <WpmInput wpm={wpm} onChange={setWpm} /> <span className="dim">wpm</span>
+              </>
+            )}
           </span>
         </div>
       </aside>

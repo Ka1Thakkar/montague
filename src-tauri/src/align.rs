@@ -136,6 +136,35 @@ pub fn keep(take: &Take, heard: &[Heard], pause: f64, holds: &[(f64, f64)]) -> V
     out
 }
 
+/// How fast the script is spoken in its takes: words a minute over the
+/// best take of each sentence said, pauses within a sentence included,
+/// gaps between sentences not. None until there's enough to go on.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Pace {
+    pub wpm: f64,
+    pub words: usize,
+    pub seconds: f64,
+    pub sentences: usize,
+}
+
+/// Fewer words than this, and a pace means little.
+const PACE_MIN_WORDS: usize = 20;
+
+pub fn pace(takes: &[Vec<Take>]) -> Option<Pace> {
+    let (mut words, mut seconds, mut sentences) = (0, 0.0, 0);
+    for take in takes.iter().filter_map(|t| best(t)) {
+        let said = take.words.iter().filter(|w| w.is_some()).count();
+        if said < 2 || take.end <= take.start {
+            continue;
+        }
+        words += said;
+        seconds += take.end - take.start;
+        sentences += 1;
+    }
+    (words >= PACE_MIN_WORDS && seconds > 0.0).then(|| Pace { wpm: words as f64 / seconds * 60.0, words, seconds, sentences })
+}
+
 /// When in a take of the sentence `range` a cue falls, in the media's own
 /// seconds: just after the word it follows (`after`), or for a cue that
 /// opens a section, just before the word it precedes (`before`). Words the
@@ -496,5 +525,20 @@ mod tests {
         // A beat after the last word keeps up to the next word.
         let end = keep(take, &heard, 0.4, &[(heard[5].end, 1.0)]);
         assert!((end[end.len() - 1].1 - heard[6].start).abs() < 1e-9, "{end:?}");
+    }
+
+    #[test]
+    fn the_pace_comes_from_the_best_take_of_each_line() {
+        // Words every 0.4 s: 150 words a minute, whatever the pauses
+        // between lines. The stumbled first go doesn't count.
+        let script = "One two three four five six seven. Eight nine ten eleven twelve thirteen fourteen. Fifteen sixteen seventeen eighteen nineteen twenty twentyone.";
+        let heard = said("One two | One two three four five six seven. | Eight nine ten eleven twelve thirteen fourteen. | Fifteen sixteen seventeen eighteen nineteen twenty twentyone.");
+        let p = pace(&run(script, &heard)).expect("enough words");
+        assert_eq!((p.words, p.sentences), (21, 3));
+        // Each line runs from its first word's start to its last's end:
+        // 6 gaps of 0.4 s and a 0.3 s word.
+        assert!((p.seconds - 3.0 * 2.7).abs() < 1e-9, "{p:?}");
+        assert!((p.wpm - 21.0 / 8.1 * 60.0).abs() < 1e-9);
+        assert_eq!(pace(&run("Too few words.", &said("Too few words."))), None);
     }
 }

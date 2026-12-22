@@ -35,6 +35,8 @@ export type Marker = {
   /// For a placeholder: how long the shot runs, flicks of timeline time.
   length: number | null;
 };
+/// How fast a script is spoken in its takes (see `align::Pace`).
+export type Pace = { wpm: number; words: number; seconds: number; sentences: number };
 export type CueKind = "performance" | "text" | "card" | "illustration" | "screen" | "pacing" | "asset";
 /// What an agent decided a script's cue is, found by the cue's text and
 /// which of the cues with that text it is.

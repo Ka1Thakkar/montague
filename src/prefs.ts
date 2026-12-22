@@ -52,4 +52,6 @@ const view = (raw: string | null): "read" | "markdown" => (raw === "read" ? "rea
 export const useVim = () => usePref("montague.script.vim", onOff(false), showOnOff);
 export const useWpm = () => usePref("montague.script.wpm", wpm, String);
 export const useScriptView = () => usePref("montague.script.view", view, (v) => v);
+/// Outline lengths from how fast the user speaks in their takes, once known.
+export const usePaceFromTakes = () => usePref("montague.script.paceFromTakes", onOff(true), showOnOff);
 export const useProxiesPref = () => usePref("montague.proxies", onOff(true), showOnOff);

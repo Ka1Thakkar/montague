@@ -5,7 +5,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { ACCENTS, THEMES, loadAccent, loadTheme, saveAccent, saveTheme, type Mode, type Theme } from "./theme";
-import { useProxiesPref, useScriptView, useVim, useWpm } from "./prefs";
+import { usePaceFromTakes, useProxiesPref, useScriptView, useVim, useWpm } from "./prefs";
 import { SpeechSettings, type Speech } from "./Speech";
 import { WpmInput } from "./ScriptPage";
 
@@ -161,6 +161,7 @@ function ScriptEditorSettings() {
   const [vim, setVim] = useVim();
   const [wpm, setWpm] = useWpm();
   const [view, setView] = useScriptView();
+  const [fromTakes, setFromTakes] = usePaceFromTakes();
   return (
     <>
       <h2>Script editor</h2>
@@ -173,8 +174,17 @@ function ScriptEditorSettings() {
       </div>
       <div className="setrow">
         <span>
+          Use my pace from takes
+          <div className="help">
+            Once enough of a script is recorded and transcribed, its outline lengths use how fast you speak in its takes.
+          </div>
+        </span>
+        <Switch on={fromTakes} onChange={setFromTakes} label="Use my pace from takes" />
+      </div>
+      <div className="setrow">
+        <span>
           Speaking speed
-          <div className="help">Words a minute, for how long each part of the outline runs when read aloud.</div>
+          <div className="help">Words a minute, for outline lengths before a script is recorded.</div>
         </span>
         <span className="wpm">
           <WpmInput wpm={wpm} onChange={setWpm} /> <span className="faint">wpm</span>
