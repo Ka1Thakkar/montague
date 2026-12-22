@@ -24,6 +24,15 @@ export type TrackKind = "video" | "audio";
 export type Track = { id: number; kind: TrackKind; name: string; clips: Clip[] };
 /// A script, as the Markdown it was written in.
 export type ScriptDoc = { id: number; name: string; source: string };
+/// A moment in a media file, such as where a script's cue falls. In the
+/// media's own time, so it shows wherever a clip plays that moment.
+export type Marker = {
+  id: number;
+  media: number;
+  at: number;
+  label: string;
+  cue: { script: number; number: number } | null;
+};
 export type Project = {
   version: number;
   settings: Settings;
@@ -31,6 +40,7 @@ export type Project = {
   media: Record<string, Media>;
   tracks: Track[];
   scripts: ScriptDoc[];
+  markers: Marker[];
 };
 export type Snapshot = {
   /// Counts snapshots sent; a lower number is an older state.
@@ -111,3 +121,15 @@ export type Parsed = {
   notes: Note[];
   warnings: { message: string; span: Span }[];
 };
+
+/// Where on the timeline (flicks) a marker shows: wherever a clip playing
+/// its media's sound shows that moment, or its picture when none plays the
+/// sound. Mirrors `Project::marker_times`.
+export function markerTimes(project: Project, marker: Marker): number[] {
+  const clips = project.tracks.flatMap((t) => t.clips).filter((c) => c.media === marker.media);
+  const heard = clips.some((c) => c.sound);
+  const times = clips
+    .filter((c) => (c.sound || !heard) && marker.at >= c.sourceIn && marker.at < c.sourceIn + c.duration)
+    .map((c) => c.start + (marker.at - c.sourceIn));
+  return [...new Set(times)].sort((a, b) => a - b);
+}

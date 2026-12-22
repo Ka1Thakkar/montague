@@ -659,13 +659,13 @@ fn placed_takes_follow_one_another_in_order_and_carry_on_without_a_cut() {
     s.edit(&Edit::Delete { clips: all, ripple: false }).unwrap();
 
     let c = s.open_changeset("First cut", "claude");
-    s.propose(c, "Line 1", Intent::Place { media: talk, ranges: vec![(12.0, 14.0), (15.0, 16.0)] }).unwrap();
+    s.propose(c, "Line 1", Intent::Place { media: talk, ranges: vec![(12.0, 14.0), (15.0, 16.0)], marks: vec![] }).unwrap();
     // Carries straight on from 16 s: no new clip, the last one grows.
-    s.propose(c, "Line 2", Intent::Place { media: talk, ranges: vec![(16.0, 18.0)] }).unwrap();
+    s.propose(c, "Line 2", Intent::Place { media: talk, ranges: vec![(16.0, 18.0)], marks: vec![] }).unwrap();
     // Sound alone goes on A1, after everything so far.
-    s.propose(c, "Line 3", Intent::Place { media: voice, ranges: vec![(1.0, 2.4)] }).unwrap();
+    s.propose(c, "Line 3", Intent::Place { media: voice, ranges: vec![(1.0, 2.4)], marks: vec![] }).unwrap();
     // And picture after that again.
-    s.propose(c, "Line 4", Intent::Place { media: talk, ranges: vec![(3.0, 4.0)] }).unwrap();
+    s.propose(c, "Line 4", Intent::Place { media: talk, ranges: vec![(3.0, 4.0)], marks: vec![] }).unwrap();
     s.apply_changeset(c, None).unwrap();
 
     let v = &track(s.project(), TrackKind::Video, 0).clips;
@@ -679,6 +679,6 @@ fn placed_takes_follow_one_another_in_order_and_carry_on_without_a_cut() {
 
     // A range beyond the media's end has nothing to place.
     let c = s.open_changeset("More", "claude");
-    let err = s.propose(c, "Off the end", Intent::Place { media: talk, ranges: vec![(40.0, 41.0)] });
+    let err = s.propose(c, "Off the end", Intent::Place { media: talk, ranges: vec![(40.0, 41.0)], marks: vec![] });
     assert!(matches!(err, Err(SessionError::Nothing(_))), "{err:?}");
 }

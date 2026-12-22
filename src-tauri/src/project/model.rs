@@ -52,6 +52,31 @@ id!(MediaId, "media-");
 id!(TrackId, "track-");
 id!(ClipId, "clip-");
 id!(ScriptId, "script-");
+id!(MarkerId, "marker-");
+
+/// A moment in a media file worth finding on the timeline, such as where a
+/// script's cue falls. Kept in the media's own time, so it moves with the
+/// clips that show that moment however the timeline is cut, and shows
+/// wherever one does.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Marker {
+    pub id: MarkerId,
+    pub media: MediaId,
+    pub at: Time,
+    pub label: String,
+    /// The script cue it stands for, if any.
+    #[serde(default)]
+    pub cue: Option<CueRef>,
+}
+
+/// A cue in a script: its number, counting from 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CueRef {
+    pub script: ScriptId,
+    pub number: usize,
+}
 
 /// A script, as the Markdown it was written in (see [`crate::script`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,11 +206,14 @@ pub struct Project {
     /// In the order the user sees them.
     #[serde(default)]
     pub scripts: Vec<ScriptDoc>,
+    /// In the order they were added.
+    #[serde(default)]
+    pub markers: Vec<Marker>,
 }
 
 impl Default for Project {
     fn default() -> Self {
-        Self { version: FORMAT_VERSION, settings: Settings::default(), media: BTreeMap::new(), tracks: Vec::new(), scripts: Vec::new() }
+        Self { version: FORMAT_VERSION, settings: Settings::default(), media: BTreeMap::new(), tracks: Vec::new(), scripts: Vec::new(), markers: Vec::new() }
     }
 }
 
@@ -209,6 +237,8 @@ pub enum Op {
     RemoveScript { id: ScriptId },
     /// Replaces the script with the same id: its name, its text, or both.
     SetScript { script: ScriptDoc },
+    AddMarker { marker: Marker },
+    RemoveMarker { id: MarkerId },
 }
 
 impl Op {
@@ -219,6 +249,7 @@ impl Op {
             Op::AddTrack { track, .. } => std::iter::once(track.id.0).chain(track.clips.iter().map(|c| c.id.0)).collect(),
             Op::AddClip { clip, .. } => vec![clip.id.0],
             Op::AddScript { script, .. } => vec![script.id.0],
+            Op::AddMarker { marker } => vec![marker.id.0],
             _ => Vec::new(),
         }
     }
@@ -241,6 +272,15 @@ impl Op {
             Op::AddScript { index, script } => Op::AddScript { index, script: ScriptDoc { id: ScriptId(f(script.id.0)), ..script } },
             Op::RemoveScript { id } => Op::RemoveScript { id: ScriptId(f(id.0)) },
             Op::SetScript { script } => Op::SetScript { script: ScriptDoc { id: ScriptId(f(script.id.0)), ..script } },
+            Op::AddMarker { marker } => Op::AddMarker {
+                marker: Marker {
+                    id: MarkerId(f(marker.id.0)),
+                    media: MediaId(f(marker.media.0)),
+                    cue: marker.cue.map(|c| CueRef { script: ScriptId(f(c.script.0)), ..c }),
+                    ..marker
+                },
+            },
+            Op::RemoveMarker { id } => Op::RemoveMarker { id: MarkerId(f(id.0)) },
         }
     }
 }
@@ -261,6 +301,8 @@ pub enum EditError {
     InvalidTrack(TrackId),
     UnknownScript(ScriptId),
     BadScriptIndex(usize),
+    UnknownMarker(MarkerId),
+    BadMarker(MarkerId),
 }
 
 impl fmt::Display for EditError {
@@ -280,6 +322,8 @@ impl fmt::Display for EditError {
             EditError::InvalidTrack(id) => write!(f, "{id} has invalid clips"),
             EditError::UnknownScript(id) => write!(f, "no script {id}"),
             EditError::BadScriptIndex(i) => write!(f, "no script position {i}"),
+            EditError::UnknownMarker(id) => write!(f, "no marker {id}"),
+            EditError::BadMarker(id) => write!(f, "{id} is outside its media"),
         }
     }
 }
@@ -334,6 +378,31 @@ impl Project {
         self.media.contains_key(&MediaId(id))
             || self.tracks.iter().any(|t| t.id.0 == id || t.clips.iter().any(|c| c.id.0 == id))
             || self.scripts.iter().any(|s| s.id.0 == id)
+            || self.markers.iter().any(|m| m.id.0 == id)
+    }
+
+    /// Where on the timeline `marker` shows: wherever a clip playing its
+    /// media's sound shows that moment, or its picture when none plays the
+    /// sound. Earliest first.
+    pub fn marker_times(&self, marker: &Marker) -> Vec<Time> {
+        let clips = || self.tracks.iter().flat_map(|t| &t.clips).filter(|c| c.media == marker.media);
+        let heard = clips().any(|c| c.sound);
+        let mut times: Vec<Time> = clips()
+            .filter(|c| c.sound || !heard)
+            .filter(|c| marker.at >= c.source_in && marker.at < c.source_in + c.duration)
+            .map(|c| c.start + (marker.at - c.source_in))
+            .collect();
+        times.sort();
+        times.dedup();
+        times
+    }
+
+    fn check_marker(&self, marker: &Marker) -> Result<(), EditError> {
+        let media = self.media.get(&marker.media).ok_or(EditError::UnknownMedia(marker.media))?;
+        if marker.at < Time::ZERO || marker.at > media.duration {
+            return Err(EditError::BadMarker(marker.id));
+        }
+        Ok(())
     }
 
     fn check_new_id(&self, id: u64) -> Result<(), EditError> {
@@ -379,7 +448,7 @@ impl Project {
                 Ok(Op::RemoveMedia { id })
             }
             Op::RemoveMedia { id } => {
-                if self.tracks.iter().any(|t| t.clips.iter().any(|c| c.media == id)) {
+                if self.tracks.iter().any(|t| t.clips.iter().any(|c| c.media == id)) || self.markers.iter().any(|m| m.media == id) {
                     return Err(EditError::MediaInUse(id));
                 }
                 let media = self.media.remove(&id).ok_or(EditError::UnknownMedia(id))?;
@@ -467,6 +536,18 @@ impl Project {
                 let old = std::mem::replace(&mut self.scripts[index], script);
                 Ok(Op::SetScript { script: old })
             }
+            Op::AddMarker { marker } => {
+                self.check_marker(&marker)?;
+                self.check_new_id(marker.id.0)?;
+                let id = marker.id;
+                self.markers.push(marker);
+                Ok(Op::RemoveMarker { id })
+            }
+            Op::RemoveMarker { id } => {
+                let index = self.markers.iter().position(|m| m.id == id).ok_or(EditError::UnknownMarker(id))?;
+                let marker = self.markers.remove(index);
+                Ok(Op::AddMarker { marker })
+            }
         }
     }
 
@@ -504,6 +585,10 @@ impl Project {
         }
         for script in &self.scripts {
             claim(script.id.0)?;
+        }
+        for marker in &self.markers {
+            claim(marker.id.0)?;
+            self.check_marker(marker)?;
         }
         for track in &self.tracks {
             claim(track.id.0)?;

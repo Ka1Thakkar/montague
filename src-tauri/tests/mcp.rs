@@ -374,6 +374,16 @@ async fn an_agent_lines_the_script_up_with_its_takes() {
     assert_eq!(shown.len(), 2, "{shown:?}");
     assert!(near(shown[0].0, 6.0) && near(shown[0].1, 1.8) && near(shown[0].2, 3.05), "{shown:?}");
     assert!(near(shown[1].0, 6.0 + 1.25) && near(shown[1].1, 3.3) && near(shown[1].2, 4.85), "{shown:?}");
+    // The cue after "Kavan." is marked where it was said (2.85 s into the
+    // file), and shows wherever a clip plays that moment: in the footage
+    // already there, and in the first placed take.
+    let markers = timeline["markers"].as_array().unwrap();
+    assert_eq!(markers.len(), 1, "{markers:?}");
+    assert_eq!(markers[0]["label"], "wave");
+    assert_eq!(markers[0]["cue"]["number"], 1);
+    assert!(near(markers[0]["at"].as_f64().unwrap(), 2.85));
+    let at: Vec<f64> = markers[0]["timeline"].as_array().unwrap().iter().map(|t| t.as_f64().unwrap()).collect();
+    assert!(at.len() == 2 && near(at[0], 2.85) && near(at[1], 6.0 + 1.05), "{at:?}");
 
     server.stop();
     transcripts.stop();

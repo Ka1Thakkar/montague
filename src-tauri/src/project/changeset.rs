@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use super::edit;
 use std::collections::HashMap;
 
-use super::model::{Clip, ClipId, EditError, MediaId, Op, Project, TrackKind};
+use super::model::{Clip, ClipId, CueRef, EditError, Marker, MarkerId, MediaId, Op, Project, TrackKind};
 use super::session::{Edit, SessionError, edit_ops, snap};
 use super::time::Time;
 
@@ -30,7 +30,23 @@ pub enum Intent {
     /// another at the end of the cut: picture on the first video track,
     /// sound alone on the first audio track. A stretch carrying straight on
     /// from the clip before it lengthens that clip instead of adding one.
-    Place { media: MediaId, ranges: Vec<(f64, f64)> },
+    /// `marks` are markers to add in the same media, such as the script's
+    /// cues in the take.
+    Place {
+        media: MediaId,
+        ranges: Vec<(f64, f64)>,
+        #[serde(default)]
+        marks: Vec<Mark>,
+    },
+}
+
+/// A marker to add, in its media's own seconds.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Mark {
+    pub at: f64,
+    pub label: String,
+    pub cue: Option<CueRef>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -137,7 +153,7 @@ pub(super) fn intent_ops(project: &Project, intent: &Intent, made: &[u64]) -> Re
             edit_ops(project, edit)?.1
         }
         Intent::CutSource { media, ranges } => cut_source(project, *media, ranges)?,
-        Intent::Place { media, ranges } => place(project, *media, ranges)?,
+        Intent::Place { media, ranges, marks } => place(project, *media, ranges, marks)?,
     };
     Ok(keep_ids(ops, made))
 }
@@ -161,7 +177,7 @@ fn keep_ids(ops: Vec<Op>, made: &[u64]) -> Vec<Op> {
     ops.into_iter().map(|op| op.map_ids(&|id| map.get(&id).copied().unwrap_or(id))).collect()
 }
 
-fn place(project: &Project, media: MediaId, ranges: &[(f64, f64)]) -> Result<Vec<Op>, SessionError> {
+fn place(project: &Project, media: MediaId, ranges: &[(f64, f64)], marks: &[Mark]) -> Result<Vec<Op>, SessionError> {
     let m = project.media.get(&media).ok_or(EditError::UnknownMedia(media))?;
     let rate = project.settings.rate;
     let first = |kind| project.tracks.iter().find(|t| t.kind == kind);
@@ -201,6 +217,17 @@ fn place(project: &Project, media: MediaId, ranges: &[(f64, f64)]) -> Result<Vec
                 Op::AddClip { track, clip }
             }
         };
+        scratch.apply(op.clone())?;
+        ops.push(op);
+    }
+    for mark in marks {
+        let at = Time::from_secs_f64(mark.at.max(0.0)).min(m.duration);
+        // Placing the same take again doesn't mark it twice.
+        let near = |t: Time| (t - at).0.abs() < rate.frame().0;
+        if scratch.markers.iter().any(|k| k.media == media && k.cue == mark.cue && k.label == mark.label && near(k.at)) {
+            continue;
+        }
+        let op = Op::AddMarker { marker: Marker { id: MarkerId(scratch.new_id()), media, at, label: mark.label.clone(), cue: mark.cue } };
         scratch.apply(op.clone())?;
         ops.push(op);
     }

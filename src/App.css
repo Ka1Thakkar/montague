@@ -865,6 +865,31 @@ input.timecode {
   pointer-events: none;
 }
 
+/* A marker on the ruler: a small tag, numbered for a script cue. */
+.tl-marker {
+  position: absolute;
+  bottom: 1px;
+  z-index: 1;
+  min-width: 11px;
+  height: 11px;
+  padding: 0 2px;
+  border: none;
+  border-radius: 2px 2px 2px 0;
+  background: var(--text-faint);
+  color: var(--panel);
+  font: 600 8.5px/11px var(--mono);
+  text-align: center;
+  cursor: pointer;
+}
+
+.tl-marker.cue {
+  background: var(--cue);
+}
+
+.tl-marker:hover {
+  filter: brightness(1.15);
+}
+
 .tl-mark {
   position: absolute;
   top: 0;

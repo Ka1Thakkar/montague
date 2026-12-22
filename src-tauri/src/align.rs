@@ -125,6 +125,20 @@ pub fn keep(take: &Take, heard: &[Heard], pause: f64) -> Vec<(f64, f64)> {
     out
 }
 
+/// When in a take of the sentence `range` a cue falls, in the media's own
+/// seconds: just after the word it follows (`after`), or for a cue that
+/// opens a section, just before the word it precedes (`before`). Words the
+/// take left out are passed over to the nearest said one. None when the cue
+/// belongs to another sentence.
+pub fn cue_time(take: &Take, range: &Range<usize>, after: Option<usize>, before: Option<usize>) -> Option<f64> {
+    let said = |i: usize| take.words.get(i - range.start).copied().flatten();
+    match (after, before) {
+        (Some(a), _) if range.contains(&a) => Some((range.start..=a).rev().find_map(said).map_or(take.start, |w| w.1)),
+        (None, Some(b)) if range.contains(&b) => Some((b..range.end).find_map(said).map_or(take.start, |w| w.0)),
+        _ => None,
+    }
+}
+
 /// The takes of one sentence (`wanted`, normalised) in one transcript.
 fn takes_in(media: u64, wanted: &[String], heard: &[Heard]) -> Vec<Take> {
     let spoken: Vec<usize> = (0..wanted.len()).filter(|&i| !wanted[i].is_empty()).collect();
@@ -425,5 +439,33 @@ mod tests {
         assert!((kept[1].0 - (heard[5].start - 0.2)).abs() < 1e-9);
         // The room after "here." stops where "Next" begins.
         assert!((kept[1].1 - heard[8].start).abs() < 1e-9, "{kept:?}");
+    }
+
+    #[test]
+    fn a_cue_falls_after_its_word_as_said() {
+        let script = "_{title}_ Hi, I'm Kavan. _{wave}_ This is the app.";
+        let parsed = parse(script);
+        let heard = said("Hi, I'm Kavan. This is app.");
+        let takes = run(script, &heard);
+        let s = sentences(&parsed.words);
+        let (title, wave) = (&parsed.cues[0], &parsed.cues[1]);
+        let first = &takes[0][0];
+        // Opening the section: just before "Hi,".
+        assert_eq!(cue_time(first, &s[0], title.after_word, title.before_word), Some(heard[0].start));
+        // After "Kavan.", in the first sentence, not the second.
+        assert_eq!(cue_time(first, &s[0], wave.after_word, wave.before_word), Some(heard[2].end));
+        assert_eq!(cue_time(&takes[1][0], &s[1], wave.after_word, wave.before_word), None);
+    }
+
+    #[test]
+    fn a_cue_after_a_word_left_out_falls_after_the_last_one_said() {
+        let script = "Open it and you land _{library}_ here.";
+        let parsed = parse(script);
+        let heard = said("Open it and you here.");
+        let takes = run(script, &heard);
+        let s = sentences(&parsed.words);
+        let cue = &parsed.cues[0];
+        // "land" wasn't said: after "you".
+        assert_eq!(cue_time(&takes[0][0], &s[0], cue.after_word, cue.before_word), Some(heard[3].end));
     }
 }

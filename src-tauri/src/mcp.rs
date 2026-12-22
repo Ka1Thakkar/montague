@@ -32,10 +32,10 @@ use tokio::net::TcpListener;
 
 use crate::index::{Index, stills};
 use crate::index::transcript::{Status as TranscriptStatus, Transcripts};
-use crate::project::changeset::Intent;
+use crate::project::changeset::{Intent, Mark};
 use crate::project::edit::Edge;
 use crate::project::session::{Edit, Session};
-use crate::project::{ClipId, MediaId, Project, TrackId, TrackKind};
+use crate::project::{ClipId, CueRef, MediaId, Project, TrackId, TrackKind};
 
 /// What a call to [`Desk::with_session`] changed, so the app can tell the UI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -471,6 +471,14 @@ fn describe(project: &Project) -> serde_json::Value {
             "duration": secs(m.duration),
             "hasVideo": m.has_video,
             "hasAudio": m.has_audio,
+        })).collect::<Vec<_>>(),
+        "markers": project.markers.iter().map(|m| json!({
+            "id": m.id.0,
+            "label": m.label,
+            "cue": m.cue.map(|c| json!({ "script": c.script.0, "number": c.number })),
+            "media": m.media.0,
+            "at": secs(m.at),
+            "timeline": project.marker_times(m).into_iter().map(secs).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
         "tracks": project.tracks.iter().map(|t| json!({
             "id": t.id.0,
@@ -921,7 +929,16 @@ impl Tools {
                 label.push_str(" · ");
                 label.push_str(why);
             }
-            placed.push((label, Intent::Place { media: MediaId(take.media), ranges }));
+            let marks = a
+                .script
+                .cues
+                .iter()
+                .filter_map(|c| {
+                    let at = crate::align::cue_time(take, range, c.after_word, c.before_word)?;
+                    Some(Mark { at, label: c.text.clone(), cue: Some(CueRef { script: a.doc.id, number: c.number }) })
+                })
+                .collect();
+            placed.push((label, Intent::Place { media: MediaId(take.media), ranges, marks }));
         }
         let caller = caller(&context);
         let mut results = Vec::new();

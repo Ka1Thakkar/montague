@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { baseName, Clip, type Edit, Project, secs, Track } from "./project";
+import { baseName, Clip, type Edit, markerTimes, Project, secs, Track } from "./project";
 
 /// Width of the track name column, px.
 const HEAD = 64;
@@ -367,6 +367,15 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
 
   const width = Math.max(duration * pps + 200, view.width - HEAD);
 
+  /// Each marker wherever it shows, in timeline seconds.
+  const markers = useMemo(
+    () =>
+      project.markers.flatMap((marker) =>
+        markerTimes(project, marker).map((t, i) => ({ key: `${marker.id}-${i}`, t: secs(t), marker })),
+      ),
+    [project],
+  );
+
   const ticks = useMemo(() => {
     const step = STEPS.find((s) => s * pps >= LABEL_GAP) ?? STEPS[STEPS.length - 1];
     const minor = step / 5;
@@ -450,6 +459,21 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
               <div key={t.toFixed(4)} className={`tl-tick${major ? " major" : ""}`} style={{ left: t * pps }}>
                 {major && <span>{rulerLabel(t, ticks.step)}</span>}
               </div>
+            ))}
+            {markers.map(({ key, t, marker }) => (
+              <button
+                key={key}
+                className={`tl-marker${marker.cue ? " cue" : ""}`}
+                style={{ left: t * pps }}
+                title={marker.cue ? `Cue ${marker.cue.number}: ${marker.label}` : marker.label}
+                aria-label={marker.cue ? `Cue ${marker.cue.number}: ${marker.label}` : marker.label}
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  onSeek(t);
+                }}
+              >
+                {marker.cue?.number}
+              </button>
             ))}
             <div className="tl-playhead-handle" style={{ left: time * pps }} />
           </div>
