@@ -346,6 +346,16 @@ impl<R: tauri::Runtime> Player<R> {
         }
     }
 
+    /// At the end of the timeline: shows its last frame, if catching up
+    /// with the clock skipped it.
+    fn show_last_frame(&mut self) {
+        let Some(video) = self.video.as_ref() else { return };
+        let (duration, frame) = (video.duration(), video.frame_duration());
+        if self.shown.is_some_and(|s| s + frame * 1.01 < duration) {
+            self.seek_to(duration - frame * 0.5, false);
+        }
+    }
+
     /// Redraws the paused frame from the original file, if it came from a
     /// proxy. Leaves the position as it is; a command arriving meanwhile
     /// cancels it.
@@ -448,6 +458,7 @@ impl<R: tauri::Runtime> Player<R> {
                         self.loop_due = Some(self.video.as_ref().map_or(0.0, TimelineVideo::duration));
                     }
                     Some(Ok(None)) | None => {
+                        self.show_last_frame();
                         self.stop();
                         continue;
                     }
@@ -861,5 +872,18 @@ mod tests {
         assert!(seen.windows(2).all(|w| w[1].0 >= w[0].0), "only forwards: {seen:?}");
         let &(end, playing, rate) = seen.last().unwrap();
         assert!(!playing && rate == 1.0 && end > 0.9, "stopped at the end: {seen:?}");
+    }
+
+    #[test]
+    fn falling_behind_near_the_end_still_ends_on_the_last_frame() {
+        let Some((mut player, seen)) = shuttle_player("late") else { return };
+        let (_tx, rx) = mpsc::channel();
+        player.handle(PlayerCmd::Shuttle(4.0), &rx);
+        // As if the machine stalled for longer than what's left takes.
+        player.anchor.0 -= Duration::from_secs(1);
+        drive(player, |_| std::thread::sleep(Duration::from_millis(500)));
+        let seen = seen.lock().unwrap().clone();
+        let &(end, playing, rate) = seen.last().unwrap();
+        assert!((end - 0.96).abs() < 1e-6 && !playing && rate == 1.0, "{seen:?}");
     }
 }
