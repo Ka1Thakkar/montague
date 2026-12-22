@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { Icon } from "./Icon";
 import type { Span } from "./review";
 import { passages } from "./transitions";
-import { baseName, Clip, clipName, type Cut, type Edit, filled, markerTimes, Project, secs, Track } from "./project";
+import { baseName, Clip, clipName, sourceOut, speedName, speedOf, type Cut, type Edit, filled, markerTimes, Project, secs, Track } from "./project";
 
 /// Width of the track name column, px.
 const HEAD = 116;
@@ -86,7 +86,7 @@ const ClipBlock = memo(function ClipBlock({
   onGrab: (e: React.PointerEvent, clip: Clip, track: number, part: Part) => void;
 }) {
   const isTitle = clip.title !== undefined;
-  const sound = kind === "video" && clip.sound && hasSound;
+  const sound = kind === "video" && clip.sound && hasSound && speedOf(clip) !== 0;
   const audible = kind === "audio" || sound;
   const grab = (part: Part) => (e: React.PointerEvent) => {
     e.stopPropagation();
@@ -99,12 +99,13 @@ const ClipBlock = memo(function ClipBlock({
       title={
         isTitle
           ? `${name}\n${length.toFixed(2)} s`
-          : `${name}\n${length.toFixed(2)} s from ${secs(clip.sourceIn).toFixed(2)} s${kind === "video" && !sound ? "\nno sound" : ""}`
+          : `${name}\n${length.toFixed(2)} s from ${secs(clip.sourceIn).toFixed(2)} s${speedName(clip) ? `, ${speedName(clip)}` : ""}${kind === "video" && !sound ? "\nno sound" : ""}`
       }
       onPointerDown={grab("body")}
     >
       <span className="tl-clip-name">
         {isTitle && <Icon name="text" />}
+        {speedName(clip) && <b className="tl-clip-speed">{speedName(clip)}</b>}
         {name}
       </span>
       {sound && <span className="tl-clip-sound" />}
@@ -370,9 +371,12 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
       const media = project.media[String(clip.media)];
       const prevEnd = index > 0 ? secs(track.clips[index - 1].start + track.clips[index - 1].duration) : 0;
       const nextStart = index + 1 < track.clips.length ? secs(track.clips[index + 1].start) : Infinity;
-      const still = media?.still || clip.title !== undefined;
-      const mediaEnd = still ? Infinity : !media ? end : start + secs(media.duration - clip.sourceIn);
-      const mediaStart = still ? 0 : start - secs(clip.sourceIn);
+      const speed = speedOf(clip);
+      const still = media?.still || clip.title !== undefined || speed === 0;
+      // How much more there is to show before and after what it plays.
+      const [before, after] = [secs(clip.sourceIn), media ? secs(media.duration - sourceOut(clip)) : 0].map((s) => s / Math.abs(speed));
+      const mediaEnd = still ? Infinity : end + (speed < 0 ? before : after);
+      const mediaStart = still ? 0 : start - (speed < 0 ? after : before);
 
       const [x0, y0] = [e.clientX, e.clientY];
       const pointer = e.pointerId;
@@ -579,7 +583,7 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
                 .filter((c) => c.track === track.id)
                 .map((c) => {
                   const media = project.media[String(c.media)];
-                  const what = `Bring back ${secs(c.to - c.from).toFixed(1)} s cut from ${media ? baseName(media.path) : "the footage"}`;
+                  const what = `Bring back ${secs((c.to - c.from) / (c.speed / 1000)).toFixed(1)} s cut from ${media ? baseName(media.path) : "the footage"}`;
                   return (
                     <button
                       key={`cut-${c.at}`}

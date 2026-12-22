@@ -15,7 +15,7 @@ use super::decode::{self, Error};
 use super::frames::{FrameSource, Prepared, ready_bytes};
 use super::titles::{self, Drawn};
 use super::{Effect, Layer, Picture, VideoFrame};
-use crate::project::{Clip, ClipId, Direction, MediaId, Passage, Placement, Project, Rate, Time, Title, TrackKind, TransitionKind};
+use crate::project::{Clip, ClipId, Direction, MediaId, Passage, Placement, Project, Rate, Speed, Time, Title, TrackKind, TransitionKind};
 
 /// Media files kept open at once, unless more are on screen together. Each
 /// holds a decoder and a frame cache.
@@ -354,7 +354,9 @@ impl TimelineVideo {
     /// Where in its media `clip` is at `t`, seconds. A transition can want
     /// more of it than there is: then it waits on the first or last frame.
     fn source_time(&self, clip: &Clip, t: Time) -> f64 {
-        let at = clip.source_in + (t - clip.start);
+        // Backwards, the frame ending where this one would start.
+        let at = if clip.speed.reversed() { clip.media_at(t + self.rate.frame()) } else { clip.media_at(t) };
+        let at = if clip.speed.reversed() && t < clip.end() { at.max(clip.source_in) } else { at };
         let inside = clip.start <= t && t < clip.end();
         match self.project.media.get(&clip.media) {
             Some(media) if !inside => at.min(media.duration - self.rate.frame()).max(Time::ZERO).as_secs_f64(),
@@ -504,7 +506,7 @@ impl TimelineVideo {
                 self.still_frame(clip, index, &clips)?
             } else {
                 match was {
-                    Some(playing) if playback => self.play_on(clip, t, playing, &on_screen)?,
+                    Some(playing) if playback && !clip.speed.reversed() => self.play_on(clip, t, playing, &on_screen)?,
                     _ => match self.start(clip, index, playback, &on_screen, cancelled)? {
                         Some(got) => got,
                         None => continue,
@@ -542,7 +544,8 @@ impl TimelineVideo {
                 // nominal-duration drop could skip the frame covering
                 // `source_time`. The loop keeps the last frame at or
                 // before it, converting a few extra when behind.
-                playing.ahead = source.next(None)?;
+                // Sped up, most would only be skipped.
+                playing.ahead = source.next((clip.speed.0 > Speed::NORMAL.0).then_some(source_time))?;
                 playing.ended = playing.ahead.is_none();
             }
             match playing.ahead.take() {

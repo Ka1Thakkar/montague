@@ -5,7 +5,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ask, open, save } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
-import { duration as projectDuration, fps as rateFps, projectName, secs, Snapshot, type Copied, type Edit, type Project, type ScriptDoc, type TitleStyle } from "./project";
+import { duration as projectDuration, FLICKS_PER_SECOND, fps as rateFps, projectName, secs, Snapshot, type Copied, type Edit, type Project, type ScriptDoc, type TitleStyle } from "./project";
 import { Timeline } from "./Timeline";
 import { ReviewBar } from "./ReviewBar";
 import { SHOW_PROPOSAL, sameMoment, useReview, type Focus } from "./review";
@@ -22,6 +22,7 @@ import { SoundMenu } from "./SoundMenu";
 import { PictureMenu } from "./PictureMenu";
 import { Placer } from "./Placer";
 import { TitleMenu } from "./TitleMenu";
+import { SpeedMenu } from "./SpeedMenu";
 import { TransitionMenu, type ClipEdge } from "./TransitionMenu";
 import { shapeOf, sizeIn, usePlacing, useTitleSize } from "./placement";
 import { ScriptPage } from "./ScriptPage";
@@ -52,7 +53,7 @@ const PAGE_KEY = "montague.page";
 type Page = "script" | "edit";
 /// Menu actions that act on the timeline; on the Script page they'd change
 /// something out of sight, so they wait for the Edit page.
-const TIMELINE_ACTIONS = new Set(["import_on_top", "add_title", "split", "delete", "ripple_delete", "detach_sound", "paste_insert", "duplicate", "mark_in", "mark_out", "clear_marks", "go_in", "go_out", "toggle_loop", "toggle_safe_areas"]);
+const TIMELINE_ACTIONS = new Set(["import_on_top", "add_title", "split", "delete", "ripple_delete", "detach_sound", "freeze", "paste_insert", "duplicate", "mark_in", "mark_out", "clear_marks", "go_in", "go_out", "toggle_loop", "toggle_safe_areas"]);
 
 const DOCKS_KEY = "montague.docks";
 /// Whether the agent dock is open, for each page. Folded, it's a rail that
@@ -538,6 +539,14 @@ function App() {
     adding.current = null;
     setSelection(new Set(added));
   }, [project]);
+  /// Holds the frame at the playhead: the selected clip's when it is there.
+  const freeze = () => {
+    const { snapshot: s, position: p, selection: ids } = latest.current;
+    const at = Math.round(p.time * FLICKS_PER_SECOND);
+    const clip = s?.project.tracks.filter((t) => t.kind === "video").flatMap((t) => t.clips).find((c) => ids.has(c.id) && c.start <= at && at < c.start + c.duration);
+    const moves = clip && !clip.title && clip.speed !== 0 && !s!.project.media[String(clip.media)]?.still;
+    edit({ kind: "freeze", at: p.time, clip: moves ? clip.id : null });
+  };
   const detachSound = () => edit({ kind: "detachSound", clips: selected() });
   // While the script editor has focus, Undo and Redo are its own: finer
   // steps than the project's, and they never touch the timeline.
@@ -590,6 +599,7 @@ function App() {
     delete: () => remove(false),
     ripple_delete: () => remove(true),
     detach_sound: detachSound,
+    freeze,
     copy,
     cut,
     paste: () => paste(false),
@@ -833,6 +843,7 @@ function App() {
   );
   const { tried, attempt, place } = usePlacing(project, fail);
   const selectedClips = useMemo(() => (project?.tracks ?? []).flatMap((t) => (t.locked ? [] : t.clips.filter((c) => selection.has(c.id)))), [project, selection]);
+  const withSpeed = useMemo(() => selectedClips.filter((c) => !c.title && c.speed !== 0 && !project!.media[String(c.media)]?.still), [selectedClips, project]);
   /// Which end of them the transition panel is about.
   const [edge, setEdge] = useState<ClipEdge>("start");
   const showTransition = useCallback((clip: number, at: ClipEdge) => {
@@ -1087,6 +1098,7 @@ function App() {
                       onPlace={(change, reset) => place(withPicture.map((c) => c.id), change, reset)}
                     />
                   )}
+                  <SpeedMenu clips={proposedShown ? [] : withSpeed} disabled={!project || proposedShown} onEdit={edit} onFreeze={freeze} />
                   <TransitionMenu project={project} clips={proposedShown ? [] : selectedClips} edge={edge} onEdge={setEdge} onEdit={edit} />
                   <TitleMenu clips={proposedShown ? [] : selectedTitles} disabled={!project || proposedShown} onAdd={addTitle} onEdit={edit} />
                   <span className="divider" />

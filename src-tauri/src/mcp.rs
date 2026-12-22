@@ -664,6 +664,34 @@ pub struct SetTransition {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SetSpeed {
+    clips: Vec<u64>,
+    /// Times normal speed, from 0.1 to 10: 2 is twice as fast. Stays as it
+    /// is when not given.
+    speed: Option<f64>,
+    /// Whether to play backwards.
+    reverse: Option<bool>,
+    /// Leave what follows where it is, instead of moving it along as the
+    /// clips get longer or shorter. A clip that would get longer then stops
+    /// where the next one starts.
+    #[serde(default)]
+    keep_the_rest: bool,
+    label: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct FreezeFrame {
+    /// Timeline seconds of the frame to hold.
+    at: f64,
+    /// How many seconds to hold it; 2 when not given.
+    length: Option<f64>,
+    /// Whose frame; the topmost video there when not given.
+    clip: Option<u64>,
+    label: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct SetTrack {
     track: u64,
     name: Option<String>,
@@ -886,7 +914,8 @@ fn describe(project: &Project) -> serde_json::Value {
                 "start": secs(c.start),
                 "end": secs(c.end()),
                 "sourceIn": secs(c.source_in),
-                "sourceOut": secs(c.source_in + c.duration),
+                "sourceOut": secs(c.source_out()),
+                "speed": c.speed.factor(),
                 "sound": c.sound,
                 "volume": c.level.gain,
                 "fadeIn": secs(c.level.fade_in),
@@ -1034,7 +1063,7 @@ impl Tools {
 
 #[tool_router]
 impl Tools {
-    #[tool(description = "The timeline as it would be with your proposed changes applied: settings, media files (ids, names, durations) and tracks with their clips. Times are seconds; a clip shows its media from sourceIn to sourceOut, placed from start to end on the timeline. Also lists your open changeset.")]
+    #[tool(description = "The timeline as it would be with your proposed changes applied: settings, media files (ids, names, durations) and tracks with their clips. Times are seconds; a clip shows its media from sourceIn to sourceOut, placed from start to end on the timeline, at speed times normal (negative plays from sourceOut back to sourceIn). Also lists your open changeset.")]
     fn get_timeline(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>) -> Result<CallToolResult, ErrorData> {
         let caller = caller(&context);
         let mut result = None;
@@ -1664,6 +1693,17 @@ impl Tools {
         let clips = p.clips.into_iter().map(ClipId).collect();
         let transition = kind.map(|kind| NewTransition { kind, length: p.length, direction, color });
         self.propose_edit(&context, p.label, "Change a transition", Edit::SetTransition { clips, edge, transition })
+    }
+
+    #[tool(description = "Propose playing clips faster, slower or backwards, voices at their own pitch. The same part of the media plays, so the clips get shorter or longer, and what follows moves along on every track. Name a clip's detached sound with it, so both change together. A speed of 0 in get_timeline is a freeze frame, which has none to change.")]
+    fn set_speed(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<SetSpeed>) -> Result<CallToolResult, ErrorData> {
+        let clips = p.clips.into_iter().map(ClipId).collect();
+        self.propose_edit(&context, p.label, "Change speed", Edit::SetSpeed { clips, speed: p.speed, reverse: p.reverse, ripple: !p.keep_the_rest })
+    }
+
+    #[tool(description = "Propose holding one frame of a video on screen for a while, silently, before it plays on. Everything after moves along; music playing across it goes on.")]
+    fn freeze_frame(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<FreezeFrame>) -> Result<CallToolResult, ErrorData> {
+        self.propose_edit(&context, p.label, "Freeze frame", Edit::Freeze { at: p.at, length: p.length, clip: p.clip.map(ClipId) })
     }
 
     #[tool(description = "Propose renaming a track, muting its sound or hiding its picture. Only the user locks and unlocks tracks; what is on a locked track can't be changed.")]

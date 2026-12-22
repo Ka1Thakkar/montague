@@ -4,7 +4,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emit } from "@tauri-apps/api/event";
-import { duration, FLICKS_PER_SECOND, secs, type Changeset, type Clip, type Project } from "./project";
+import { duration, FLICKS_PER_SECOND, secs, shownAt, sourceOut, speedOf, type Changeset, type Clip, type Project } from "./project";
 
 /// A stretch of a track (timeline seconds) that only one side has.
 export type Span = { track: number; start: number; end: number };
@@ -21,9 +21,15 @@ export const showProposal = (focus: Focus) => emit(SHOW_PROPOSAL, focus);
 /// which have none, the same title. A split gives the later part an id of
 /// its own, starting further into the same words.
 function sameSource(a: Clip, b: Clip): boolean {
+  const held = (c: Clip) => speedOf(c) === 0;
+  if (held(a) || held(b)) return held(a) && held(b) && a.media === b.media && a.sourceIn === b.sourceIn;
   if (!a.title || !b.title) return a.media === b.media;
   return a.id === b.id || (a.sourceIn !== b.sourceIn && JSON.stringify(a.title) === JSON.stringify(b.title));
 }
+
+/// The part of its media a clip plays. A freeze frame plays none, so all of
+/// it counts.
+const played = (c: Clip): [number, number] => (speedOf(c) === 0 ? [0, c.duration] : [c.sourceIn, sourceOut(c)]);
 
 /// The parts of `a`'s clips whose media `b` doesn't have on the same track.
 export function onlyIn(a: Project, b: Project): Span[] {
@@ -31,23 +37,28 @@ export function onlyIn(a: Project, b: Project): Span[] {
   for (const track of a.tracks) {
     const others = b.tracks.find((t) => t.id === track.id)?.clips ?? [];
     for (const clip of track.clips) {
-      const end = clip.sourceIn + clip.duration;
+      const [start, end] = played(clip);
       const add = (from: number, to: number) => {
-        const at = (t: number) => secs(clip.start + t - clip.sourceIn);
+        const at = (t: number) => secs(speedOf(clip) === 0 ? clip.start + t : shownAt(clip, t));
+        const [first, until] = [at(from), at(to)].sort((x, y) => x - y);
         const last = out[out.length - 1];
         // Stretches that touch read as one.
-        if (last && last.track === track.id && Math.abs(last.end - at(from)) < 1e-6) last.end = at(to);
-        else out.push({ track: track.id, start: at(from), end: at(to) });
+        if (last && last.track === track.id && Math.abs(last.end - first) < 1e-6) last.end = until;
+        else out.push({ track: track.id, start: first, end: until });
       };
-      let from = clip.sourceIn;
+      let from = start;
       const shared = others
-        .filter((c) => sameSource(c, clip) && c.sourceIn < end && c.sourceIn + c.duration > clip.sourceIn)
-        .sort((x, y) => x.sourceIn - y.sourceIn);
-      for (const c of shared) {
-        if (c.sourceIn > from) add(from, c.sourceIn);
-        from = Math.max(from, c.sourceIn + c.duration);
+        .filter((c) => sameSource(c, clip))
+        .map(played)
+        .filter(([a, b]) => a < end && b > start)
+        .sort((x, y) => x[0] - y[0]);
+      // Speeds can round to a hair apart.
+      const hair = 4;
+      for (const [a, b] of shared) {
+        if (a > from + hair) add(from, a);
+        from = Math.max(from, b);
       }
-      if (from < end) add(from, end);
+      if (from + hair < end) add(from, end);
     }
   }
   return out;
@@ -72,7 +83,7 @@ export type Review = {
   withEarlier: boolean;
 };
 
-const layout = (p: Project) => JSON.stringify(p.tracks.map((t) => [t.id, t.clips.map((c) => [c.title ? c.id : c.media, c.start, c.sourceIn, c.duration, c.sound])]));
+const layout = (p: Project) => JSON.stringify(p.tracks.map((t) => [t.id, t.clips.map((c) => [c.title ? c.id : c.media, c.start, c.sourceIn, c.duration, c.speed, c.sound])]));
 
 /// How many clips in both look or sound different.
 function adjustments(a: Project, b: Project) {
@@ -93,10 +104,13 @@ export function sameMoment(from: Project, to: Project, t: number): number {
   const clip = under.find((c) => c.sound) ?? under[0];
   const fallback = Math.min(t, duration(to));
   if (!clip) return fallback;
-  const moment = clip.sourceIn + at - clip.start;
+  const into = (at - clip.start) * Math.abs(speedOf(clip));
+  const moment = speedOf(clip) < 0 ? sourceOut(clip) - into : clip.sourceIn + into;
   const same = clipsOf(to).filter((c) => sameSource(c, clip));
+  // A freeze frame is one moment for as long as it lasts.
+  const held = speedOf(clip) === 0 ? same.map((c) => c.start + Math.min(at - clip.start, c.duration)) : [];
   const last = playing.length ? 0 : 1;
-  const holds = same.filter((c) => c.sourceIn <= moment && moment < c.sourceIn + c.duration + last).map((c) => c.start + moment - c.sourceIn);
+  const holds = held.length ? held : same.filter((c) => c.sourceIn <= moment && moment < sourceOut(c) + last).map((c) => shownAt(c, moment));
   if (holds.length) return secs(holds.reduce((best, x) => (Math.abs(x - at) < Math.abs(best - at) ? x : best)));
   const later = same.filter((c) => c.sourceIn > moment).sort((a, b) => a.sourceIn - b.sourceIn)[0];
   return later ? secs(later.start) : fallback;

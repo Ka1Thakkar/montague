@@ -10,12 +10,14 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use super::speed::Speed;
 use super::time::{Rate, Time};
 use super::title::Title;
 use super::transition::Transition;
 
-/// 2 added scripts, 3 titles, whose clips have no media, and 4 transitions.
-pub const FORMAT_VERSION: u32 = 4;
+/// 2 added scripts, 3 titles, whose clips have no media, 4 transitions, and
+/// 5 speeds.
+pub const FORMAT_VERSION: u32 = 5;
 
 /// Ids fit in 53 bits so they survive a round trip through JavaScript
 /// numbers in the UI.
@@ -229,9 +231,13 @@ pub struct Clip {
     pub media: MediaId,
     /// Where the clip starts on the timeline.
     pub start: Time,
-    /// Where it starts in the media.
+    /// Where the part of the media it plays starts, in the media.
     pub source_in: Time,
+    /// How long it is on the timeline.
     pub duration: Time,
+    /// How fast it plays, and which way.
+    #[serde(default, skip_serializing_if = "Speed::is_normal")]
+    pub speed: Speed,
     /// Whether the clip plays its media's own sound. Picture and sound travel
     /// together, so cuts keep them in sync; detaching the sound moves it to a
     /// clip of its own on an audio track and sets this to false. Always true
@@ -380,7 +386,7 @@ impl Clip {
 
     /// The media time shown at timeline time `t`, if the clip covers it.
     pub fn source_at(&self, t: Time) -> Option<Time> {
-        (self.start <= t && t < self.end()).then(|| self.source_in + (t - self.start))
+        (self.start <= t && t < self.end()).then(|| self.media_at(t))
     }
 }
 
@@ -610,6 +616,12 @@ impl Project {
         clip.title.is_some() || self.media.get(&clip.media).is_some_and(|m| m.still)
     }
 
+    /// Whether `clip`'s media has sound to play at its speed, whether or not
+    /// the clip plays it.
+    pub fn has_sound(&self, clip: &Clip) -> bool {
+        !clip.speed.frozen() && self.media.get(&clip.media).is_some_and(|m| m.has_audio)
+    }
+
     /// Length of the timeline: the end of the last clip on any track.
     pub fn duration(&self) -> Time {
         self.tracks.iter().map(Track::end).max().unwrap_or(Time::ZERO)
@@ -635,8 +647,7 @@ impl Project {
         let heard = clips().any(|c| c.sound);
         let mut times: Vec<Time> = clips()
             .filter(|c| c.sound || !heard)
-            .filter(|c| marker.at >= c.source_in && marker.at < c.source_in + c.duration)
-            .map(|c| c.start + (marker.at - c.source_in))
+            .filter_map(|c| c.shows_at(marker.at))
             .collect();
         times.sort();
         times.dedup();
@@ -703,13 +714,15 @@ impl Project {
         };
         // Checked, so absurd values from a file or an agent are rejected
         // rather than overflowing. Clips that pass can use plain arithmetic.
-        let source_end = clip.source_in.checked_add(clip.duration);
+        let source_end = clip.speed.checked_media(clip.duration).and_then(|m| clip.source_in.checked_add(m));
         let end = clip.start.checked_add(clip.duration);
         if clip.duration <= Time::ZERO
             || clip.source_in < Time::ZERO
             || clip.start < Time::ZERO
             || end.is_none()
             || source_end.is_none_or(|e| media_end.is_some_and(|end| e > end))
+            || !clip.speed.valid()
+            || (media_end.is_none() && !clip.speed.is_normal())
             || !clip.level.valid()
             || !clip.placement.valid()
             || [clip.enter, clip.exit].iter().flatten().any(|t| !t.valid())
@@ -720,7 +733,7 @@ impl Project {
             TrackKind::Video => has_video,
             TrackKind::Audio => has_audio,
         };
-        if !plays || (kind == TrackKind::Audio && !clip.sound) {
+        if !plays || (kind == TrackKind::Audio && (!clip.sound || clip.speed.frozen())) {
             return Err(EditError::WrongTrackKind { clip: clip.id, track });
         }
         Ok(())
@@ -1011,7 +1024,7 @@ mod tests {
     }
 
     fn clip(id: u64, media: MediaId, start: i64, source_in: i64, duration: i64) -> Clip {
-        Clip { id: ClipId(id), media, start: Time(start), source_in: Time(source_in), duration: Time(duration), sound: true, level: Default::default(), placement: Default::default(), title: None, enter: None, exit: None }
+        Clip { id: ClipId(id), media, start: Time(start), source_in: Time(source_in), duration: Time(duration), sound: true, level: Default::default(), placement: Default::default(), title: None, enter: None, exit: None, speed: Default::default() }
     }
 
     #[test]

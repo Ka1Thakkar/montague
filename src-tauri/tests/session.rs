@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use montague_lib::project::edit::Edge;
 use montague_lib::project::session::{Copied, CropChange, Edit, NewTransition, PlacementChange, Probe, Session, SessionError, project_dir};
-use montague_lib::project::{Clip, ClipId, EditError, MediaId, Placement, Project, Rate, Time, Title, TitleChange, TitleStyle, TrackKind, TransitionKind};
+use montague_lib::project::{Clip, ClipId, EditError, MediaId, Placement, Project, Rate, Speed, Time, Title, TitleChange, TitleStyle, TrackKind, TransitionKind};
 
 fn video(name: &str, secs: f64) -> Probe {
     Probe {
@@ -1261,4 +1261,126 @@ fn bringing_back_part_of_a_cut_keeps_its_transition() {
     s.edit(&Edit::Restore { media, from: 4.0, to: 5.0, at: None }).unwrap();
     let clips = &s.project().tracks[0].clips;
     assert_eq!((clips.len(), clips[0].enter, clips[0].exit), (1, None, None));
+}
+
+/// Start, end, and the media from and to, of the clips on a track.
+fn plays(s: &Session, kind: TrackKind, n: usize) -> Vec<(f64, f64, f64, f64)> {
+    let r = |t: Time| (t.as_secs_f64() * 1000.0).round() / 1000.0;
+    track(s.project(), kind, n).clips.iter().map(|c| (r(c.start), r(c.end()), r(c.source_in), r(c.source_out()))).collect()
+}
+
+fn speed(s: &mut Session, clips: &[ClipId], speed: Option<f64>, reverse: Option<bool>, ripple: bool) -> Result<(), SessionError> {
+    s.edit(&Edit::SetSpeed { clips: clips.to_vec(), speed, reverse, ripple })
+}
+
+#[test]
+fn changing_speed_plays_the_same_part_and_moves_the_rest() {
+    let (mut s, ids) = pushed(); // 0–4 of the talk, then 6–10.
+    speed(&mut s, &ids[..1], Some(2.0), None, true).unwrap();
+    assert_eq!(plays(&s, TrackKind::Video, 0), [(0.0, 2.0, 0.0, 4.0), (2.0, 6.0, 6.0, 10.0)]);
+    speed(&mut s, &ids[..1], Some(0.5), None, true).unwrap();
+    assert_eq!(plays(&s, TrackKind::Video, 0), [(0.0, 8.0, 0.0, 4.0), (8.0, 12.0, 6.0, 10.0)]);
+    s.undo();
+    // Backwards is as long.
+    speed(&mut s, &ids[..1], None, Some(true), true).unwrap();
+    assert_eq!(plays(&s, TrackKind::Video, 0), [(0.0, 2.0, 0.0, 4.0), (2.0, 6.0, 6.0, 10.0)]);
+    assert_eq!(track(s.project(), TrackKind::Video, 0).clips[0].speed, Speed(-2000));
+    s.undo();
+    // With the rest left alone, it stops at the next one, backwards from
+    // where it ended.
+    speed(&mut s, &ids[..1], Some(1.0), Some(true), false).unwrap();
+    assert_eq!(plays(&s, TrackKind::Video, 0), [(0.0, 2.0, 2.0, 4.0), (2.0, 6.0, 6.0, 10.0)]);
+    assert!(speed(&mut s, &ids, Some(f64::NAN), None, true).is_err() && speed(&mut s, &ids, Some(0.0), None, true).is_err());
+}
+
+#[test]
+fn picture_and_detached_sound_change_speed_together() {
+    let (mut s, ids) = pushed();
+    s.edit(&Edit::DetachSound { clips: ids.clone() }).unwrap();
+    let all: Vec<ClipId> = s.project().tracks.iter().flat_map(|t| &t.clips).map(|c| c.id).collect();
+    speed(&mut s, &all, Some(2.0), None, true).unwrap();
+    let expected = [(0.0, 2.0, 0.0, 4.0), (2.0, 4.0, 6.0, 10.0)];
+    assert_eq!(plays(&s, TrackKind::Video, 0), expected);
+    assert_eq!(plays(&s, TrackKind::Audio, 0), expected);
+}
+
+#[test]
+fn a_cut_can_be_brought_back_after_changing_speed() {
+    let (mut s, ids) = pushed();
+    speed(&mut s, &ids, Some(2.0), None, true).unwrap();
+    let media = media_id(s.project(), "talk");
+    s.edit(&Edit::Restore { media, from: 5.0, to: 6.0, at: None }).unwrap();
+    // Whole frames of it, up to the clip after.
+    assert_eq!(plays(&s, TrackKind::Video, 0), [(0.0, 2.0, 0.0, 4.0), (2.0, 4.48, 5.04, 10.0)]);
+    s.undo().unwrap();
+    s.edit(&Edit::Restore { media, from: 5.2, to: 6.0, at: None }).unwrap();
+    assert_eq!(plays(&s, TrackKind::Video, 0), [(0.0, 2.0, 0.0, 4.0), (2.0, 4.4, 5.2, 10.0)]);
+    s.edit(&Edit::Restore { media, from: 4.0, to: 5.2, at: None }).unwrap();
+    assert_eq!(plays(&s, TrackKind::Video, 0), [(0.0, 5.0, 0.0, 10.0)]);
+}
+
+#[test]
+fn agents_cut_the_right_words_at_any_speed() {
+    let (mut s, ids) = pushed();
+    speed(&mut s, &ids[..1], Some(2.0), Some(true), true).unwrap();
+    let media = media_id(s.project(), "talk");
+    let c = s.open_changeset("Cut", "agent");
+    // Backwards at 2×, 0.8–2 s of the talk is on screen from 1 to 1.6 s.
+    s.propose(c, "Cut", montague_lib::project::changeset::Intent::CutSource { media, ranges: vec![(0.8, 2.0)] }).unwrap();
+    s.apply_changeset(c, None).unwrap();
+    assert_eq!(plays(&s, TrackKind::Video, 0), [(0.0, 1.0, 2.0, 4.0), (1.0, 1.4, 0.0, 0.8), (1.4, 5.4, 6.0, 10.0)]);
+}
+
+#[test]
+fn a_freeze_frame_holds_while_music_plays_on() {
+    let (mut s, _) = pushed();
+    s.import(&[music("song", 20.0)]).unwrap();
+    s.edit(&Edit::Freeze { at: 1.0, length: Some(3.0), clip: None }).unwrap();
+    assert_eq!(plays(&s, TrackKind::Video, 0), [(0.0, 1.0, 0.0, 1.0), (1.0, 4.0, 1.0, 1.0), (4.0, 7.0, 1.0, 4.0), (7.0, 11.0, 6.0, 10.0)]);
+    assert_eq!(plays(&s, TrackKind::Audio, 0).len(), 1, "the music isn't split");
+    let held = track(s.project(), TrackKind::Video, 0).clips[1].clone();
+    assert!(held.speed.frozen() && !held.sound);
+    // It can be any length, and has no speed or second freeze of its own.
+    s.edit(&Edit::Trim { clip: held.id, edge: Edge::End, to: 2.0 }).unwrap();
+    assert!(speed(&mut s, &[held.id], Some(2.0), None, true).is_err());
+    assert!(s.edit(&Edit::Freeze { at: 1.5, length: None, clip: None }).is_err());
+}
+
+#[test]
+fn picture_and_sound_cut_at_different_moments_change_speed_together() {
+    // Picture 0–4, 4–10 and sound 0–6, 6–10, then more of both.
+    let build = || {
+        let mut s = Session::default();
+        s.import(&[video("talk", 10.0)]).unwrap();
+        let first = track(s.project(), TrackKind::Video, 0).clips[0].id;
+        s.edit(&Edit::DetachSound { clips: vec![first] }).unwrap();
+        s.import(&[video("more", 4.0)]).unwrap();
+        let sound = track(s.project(), TrackKind::Audio, 0).clips[0].id;
+        s.edit(&Edit::Split { at: 4.0, clips: vec![first] }).unwrap();
+        s.edit(&Edit::Split { at: 6.0, clips: vec![sound] }).unwrap();
+        let talk = media_id(s.project(), "talk");
+        let ids: Vec<ClipId> = s.project().tracks.iter().flat_map(|t| &t.clips).filter(|c| c.media == talk).map(|c| c.id).collect();
+        assert_eq!(ids.len(), 4);
+        (s, ids)
+    };
+    let spans = |s: &Session, kind| plays(s, kind, 0).iter().map(|p| (p.0, p.1)).collect::<Vec<_>>();
+    for (times, by) in [(2.0, 0.5), (0.5, 2.0)] {
+        let (mut s, ids) = build();
+        let before = s.project().clone();
+        speed(&mut s, &ids, Some(times), None, true).unwrap();
+        s.project().validate().unwrap();
+        assert_eq!(spans(&s, TrackKind::Video), [(0.0, 4.0 * by), (4.0 * by, 10.0 * by), (10.0 * by, 10.0 * by + 4.0)], "{times}");
+        assert_eq!(spans(&s, TrackKind::Audio), [(0.0, 6.0 * by), (6.0 * by, 10.0 * by)], "{times}");
+        s.undo().unwrap();
+        assert_eq!(s.project().tracks, before.tracks);
+    }
+}
+
+#[test]
+fn a_clip_too_short_for_a_speed_is_refused() {
+    let (mut s, ids) = pushed();
+    s.edit(&Edit::Trim { clip: ids[0], edge: Edge::End, to: 0.08 }).unwrap();
+    for ripple in [true, false] {
+        assert!(speed(&mut s, &ids[..1], Some(10.0), None, ripple).is_err());
+    }
 }

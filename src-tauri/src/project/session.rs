@@ -15,6 +15,7 @@ use super::changeset::{Changeset, Intent, Proposal, intent_ops};
 use super::edit;
 use super::model::{Clip, ClipId, Crop, EditError, History, Level, MediaId, Placement, Op, Project, ScriptDoc, ScriptId, Settings, Track, TrackId, TrackKind, Transaction};
 use super::store::{self, StoreError};
+use super::speed::Speed;
 use super::time::{Rate, Time};
 use super::title::{Color, TitleChange, TitleStyle};
 use super::transition::{Direction, Transition, TransitionKind};
@@ -29,6 +30,9 @@ const TITLE_SECS: f64 = 4.0;
 
 /// How long a new transition takes, seconds.
 const TRANSITION_SECS: f64 = 0.5;
+
+/// How long a new freeze frame holds, seconds.
+const FREEZE_SECS: f64 = 2.0;
 
 /// What import needs to know about a file, read by the caller.
 #[derive(Clone, Debug)]
@@ -130,6 +134,30 @@ pub enum Edit {
         #[serde(default)]
         transition: Option<NewTransition>,
     },
+    /// Changes how fast clips play, in times normal speed, and whether
+    /// backwards. What is left out stays as it is. They play the same part
+    /// of their media, so they get longer or shorter: with `ripple`, what
+    /// follows moves along on every track, and without, a longer clip stops
+    /// where the next one starts.
+    SetSpeed {
+        clips: Vec<ClipId>,
+        #[serde(default)]
+        speed: Option<f64>,
+        #[serde(default)]
+        reverse: Option<bool>,
+        #[serde(default = "yes")]
+        ripple: bool,
+    },
+    /// Holds the frame on screen at `at` for `length` seconds
+    /// ([`FREEZE_SECS`] when not given) and then plays on: `clip`'s, or that
+    /// of the topmost video there.
+    Freeze {
+        at: f64,
+        #[serde(default)]
+        length: Option<f64>,
+        #[serde(default)]
+        clip: Option<ClipId>,
+    },
     /// Puts copies of clips at timeline time `at`, spaced as they were. They
     /// replace what is there, or with `insert`, everything from there on
     /// moves along to make room.
@@ -165,6 +193,10 @@ pub struct NewTransition {
     /// Black when not given.
     #[serde(default)]
     pub color: Option<Color>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// Changes to a [`Placement`], in its units.
@@ -836,6 +868,8 @@ pub(super) fn edit_ops(project: &Project, edit: &Edit) -> Result<(&'static str, 
         Edit::SetTransition { clips, edge, transition } => {
             (if transition.is_some() { "Transition" } else { "Remove Transition" }, set_transition(project, clips, *edge, *transition)?)
         }
+        Edit::SetSpeed { clips, speed, reverse, ripple } => ("Speed", set_speed(project, clips, *speed, *reverse, *ripple)?),
+        Edit::Freeze { at, length, clip } => ("Freeze Frame", freeze(project, *at, *length, *clip)?),
         Edit::Paste { clips, at, insert } => (if *insert { "Insert" } else { "Paste" }, paste(project, clips, *at, *insert)?),
         Edit::AddTrack { track } => {
             let index = if *track == TrackKind::Video { 0 } else { project.tracks.len() };
@@ -865,8 +899,7 @@ fn set_level(project: &Project, clips: &[ClipId], gain: Option<f64>, fade_in: Op
     ids.dedup();
     for id in ids {
         let Some((track, c)) = project.clip(id) else { continue };
-        let has_audio = project.media.get(&c.media).is_some_and(|m| m.has_audio);
-        if !c.sound || !has_audio {
+        if !c.sound || !project.has_sound(c) {
             continue;
         }
         let fade = |secs: Option<f64>, now: Time| secs.map_or(now, |s| Time::from_secs_f64(s.max(0.0)).min(c.duration));
@@ -938,6 +971,7 @@ fn overlay(project: &Project, media: MediaId, at: f64, from: Option<f64>, length
         title: None,
         enter: None,
         exit: None,
+        speed: Default::default(),
     };
     lay_on_top(project, clip)
 }
@@ -981,6 +1015,7 @@ fn add_title(project: &Project, at: f64, length: Option<f64>, style: TitleStyle,
         title: Some(title.clamped()),
         enter: None,
         exit: None,
+        speed: Default::default(),
     };
     lay_on_top(project, clip)
 }
@@ -1054,6 +1089,64 @@ fn set_transition(project: &Project, clips: &[ClipId], edge: edit::Edge, new: Op
         .filter(|(id, (_, clip))| project.clip(*id).is_some_and(|(_, was)| was != clip))
         .map(|(_, (track, clip))| Op::SetClip { track, clip })
         .collect())
+}
+
+fn set_speed(project: &Project, clips: &[ClipId], times: Option<f64>, reverse: Option<bool>, ripple: bool) -> Result<Vec<Op>, SessionError> {
+    if times.is_some_and(|t| !t.is_finite() || t <= 0.0) {
+        return Err(SessionError::Nothing("the speed must be a number above 0"));
+    }
+    let mut speeds: BTreeMap<ClipId, Speed> = BTreeMap::new();
+    let mut found = false;
+    for (track, c) in clips.iter().filter_map(|&id| project.clip(id)) {
+        if project.is_still(c) || c.speed.frozen() {
+            continue;
+        }
+        if track.locked {
+            return Err(SessionError::Locked(track.name.clone()));
+        }
+        found = true;
+        let speed = Speed::new(times.unwrap_or(c.speed.factor()), reverse.unwrap_or(c.speed.reversed()));
+        if speed != c.speed {
+            speeds.insert(c.id, speed);
+        }
+    }
+    if !found {
+        return Err(SessionError::Nothing("no selected clip has a speed to change"));
+    }
+    let short = SessionError::Nothing("a clip is too short to play that fast");
+    if ripple {
+        return edit::retime(project, &speeds).ok_or(short);
+    }
+    // Each on its own, up to where the next one starts.
+    let mut ops = Vec::new();
+    let mut alone = project.clone();
+    for (id, speed) in speeds {
+        let (track, c) = project.clip(id).ok_or(EditError::UnknownClip(id))?;
+        alone.tracks = vec![Track { clips: vec![c.clone()], ..Track::new(track.id, track.kind, track.name.clone()) }];
+        let Some(retimed) = edit::retime(&alone, &BTreeMap::from([(id, speed)])) else { return Err(short) };
+        let next = track.clips.iter().map(|n| n.start).filter(|&s| s >= c.end()).min().unwrap_or(Time(i64::MAX));
+        ops.extend(retimed.into_iter().map(|op| match op {
+            Op::SetClip { track, clip } if clip.end() > next => Op::SetClip { track, clip: c.at_speed(speed, next - c.start) },
+            op => op,
+        }));
+    }
+    Ok(ops)
+}
+
+fn freeze(project: &Project, at: f64, length: Option<f64>, clip: Option<ClipId>) -> Result<Vec<Op>, SessionError> {
+    let length = length.unwrap_or(FREEZE_SECS);
+    if [at, length].iter().any(|v| !v.is_finite() || *v > 1e6) {
+        return Err(SessionError::Nothing("times must be seconds on a timeline"));
+    }
+    let rate = project.settings.rate;
+    let at = snap(at, rate);
+    let moves = |c: &&Clip| !project.is_still(c) && !c.speed.frozen();
+    let there = match clip {
+        Some(id) => project.clip(id).filter(|(t, c)| t.kind == TrackKind::Video && c.start <= at && at < c.end()).map(|(_, c)| c),
+        None => project.tracks.iter().filter(|t| t.kind == TrackKind::Video && !t.hidden).filter_map(|t| t.clip_at(at)).find(moves),
+    };
+    let clip = there.filter(moves).ok_or(SessionError::Nothing("no video is playing there to freeze"))?;
+    Ok(edit::freeze(project, clip.id, at, snap(length, rate).max(rate.frame()))?)
 }
 
 fn paste(project: &Project, clips: &[Copied], at: f64, insert: bool) -> Result<Vec<Op>, SessionError> {
@@ -1213,7 +1306,7 @@ fn detach_sound(project: &Project, clips: &[ClipId]) -> Result<Vec<Op>, SessionE
     let mut crossed = Vec::new();
     for &id in clips {
         let Some((track, clip)) = draft.project.clip(id) else { continue };
-        let has_audio = draft.project.media.get(&clip.media).is_some_and(|m| m.has_audio);
+        let has_audio = draft.project.has_sound(clip);
         if track.kind != TrackKind::Video || !clip.sound || !has_audio {
             continue;
         }

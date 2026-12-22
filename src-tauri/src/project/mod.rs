@@ -8,12 +8,14 @@ pub mod edit;
 pub mod model;
 pub mod recovery;
 pub mod session;
+pub mod speed;
 pub mod store;
 pub mod time;
 pub mod title;
 pub mod transition;
 
 pub use model::{Clip, ClipId, CueClass, CueEntry, CueKey, CueKind, CueRef, Crop, EditError, History, Level, Marker, MarkerId, Media, MediaId, Op, Placement, Project, ScriptDoc, ScriptId, Settings, Track, TrackId, TrackKind, Transaction};
+pub use speed::Speed;
 pub use time::{Rate, Time};
 pub use title::{Align, Color, Title, TitleChange, TitleStyle};
 pub use transition::{Direction, Passage, Transition, TransitionKind};

@@ -2,11 +2,13 @@
 //! one undo step without applying them, so the caller (the UI, or an agent
 //! changeset) decides whether and when they land.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
 use super::model::{Clip, ClipId, EditError, Level, Media, MediaId, Op, Project, Track, TrackId, TrackKind};
+use super::speed::Speed;
 use super::time::Time;
 use super::transition::{Transition, TransitionKind};
 
@@ -26,22 +28,14 @@ pub fn append(project: &Project, track: TrackId, media: MediaId) -> Result<Op, E
     let start = project.track(track).ok_or(EditError::UnknownTrack(track))?.end();
     let duration = project.media.get(&media).ok_or(EditError::UnknownMedia(media))?.duration;
     let id = ClipId(project.new_id());
-    Ok(Op::AddClip { track, clip: Clip { id, media, start, source_in: Time::ZERO, duration, sound: true, level: Default::default(), placement: Default::default(), title: None, enter: None, exit: None } })
+    Ok(Op::AddClip { track, clip: Clip { id, media, start, source_in: Time::ZERO, duration, sound: true, level: Default::default(), placement: Default::default(), title: None, enter: None, exit: None, speed: Default::default() } })
 }
 
 /// `c` as two clips meeting at `at`, which is inside it. The first keeps its
 /// id and how it comes on, and the second how it goes off.
 fn halves(project: &Project, c: &Clip, at: Time) -> (Clip, Clip) {
-    let head = Clip { duration: at - c.start, level: Level { fade_out: Time::ZERO, ..c.level }, exit: None, ..c.clone() };
-    let tail = Clip {
-        id: ClipId(project.new_id()),
-        start: at,
-        source_in: c.source_in + (at - c.start),
-        duration: c.end() - at,
-        level: Level { fade_in: Time::ZERO, ..c.level },
-        enter: None,
-        ..c.clone()
-    };
+    let head = Clip { level: Level { fade_out: Time::ZERO, ..c.level }, exit: None, ..c.with_end(at) };
+    let tail = Clip { id: ClipId(project.new_id()), level: Level { fade_in: Time::ZERO, ..c.level }, enter: None, ..c.with_start(at) };
     (head, tail)
 }
 
@@ -119,12 +113,19 @@ pub fn ripple_delete(project: &Project, start: Time, end: Time) -> Result<Vec<Op
 /// Opens a gap of `len` at `at` on every unlocked track, splitting clips
 /// that lie across it.
 pub fn make_room(project: &Project, at: Time, len: Time) -> Vec<Op> {
+    open_gap(project, at, len, &|_| true)
+}
+
+/// Moves what starts from `at` on along by `len`, on every unlocked track.
+/// Of the clips that lie across it, those `splits` picks are split there and
+/// the others play on.
+fn open_gap(project: &Project, at: Time, len: Time, splits: &dyn Fn(&Clip) -> bool) -> Vec<Op> {
     let mut ops = Vec::new();
     for track in project.tracks.iter().filter(|t| !t.locked) {
         let split: Vec<Op> = track
             .clips
             .iter()
-            .filter(|c| c.start < at && c.end() > at)
+            .filter(|c| c.start < at && c.end() > at && splits(c))
             .flat_map(|c| {
                 let (head, tail) = halves(project, c, at);
                 [Op::SetClip { track: track.id, clip: head }, Op::AddClip { track: track.id, clip: tail }]
@@ -135,6 +136,135 @@ pub fn make_room(project: &Project, at: Time, len: Time) -> Vec<Op> {
         ops.extend(moved);
     }
     ops
+}
+
+/// Plays clips at other speeds, `speeds`: the same part of their media, so
+/// they get longer or shorter. What starts after one ends moves along on
+/// every unlocked track, so the tracks stay in sync; when that is earlier,
+/// clips in its way are cut short. None when one would be too short to see.
+pub fn retime(project: &Project, speeds: &BTreeMap<ClipId, Speed>) -> Option<Vec<Op>> {
+    let changed: Vec<(&Clip, Speed)> = speeds.iter().filter_map(|(&id, &speed)| Some((project.clip(id)?.1, speed))).collect();
+    let frame = project.settings.rate.frame();
+    let whole = |length: f64| (length / frame.0 as f64).round() as i64 * frame.0;
+    let times = |c: &Clip, speed: Speed| f64::from(c.speed.0.abs()) / f64::from(speed.0.abs());
+    // The longest the media has enough for.
+    let room = |c: &Clip, speed: Speed| {
+        if c.speed.0.abs() == speed.0.abs() {
+            return c.duration;
+        }
+        let media = project.media.get(&c.media).map_or(Time::ZERO, |m| m.duration);
+        let left = if speed.reversed() { c.source_out() } else { media - c.source_in };
+        Time(speed.timeline(left).0.div_euclid(frame.0) * frame.0)
+    };
+
+    // Where each start and end goes. Clips that play at the same time, like a
+    // picture and its detached sound, share these, so they stay together.
+    let mut points: BTreeMap<Time, Vec<(&Clip, Speed)>> = BTreeMap::new();
+    for &(c, speed) in &changed {
+        points.entry(c.start).or_default().push((c, speed));
+        points.entry(c.end()).or_default();
+    }
+    let mut goes: BTreeMap<Time, Time> = BTreeMap::new();
+    let mut playing: Vec<(&Clip, Speed)> = Vec::new();
+    // What rounding to whole frames has left over.
+    let mut over = 0.0;
+    let mut last: Option<(Time, Time)> = None;
+    for (&at, starting) in &points {
+        let to = match last {
+            None => at,
+            Some((from, went)) => {
+                // The slowest of them needs the most time.
+                let by = playing.iter().map(|&(c, speed)| times(c, speed)).fold(0.0, f64::max);
+                if playing.is_empty() || by == 1.0 {
+                    over = 0.0;
+                    went + (at - from)
+                } else {
+                    let exact = (at - from).0 as f64 * by + over;
+                    let ends = playing.iter().filter(|(c, _)| c.end() == at).map(|&(c, speed)| goes[&c.start] + room(c, speed));
+                    let to = ends.fold(went + Time(whole(exact)), Time::min).max(went);
+                    over = exact - (to - went).0 as f64;
+                    to
+                }
+            }
+        };
+        goes.insert(at, to);
+        last = Some((at, to));
+        playing.retain(|(c, _)| c.end() > at);
+        playing.extend(starting);
+    }
+
+    let mut new: BTreeMap<ClipId, Clip> = BTreeMap::new();
+    for &(c, speed) in &changed {
+        let (start, span) = (goes[&c.start], goes[&c.end()] - goes[&c.start]);
+        let own = if c.speed.0.abs() == speed.0.abs() { c.duration } else { Time(whole(c.duration.0 as f64 * times(c, speed))) };
+        // Shorter than its share when a slower one plays at the same time.
+        let duration = if (own - span).0.abs() <= frame.0 { span } else { own.min(span) }.min(room(c, speed));
+        if duration <= Time::ZERO {
+            return None;
+        }
+        new.insert(c.id, Clip { start, ..c.at_speed(speed, duration) });
+    }
+    let ends: BTreeMap<Time, Time> = changed.iter().map(|(c, _)| (c.end(), goes[&c.end()] - c.end())).collect();
+
+    let mut ops = Vec::new();
+    for track in project.tracks.iter().filter(|t| !t.locked) {
+        let mut moved: Vec<(&Clip, Clip)> = Vec::new();
+        let mut next = Time(i64::MAX);
+        for c in track.clips.iter().rev() {
+            let to = new.get(&c.id).cloned().unwrap_or_else(|| {
+                let by = ends.range(..=c.start).next_back().map_or(Time::ZERO, |(_, &by)| by);
+                Clip { start: c.start + by, ..c.clone() }
+            });
+            if to.start >= next {
+                ops.push(Op::RemoveClip { id: c.id });
+                continue;
+            }
+            let to = if to.end() > next { halves(project, &to, next).0 } else { to };
+            next = to.start;
+            moved.push((c, to));
+        }
+        moved.reverse();
+        // One that grows over where the next still is waits for it to move.
+        let mut waiting: Vec<&(&Clip, Clip)> = Vec::new();
+        for (i, pair) in moved.iter().enumerate() {
+            waiting.push(pair);
+            if moved.get(i + 1).is_some_and(|(n, _)| pair.1.end() > n.start) {
+                continue;
+            }
+            ops.extend(waiting.drain(..).rev().filter(|(c, to)| *c != to).map(|(_, to)| Op::SetClip { track: track.id, clip: to.clone() }));
+        }
+    }
+    Some(ops)
+}
+
+/// Holds the frame `clip` shows at `at` for `length`, and then plays on.
+/// Everything after moves along; other media playing across it, such as
+/// music, goes on through.
+pub fn freeze(project: &Project, clip: ClipId, at: Time, length: Time) -> Result<Vec<Op>, EditError> {
+    let (track, c) = project.clip(clip).ok_or(EditError::UnknownClip(clip))?;
+    let media = project.media.get(&c.media).ok_or(EditError::UnknownMedia(c.media))?;
+    if at < c.start || at >= c.end() {
+        return Err(EditError::BadRange(clip));
+    }
+    let frame = project.settings.rate.frame();
+    // Backwards, a frame of the timeline shows what comes before its start.
+    let shown = if c.speed.reversed() { c.media_at((at + frame).min(c.end())) } else { c.media_at(at) };
+    let held = Clip {
+        id: ClipId(project.new_id()),
+        start: at,
+        source_in: shown.min(media.duration - frame).max(Time::ZERO),
+        duration: length,
+        speed: Speed::FROZEN,
+        sound: false,
+        level: Level::default(),
+        enter: None,
+        exit: None,
+        ..c.clone()
+    };
+    let (track, media) = (track.id, c.media);
+    let mut ops = open_gap(project, at, length, &|other| other.id == clip || other.media == media);
+    ops.push(Op::AddClip { track, clip: held });
+    Ok(ops)
 }
 
 /// Puts `clip` on `track` in place of whatever is there.
@@ -158,38 +288,50 @@ pub struct Cut {
     pub media: MediaId,
     pub from: Time,
     pub to: Time,
+    /// How fast the clips either side play.
+    pub speed: Speed,
 }
 
-/// Every cut in the project, track by track, in timeline order.
+impl Cut {
+    /// How long it would be on the timeline.
+    fn length(&self) -> Time {
+        self.speed.timeline(self.to - self.from)
+    }
+}
+
+/// Every cut in the project, track by track, in timeline order. Not where
+/// clips play backwards, or at different speeds.
 pub fn cuts(project: &Project) -> Vec<Cut> {
     let mut out = Vec::new();
+    let frame = project.settings.rate.frame();
     // A still or a title has nothing more to it than what shows.
-    let still = |c: &Clip| project.is_still(c);
+    let still = |c: &Clip| project.is_still(c) || c.speed.frozen() || c.speed.reversed();
     for track in &project.tracks {
         let clips = &track.clips;
-        let source_end = |c: &Clip| c.source_in + c.duration;
-        let cut = |at: Time, media: MediaId, from: Time, to: Time| Cut { track: track.id, at, media, from, to };
+        let cut = |at: Time, c: &Clip, from: Time, to: Time| Cut { track: track.id, at, media: c.media, from, to, speed: c.speed };
         if let Some(first) = clips.first()
             && first.start == Time::ZERO
             && first.source_in > Time::ZERO
             && !still(first)
         {
-            out.push(cut(Time::ZERO, first.media, Time::ZERO, first.source_in));
+            out.push(cut(Time::ZERO, first, Time::ZERO, first.source_in));
         }
         for pair in clips.windows(2) {
             let (a, b) = (&pair[0], &pair[1]);
-            if a.media == b.media && a.end() == b.start && source_end(a) < b.source_in && !still(a) {
-                out.push(cut(b.start, a.media, source_end(a), b.source_in));
+            if a.media == b.media && a.speed == b.speed && a.end() == b.start && a.source_out() < b.source_in && !still(a) {
+                out.push(cut(b.start, a, a.source_out(), b.source_in));
             }
         }
         if let Some(last) = clips.last()
             && let Some(media) = project.media.get(&last.media)
-            && source_end(last) < media.duration
-            && !media.still
+            && last.source_out() < media.duration
+            && !still(last)
         {
-            out.push(cut(last.end(), last.media, source_end(last), media.duration));
+            out.push(cut(last.end(), last, last.source_out(), media.duration));
         }
     }
+    // Speeds leave slivers behind, too short to show.
+    out.retain(|c| c.speed.is_normal() || c.length() >= frame);
     out
 }
 
@@ -206,9 +348,14 @@ pub fn find_cut(project: &Project, media: MediaId, from: Time, to: Time, near: T
 /// detached sound). What was cut off the end of a track just grows into the
 /// space after it.
 pub fn restore(project: &Project, cut: &Cut, from: Time, to: Time) -> Vec<Op> {
-    let (at, offset, len) = (cut.at, from - cut.from, to - from);
+    let at = cut.at;
+    // On the timeline, in whole frames when a speed makes them uneven.
+    let offset = cut.speed.timeline(from - cut.from);
+    let frame = project.settings.rate.frame();
+    let len = cut.speed.timeline(to - from);
+    let len = if cut.speed.is_normal() { len } else { Time(len.0.div_euclid(frame.0).max(1) * frame.0) };
     let open = |id: TrackId| project.track(id).is_some_and(|t| !t.locked);
-    let here: Vec<Cut> = cuts(project).into_iter().filter(|c| open(c.track) && c.at == at && c.to - c.from >= offset + len).collect();
+    let here: Vec<Cut> = cuts(project).into_iter().filter(|c| open(c.track) && c.at == at && c.length() >= offset + len).collect();
     let cut_on = |track: &Track| here.iter().find(|c| c.track == track.id);
     let ripple = project.tracks.iter().any(|t| cut_on(t).is_some() && t.clips.iter().any(|c| c.start == at));
 
@@ -217,7 +364,11 @@ pub fn restore(project: &Project, cut: &Cut, from: Time, to: Time) -> Vec<Op> {
     let mut places = Vec::new();
     for track in project.tracks.iter().filter(|t| !t.locked) {
         // What this track gets back, if it was cut here too.
-        let back = cut_on(track).map(|c| (c.media, c.from + offset, c.from + offset + len));
+        let back = cut_on(track).map(|c| {
+            let from = c.from + c.speed.media(offset);
+            (c.media, from, from + c.speed.media(len))
+        });
+        let speed = cut_on(track).map_or(Speed::NORMAL, |c| c.speed);
         let beside = |edge: &dyn Fn(&Clip) -> Time| back.and_then(|(m, _, _)| track.clips.iter().find(|c| c.media == m && edge(c) == at));
         let (before, after) = (beside(&Clip::end), beside(&|c| c.start));
         let sound = before.or(after).is_none_or(|c| c.sound);
@@ -226,10 +377,13 @@ pub fn restore(project: &Project, cut: &Cut, from: Time, to: Time) -> Vec<Op> {
         let gain = before.or(after).map_or(0.0, |c| c.level.gain);
         let placement = before.or(after).map(|c| c.placement).unwrap_or_default();
         // It joins the clips either side when it reaches them.
-        let join_before = before.filter(|b| back.is_some_and(|(_, from, _)| b.source_in + b.duration == from));
+        let join_before = before.filter(|b| back.is_some_and(|(_, from, _)| b.source_out() == from));
         let join_after = after
             .filter(|a| a.sound == sound && a.level.gain == gain && a.placement == placement)
-            .filter(|a| back.is_some_and(|(_, _, to)| a.source_in == to));
+            .filter(|a| {
+                let slack = if speed.is_normal() { Time::ZERO } else { speed.media(frame) };
+                back.is_some_and(|(_, _, to)| to <= a.source_in && a.source_in - to <= slack)
+            });
         for c in track.clips.iter().filter(|_| ripple) {
             if c.start >= at && Some(c.id) != join_after.map(|a| a.id) {
                 shifts.push((c.start, Op::SetClip { track: track.id, clip: Clip { start: c.start + len, ..c.clone() } }));
@@ -249,11 +403,16 @@ pub fn restore(project: &Project, cut: &Cut, from: Time, to: Time) -> Vec<Op> {
         places.push(match join_before {
             Some(b) => {
                 let level = Level { fade_out: join_after.map_or(b.level.fade_out, |a| a.level.fade_out), ..b.level };
-                Op::SetClip { track: track.id, clip: Clip { duration: b.duration + duration, level, exit, ..b.clone() } }
+                let duration = b.duration + duration;
+                // Rounding must not take it past where the clip after ends.
+                let source_in = join_after.map_or(b.source_in, |a| b.source_in.min(a.source_out() - speed.media(duration)).max(Time::ZERO));
+                Op::SetClip { track: track.id, clip: Clip { source_in, duration, level, exit, ..b.clone() } }
             }
             None => {
                 let level = Level { gain, fade_in: Time::ZERO, fade_out: join_after.map_or(Time::ZERO, |a| a.level.fade_out) };
-                let clip = Clip { id: ClipId(project.new_id()), media, start: at, source_in: from, duration, sound, level, placement, title: None, enter: join_after.and_then(|a| a.enter), exit };
+                // Before the clip after, it's that clip that must not move.
+                let source_in = join_after.map_or(from, |a| a.source_out() - speed.media(duration));
+                let clip = Clip { id: ClipId(project.new_id()), media, start: at, source_in, duration, sound, level, placement, title: None, enter: join_after.and_then(|a| a.enter), exit, speed };
                 Op::AddClip { track: track.id, clip }
             }
         });
@@ -269,7 +428,7 @@ pub fn restore(project: &Project, cut: &Cut, from: Time, to: Time) -> Vec<Op> {
 pub fn detach_sound(project: &Project, clip: ClipId, audio_track: TrackId) -> Result<Vec<Op>, EditError> {
     let (track, c) = project.clip(clip).ok_or(EditError::UnknownClip(clip))?;
     let target = project.track(audio_track).ok_or(EditError::UnknownTrack(audio_track))?;
-    let has_audio = project.media.get(&c.media).is_some_and(|m| m.has_audio);
+    let has_audio = project.has_sound(c);
     if track.kind != TrackKind::Video || !c.sound || !has_audio || target.kind != TrackKind::Audio {
         return Err(EditError::WrongTrackKind { clip, track: audio_track });
     }
@@ -302,18 +461,23 @@ pub fn trim(project: &Project, clip: ClipId, edge: Edge, to: Time, min_length: T
     let (ti, ci) = project.find_clip(clip).ok_or(EditError::UnknownClip(clip))?;
     let track = &project.tracks[ti];
     let c = &track.clips[ci];
-    // Until when there is more of it to show, on the timeline.
-    let media_end = if project.is_still(c) {
+    // From when until when there is more of it to show, on the timeline.
+    let more = if project.is_still(c) || c.speed.frozen() {
         None
     } else {
-        Some(c.start + project.media.get(&c.media).ok_or(EditError::UnknownMedia(c.media))?.duration - c.source_in)
+        let media = project.media.get(&c.media).ok_or(EditError::UnknownMedia(c.media))?.duration;
+        Some(if c.speed.reversed() {
+            (c.end() - c.speed.timeline(media - c.source_in), c.start + c.speed.timeline(c.source_out()))
+        } else {
+            (c.start - c.speed.timeline(c.source_in), c.start + c.speed.timeline(media - c.source_in))
+        })
     };
     let prev_end = ci.checked_sub(1).map_or(Time::ZERO, |i| track.clips[i].end());
     let next_start = track.clips.get(ci + 1).map(|n| n.start);
     let (lo, hi) = match edge {
-        Edge::Start => (if media_end.is_none() { prev_end } else { (c.start - c.source_in).max(prev_end) }, c.end() - min_length),
+        Edge::Start => (more.map_or(prev_end, |(first, _)| first.max(prev_end)), c.end() - min_length),
         Edge::End => {
-            let media_end = media_end.unwrap_or(c.start + LONGEST_STILL);
+            let media_end = more.map_or(c.start + LONGEST_STILL, |(_, last)| last);
             (c.start + min_length, next_start.map_or(media_end, |n| n.min(media_end)))
         }
     };
@@ -322,8 +486,8 @@ pub fn trim(project: &Project, clip: ClipId, edge: Edge, to: Time, min_length: T
     }
     let to = to.clamp(lo, hi);
     let new = match edge {
-        Edge::Start => Clip { start: to, source_in: (c.source_in + (to - c.start)).max(Time::ZERO), duration: c.end() - to, ..c.clone() },
-        Edge::End => Clip { duration: to - c.start, ..c.clone() },
+        Edge::Start => c.with_start(to),
+        Edge::End => c.with_end(to),
     };
     Ok((new != *c).then_some(Op::SetClip { track: track.id, clip: new }))
 }

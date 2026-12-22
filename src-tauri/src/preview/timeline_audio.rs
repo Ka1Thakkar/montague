@@ -8,17 +8,81 @@ use std::sync::Arc;
 
 use super::audio::{AudioDecoder, AudioSource};
 use super::decode::Error;
-use crate::project::{Clip, ClipId, MediaId, Passage, Project, Time, Track, TrackKind, TransitionKind, time::FLICKS_PER_SECOND};
+use super::stretch::Stretch;
+use crate::project::{Clip, ClipId, MediaId, Passage, Project, Speed, Time, Track, TrackKind, TransitionKind, time::FLICKS_PER_SECOND};
 
 /// Frames mixed per read.
 const BLOCK_FRAMES: i64 = 1024;
+
+/// Frames read at a time to play backwards.
+const BACKWARDS_FRAMES: i64 = 48_000;
+
+/// A media file's sound at a speed.
+struct Feed {
+    decoder: AudioDecoder,
+    speed: Speed,
+    rate: u32,
+    channels: u16,
+    /// Keeps the pitch, at other than normal speed.
+    stretch: Option<Stretch>,
+    /// Backwards: the media sample it has come down to.
+    down_to: i64,
+}
+
+impl Feed {
+    /// Plays from media sample `at` on, or back from it.
+    fn seek(&mut self, at: i64) -> Result<(), Error> {
+        let times = self.speed.factor().abs();
+        self.stretch = (times != 1.0).then(|| Stretch::new(times, self.rate, self.channels));
+        self.down_to = at;
+        if self.speed.reversed() { Ok(()) } else { self.decoder.seek(at as f64 / f64::from(self.rate)) }
+    }
+
+    /// Appends the next of it to `out`; false at the end.
+    fn read(&mut self, out: &mut VecDeque<f32>) -> Result<bool, Error> {
+        let mut chunk = Vec::new();
+        let more = if self.speed.reversed() { self.read_back(&mut chunk)? } else { self.decoder.read(&mut chunk)? };
+        match &mut self.stretch {
+            None => out.extend(chunk),
+            Some(stretch) => {
+                let mut stretched = Vec::new();
+                stretch.push(&chunk, &mut stretched);
+                if !more {
+                    stretch.finish(&mut stretched);
+                }
+                out.extend(stretched);
+            }
+        }
+        Ok(more)
+    }
+
+    fn read_back(&mut self, out: &mut Vec<f32>) -> Result<bool, Error> {
+        if self.down_to <= 0 {
+            return Ok(false);
+        }
+        let from = (self.down_to - BACKWARDS_FRAMES).max(0);
+        let ch = usize::from(self.channels);
+        let wanted = (self.down_to - from) as usize * ch;
+        self.decoder.seek(from as f64 / f64::from(self.rate))?;
+        let mut forwards = Vec::with_capacity(wanted);
+        while forwards.len() < wanted && self.decoder.read(&mut forwards)? {}
+        // Silent past the end of the sound.
+        forwards.resize(wanted, 0.0);
+        out.extend(forwards.chunks_exact(ch).rev().flatten());
+        self.down_to = from;
+        Ok(true)
+    }
+}
 
 struct Voice {
     media: MediaId,
     /// Output position of the last block this voice played in.
     last_block: i64,
-    decoder: AudioDecoder,
-    /// Decoded samples starting at source sample `next`.
+    /// Output position it has played up to.
+    played_to: i64,
+    feed: Feed,
+    /// Samples ready to play, starting at `next`: how many samples it takes
+    /// to play the media up to there, or minus that, backwards.
     buffer: VecDeque<f32>,
     next: i64,
     ended: bool,
@@ -46,10 +110,17 @@ impl TimelineAudio {
         (i128::from(t.0) * i128::from(self.rate)).div_euclid(i128::from(FLICKS_PER_SECOND)) as i64
     }
 
+    /// A clip's first sample, counted as [`Voice::next`] is.
+    fn first_sample(&self, clip: &Clip) -> i64 {
+        let speed = clip.speed;
+        let samples = |media: Time| if speed.is_normal() { self.samples(media) } else { self.samples(speed.timeline(media)) };
+        if speed.reversed() { -samples(clip.source_out()) } else { samples(clip.source_in) }
+    }
+
     fn plays_sound(&self, kind: TrackKind, clip: &Clip) -> bool {
         match kind {
             TrackKind::Audio => true,
-            TrackKind::Video => clip.sound && self.project.media.get(&clip.media).is_some_and(|m| m.has_audio),
+            TrackKind::Video => clip.sound && self.project.has_sound(clip),
         }
     }
 
@@ -57,7 +128,6 @@ impl TimelineAudio {
     fn mixing(&self, track: &Track, i: usize) -> Vec<Mixing> {
         let c = &track.clips[i];
         // Two halves of one recording that carries on through the cut.
-        let one = |a: &Clip, b: &Clip| a.media == b.media && a.source_in + a.duration == b.source_in;
         let mixing = |p: Passage, one: bool| {
             let dip = p.across && p.transition.kind == TransitionKind::Dip;
             let (from, to) = match (dip, p.entering) {
@@ -68,8 +138,8 @@ impl TimelineAudio {
             Mixing { from: self.samples(from), to: self.samples(to), entering: p.entering, even: p.across && !dip && !one }
         };
         let before = i.checked_sub(1).map(|p| &track.clips[p]);
-        let entering = track.entering(i).map(|p| mixing(p, before.is_some_and(|b| one(b, c))));
-        let leaving = track.leaving(i).map(|p| mixing(p, track.clips.get(i + 1).is_some_and(|n| one(c, n))));
+        let entering = track.entering(i).map(|p| mixing(p, before.is_some_and(|b| b.runs_into(c))));
+        let leaving = track.leaving(i).map(|p| mixing(p, track.clips.get(i + 1).is_some_and(|n| c.runs_into(n))));
         entering.into_iter().chain(leaving).collect()
     }
 
@@ -79,23 +149,25 @@ impl TimelineAudio {
         let ch = usize::from(self.channels);
         let (clip_start, clip_end) = (self.samples(clip.start), self.samples(clip.end()));
         let (fade_in, fade_out) = (self.samples(clip.level.fade_in), self.samples(clip.level.fade_out));
-        // Coming on before the media starts, there is nothing to hear yet.
-        let from = from.max(clip_start - self.samples(clip.source_in));
+        // Coming on before the media starts, there is nothing to hear yet; and
+        // backwards, nothing once it is back there.
+        let first = self.first_sample(clip);
+        let (from, to) = if clip.speed.reversed() { (from, to.min(clip_start - first)) } else { (from.max(clip_start - first), to) };
         if from >= to {
             return Ok(());
         }
-        let need = self.samples(clip.source_in) + (from - clip_start);
+        let need = first + (from - clip_start);
         if !self.voices.contains_key(&clip.id) {
             // A clip continuing the same media where another just left off
             // (a split, or a cut that removed nothing between): hand that
             // voice over instead of opening and seeking a new decoder.
-            let handover = self
-                .voices
-                .iter()
-                .find(|(_, v)| v.media == clip.media && v.next == need && v.last_block < block)
-                .map(|(id, _)| *id);
+            // Halves at a speed can round to a sample apart.
+            let slack = if clip.speed.is_normal() { 0 } else { 1 };
+            let carries_on = |v: &Voice| v.media == clip.media && v.feed.speed == clip.speed && (v.next - need).abs() <= slack;
+            let handover = self.voices.iter().find(|(_, v)| carries_on(v) && v.played_to <= from).map(|(id, _)| *id);
             if let Some(old) = handover {
-                let voice = self.voices.remove(&old).expect("found above");
+                let mut voice = self.voices.remove(&old).expect("found above");
+                voice.next = need;
                 self.voices.insert(clip.id, voice);
             }
         }
@@ -106,7 +178,8 @@ impl TimelineAudio {
                     let voice = Voice {
                         media: clip.media,
                         last_block: block,
-                        decoder,
+                        played_to: from,
+                        feed: Feed { decoder, speed: clip.speed, rate: self.rate, channels: self.channels, stretch: None, down_to: 0 },
                         buffer: VecDeque::new(),
                         next: i64::MIN,
                         ended: false,
@@ -120,22 +193,19 @@ impl TimelineAudio {
                 }
             }
         }
-        let rate = f64::from(self.rate);
         let voice = self.voices.get_mut(&clip.id).expect("inserted above");
         voice.last_block = block;
+        voice.played_to = to;
         if voice.next != need {
             // Not where this clip continues (first use, or after a seek).
-            voice.decoder.seek(need as f64 / rate)?;
+            voice.feed.seek((need.abs() as f64 * clip.speed.factor().abs()).round() as i64)?;
             voice.buffer.clear();
             voice.next = need;
             voice.ended = false;
         }
         let frames = (to - from) as usize;
-        let mut chunk = Vec::new();
         while voice.buffer.len() < frames * ch && !voice.ended {
-            chunk.clear();
-            voice.ended = !voice.decoder.read(&mut chunk)?;
-            voice.buffer.extend(&chunk);
+            voice.ended = !voice.feed.read(&mut voice.buffer)?;
         }
         let available = (voice.buffer.len() / ch).min(frames);
         let offset = (from - block) as usize * ch;
@@ -190,6 +260,7 @@ impl AudioSource for TimelineAudio {
         // reuses them), then let the usual cleanup close unused ones.
         for voice in self.voices.values_mut() {
             voice.last_block = voice.last_block.min(self.position - 1);
+            voice.played_to = voice.played_to.min(self.position);
         }
         Ok(())
     }

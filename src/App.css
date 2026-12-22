@@ -135,6 +135,10 @@ input[type="range"] {
   accent-color: var(--text-dim);
 }
 
+input[type="checkbox"] {
+  accent-color: var(--accent);
+}
+
 kbd {
   font: 10.5px var(--mono);
   background: var(--sunken);
@@ -3351,4 +3355,17 @@ table.sheet {
 .tl-row.locked .tl-transition,
 .timeline.picture .tl-transition {
   pointer-events: none;
+}
+
+.tl-clip-speed {
+  margin-right: 5px;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--sunken) 70%, transparent);
+  color: var(--text);
+  font: 9.5px var(--mono);
+}
+
+.speed-panel label:not(.title-check) {
+  grid-template-columns: 58px 64px 16px;
 }

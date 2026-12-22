@@ -23,6 +23,9 @@ export type Clip = {
   start: number;
   sourceIn: number;
   duration: number;
+  /// Thousandths of normal speed: negative is backwards and 0 a freeze
+  /// frame. Left out at normal speed.
+  speed?: number;
   sound: boolean;
   level: Level;
   placement: Placement;
@@ -125,7 +128,7 @@ export type Snapshot = {
 
 /// Media a cut took out (see `Cut` in edit.rs): at `at` on the timeline,
 /// `from`–`to` of the media's own time, all in flicks.
-export type Cut = { track: number; at: number; media: number; from: number; to: number };
+export type Cut = { track: number; at: number; media: number; from: number; to: number; speed: number };
 
 /// What a proposal does (see `Intent` in changeset.rs).
 export type Intent =
@@ -163,6 +166,9 @@ export type Edit =
   | { kind: "setTitle"; clips: number[]; change: TitleChange }
   /// Null is a plain cut. `length` is in seconds.
   | { kind: "setTransition"; clips: number[]; edge: "start" | "end"; transition: Partial<Omit<Transition, "kind">> & Pick<Transition, "kind"> | null }
+  /// Times normal speed; what is left out stays as it is.
+  | { kind: "setSpeed"; clips: number[]; speed?: number; reverse?: boolean; ripple: boolean }
+  | { kind: "freeze"; at: number; clip: number | null }
   | { kind: "paste"; clips: Copied[]; at: number; insert: boolean }
   | { kind: "addTrack"; track: TrackKind }
   | { kind: "removeTrack"; track: number }
@@ -174,6 +180,21 @@ export const clock = (seconds: number) => {
   const s = Math.round(seconds);
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 };
+/// Times normal speed, negative backwards, and 0 for a freeze frame.
+export const speedOf = (clip: Clip) => (clip.speed ?? 1000) / 1000;
+/// Where the media a clip plays ends, in the media. Mirrors speed.rs.
+export const sourceOut = (clip: Clip) => clip.sourceIn + Math.floor((clip.duration * Math.abs(clip.speed ?? 1000)) / 1000);
+/// When a clip shows media time `m`, on the timeline.
+export function shownAt(clip: Clip, m: number) {
+  const speed = speedOf(clip);
+  if (speed === 0) return clip.start;
+  return clip.start + (speed < 0 ? sourceOut(clip) - m : m - clip.sourceIn) / Math.abs(speed);
+}
+/// "2×", "−1×" or "Freeze"; nothing at normal speed.
+export function speedName(clip: Clip) {
+  const speed = speedOf(clip);
+  return speed === 1 ? null : speed === 0 ? "Freeze" : `${speed < 0 ? "−" : ""}${Number(Math.abs(speed).toFixed(2))}×`;
+}
 export const fps = (rate: Rate) => rate.num / rate.den;
 
 export function duration(project: Project) {
@@ -234,8 +255,8 @@ export function markerTimes(project: Project, marker: Marker): number[] {
   const clips = project.tracks.flatMap((t) => t.clips).filter((c) => c.media === marker.media);
   const heard = clips.some((c) => c.sound);
   const times = clips
-    .filter((c) => (c.sound || !heard) && marker.at >= c.sourceIn && marker.at < c.sourceIn + c.duration)
-    .map((c) => c.start + (marker.at - c.sourceIn));
+    .filter((c) => (c.sound || !heard) && marker.at >= c.sourceIn && marker.at < sourceOut(c))
+    .map((c) => Math.floor(shownAt(c, marker.at)));
   return [...new Set(times)].sort((a, b) => a - b);
 }
 

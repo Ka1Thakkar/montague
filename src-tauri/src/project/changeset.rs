@@ -174,7 +174,8 @@ fn named_clips(edit: &Edit) -> Vec<ClipId> {
             clips.clone()
         }
         Edit::Trim { clip, .. } => vec![*clip],
-        Edit::SetLevel { clips, .. } | Edit::Place { clips, .. } | Edit::SetTitle { clips, .. } | Edit::SetTransition { clips, .. } => clips.clone(),
+        Edit::SetLevel { clips, .. } | Edit::Place { clips, .. } | Edit::SetTitle { clips, .. } | Edit::SetTransition { clips, .. } | Edit::SetSpeed { clips, .. } => clips.clone(),
+        Edit::Freeze { clip, .. } => clip.iter().copied().collect(),
         Edit::Restore { .. } | Edit::Paste { .. } | Edit::Overlay { .. } | Edit::AddTitle { .. } | Edit::AddTrack { .. } | Edit::RemoveTrack { .. } | Edit::SetTrack { .. } => Vec::new(),
     }
 }
@@ -225,7 +226,7 @@ fn fill(project: &Project, marker: MarkerId, media: MediaId, from: f64) -> Resul
     if duration <= Time::ZERO {
         return Err(SessionError::Nothing("the file ends before then"));
     }
-    let clip = Clip { id: ClipId(project.new_id()), media, start: at, source_in, duration, sound: false, level: Default::default(), placement: Default::default(), title: None, enter: None, exit: None };
+    let clip = Clip { id: ClipId(project.new_id()), media, start: at, source_in, duration, sound: false, level: Default::default(), placement: Default::default(), title: None, enter: None, exit: None, speed: Default::default() };
     Ok(vec![Op::AddClip { track: video[0].id, clip }])
 }
 
@@ -256,16 +257,17 @@ fn place(project: &Project, media: MediaId, ranges: &[(f64, f64)], marks: &[Mark
             Some(c)
                 if c.end() == at
                     && c.media == media
+                    && c.speed.is_normal()
                     && from >= c.source_in
-                    && from <= c.source_in + c.duration + rate.frame()
-                    && to > c.source_in + c.duration =>
+                    && from <= c.source_out() + rate.frame()
+                    && to > c.source_out() =>
             {
-                let out = c.source_in + c.duration;
+                let out = c.source_out();
                 at += to - out;
                 Op::SetClip { track, clip: Clip { duration: to - c.source_in, ..c } }
             }
             _ => {
-                let clip = Clip { id: ClipId(scratch.new_id()), media, start: at, source_in: from, duration: to - from, sound: true, level: Default::default(), placement: Default::default(), title: None, enter: None, exit: None };
+                let clip = Clip { id: ClipId(scratch.new_id()), media, start: at, source_in: from, duration: to - from, sound: true, level: Default::default(), placement: Default::default(), title: None, enter: None, exit: None, speed: Default::default() };
                 at += to - from;
                 Op::AddClip { track, clip }
             }
@@ -310,12 +312,14 @@ fn cut_source(project: &Project, media: MediaId, ranges: &[(f64, f64)]) -> Resul
     let heard = clips().any(|c| c.sound);
     let mut cuts: Vec<(Time, Time)> = Vec::new();
     for clip in clips().filter(|c| c.sound || !heard) {
-        let (source_in, source_out) = (clip.source_in.as_secs_f64(), (clip.source_in + clip.duration).as_secs_f64());
-        let offset = clip.start.as_secs_f64() - source_in;
+        let (source_in, source_out) = (clip.source_in.as_secs_f64(), clip.source_out().as_secs_f64());
+        let times = clip.speed.factor().abs();
         for &(a, b) in ranges {
             let (a, b) = (a.max(source_in), b.min(source_out));
             if b > a {
-                let (start, end) = (snap(a + offset, rate), snap(b + offset, rate));
+                let into = if clip.speed.reversed() { (source_out - b, source_out - a) } else { (a - source_in, b - source_in) };
+                let at = |media: f64| snap(clip.start.as_secs_f64() + media / times, rate);
+                let (start, end) = (at(into.0), at(into.1));
                 if end > start {
                     cuts.push((start, end));
                 }

@@ -11,7 +11,7 @@ use montague_lib::preview::audio::AudioSource;
 use montague_lib::preview::{Picture, decode};
 use montague_lib::preview::timeline_audio::TimelineAudio;
 use montague_lib::preview::timeline_video::TimelineVideo;
-use montague_lib::project::{Clip, ClipId, MediaId, Op, Placement, Project, Rate, Settings, Time, TrackId, TrackKind, Transition, TransitionKind, edit};
+use montague_lib::project::{Clip, ClipId, MediaId, Op, Placement, Project, Rate, Settings, Speed, Time, TrackId, TrackKind, Transition, TransitionKind, edit};
 
 const FRAME: f64 = 1.0 / 30.0;
 /// Where the tone starts in the generated clip's audio.
@@ -95,6 +95,7 @@ impl Fixture {
             title: None,
             enter: None,
             exit: None,
+            speed: Default::default(),
         };
         self.project.apply(Op::AddClip { track: self.tracks[track], clip }).unwrap();
         id
@@ -528,4 +529,118 @@ fn transitions_mix_the_sound() {
     let (plain, crossed) = (mix(None, 3.2), mix(Some(TransitionKind::Dissolve), 3.2));
     let most = plain.iter().zip(&crossed).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     assert!(most < 0.02, "differs by up to {most}");
+}
+
+impl Fixture {
+    /// Has a clip play its media at another speed, over the same time.
+    fn speed(&mut self, id: ClipId, speed: Speed, source_in: f64) {
+        let (track, clip) = self.project.clip(id).unwrap();
+        let op = Op::SetClip { track: track.id, clip: Clip { speed, source_in: secs(source_in), ..clip.clone() } };
+        self.project.apply(op).unwrap();
+    }
+}
+
+#[test]
+fn clips_play_faster_slower_backwards_and_held() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let mut f = fixture(&make_clip(), &[TrackKind::Video]);
+    for (i, (speed, source_in)) in [(2000, 1.0), (500, 0.5), (-1000, 2.0), (-2000, 0.0), (0, 3.0), (1000, 3.0)].into_iter().enumerate() {
+        let id = f.clip(0, i as f64, 0.0, 1.0, false);
+        f.speed(id, Speed(speed), source_in);
+    }
+    let project = Arc::new(f.project);
+    // The media frame for timeline frame `i`.
+    let want = |i: i64| {
+        let into = i % 30;
+        match i / 30 {
+            0 => 30 + into * 2,
+            1 => 15 + into / 2,
+            2 => 89 - into,
+            3 => 58 - into * 2,
+            4 => 90,
+            _ => 90 + into,
+        }
+    };
+    let check = |i: i64, shown: &montague_lib::preview::timeline_video::Shown, how: &str| {
+        let got = (shown.picture.top().unwrap().pts / FRAME).round() as i64;
+        assert_eq!(got, want(i), "{how} frame {i}");
+    };
+    let mut video = TimelineVideo::new(project.clone());
+    let mut shown = video.seek(0.0, &|| false).unwrap();
+    let mut index = 0;
+    while let Some(s) = shown {
+        check(index, &s, "playing");
+        index += 1;
+        shown = video.next(None).unwrap();
+    }
+    assert_eq!(index, 180);
+    for i in [100, 10, 75, 119, 45, 130, 60, 89, 90, 29] {
+        check(i, &video.seek(i as f64 * FRAME, &|| false).unwrap().unwrap(), "seeking");
+    }
+}
+
+#[test]
+fn sound_follows_the_speed_at_its_own_pitch() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let path = make_clip();
+    // The tone starts 2 s in. How it sounds from `source_in`, for 1 s.
+    let mix = |speed: i32, source_in: f64, split: bool| {
+        let mut f = fixture(&path, &[TrackKind::Audio]);
+        let id = f.clip(0, 0.0, 0.0, 1.0, true);
+        f.speed(id, Speed(speed), source_in);
+        if split {
+            let ops = edit::split(&f.project, id, secs(0.7)).unwrap();
+            f.project.apply_all(ops).unwrap();
+        }
+        read_all(&mut TimelineAudio::new(Arc::new(f.project), RATE, 2))
+    };
+    let pitch = |samples: &[f32], a: f64, b: f64| {
+        let at = |t: f64| (t * f64::from(RATE)) as usize * 2;
+        let left: Vec<f32> = samples[at(a)..at(b)].iter().step_by(2).copied().collect();
+        left.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count() as f64 / (b - a)
+    };
+    for (speed, source_in, starts) in [(2000, 1.0, 0.5), (500, 1.75, 0.5)] {
+        let sound = mix(speed, source_in, false);
+        assert_eq!(sound.len(), RATE as usize * 2);
+        assert!(peak(&sound, 0.0, starts - 0.05) < 0.05 && peak(&sound, starts + 0.05, 0.95) > 0.3, "{speed}: from {starts} s");
+        assert!((pitch(&sound, 0.6, 0.95) - 440.0).abs() < 12.0, "{speed}: {} Hz", pitch(&sound, 0.6, 0.95));
+        assert_eq!(sound, mix(speed, source_in, true), "{speed}: a split isn't heard");
+    }
+    // Backwards the tone comes first and stops.
+    for (speed, source_in, stops) in [(-1000, 1.5, 0.5), (-2000, 1.0, 0.5)] {
+        let sound = mix(speed, source_in, false);
+        assert!(peak(&sound, 0.02, stops - 0.05) > 0.3 && peak(&sound, stops + 0.05, 1.0) < 0.05, "{speed}: until {stops} s");
+        assert!((pitch(&sound, 0.05, 0.45) - 440.0).abs() < 12.0, "{speed}: {} Hz", pitch(&sound, 0.05, 0.45));
+        assert_eq!(sound, mix(speed, source_in, true), "{speed}: a split isn't heard");
+    }
+}
+
+#[test]
+fn a_reversed_clip_is_silent_once_back_at_the_start() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    // The tone file reversed down to its very start, dissolving into silence.
+    let mut f = fixture(&make_clip(), &[TrackKind::Audio]);
+    let a = f.clip(0, 0.0, 0.0, 2.5, true);
+    f.speed(a, Speed(-1000), 0.0);
+    let b = f.clip(0, 2.5, 0.5, 1.0, true);
+    let (track, clip) = f.project.clip(b).unwrap();
+    let enter = Some(Transition { kind: TransitionKind::Dissolve, length: secs(1.0), direction: Default::default(), color: montague_lib::project::Color { r: 0, g: 0, b: 0, a: 255 } });
+    let op = Op::SetClip { track: track.id, clip: Clip { enter, ..clip.clone() } };
+    f.project.apply(op).unwrap();
+    let mut sound = TimelineAudio::new(Arc::new(f.project), RATE, 2);
+    let whole = read_all(&mut sound);
+    // Starting past its end sounds the same as playing up to there.
+    sound.seek(2.7).unwrap();
+    let rest = read_all(&mut sound);
+    let tail = &whole[whole.len() - rest.len()..];
+    assert!(rest.iter().zip(tail).all(|(a, b)| (a - b).abs() < 1e-3));
 }
