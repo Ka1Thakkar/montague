@@ -254,21 +254,16 @@ svg.i {
   white-space: nowrap;
 }
 
-.logo {
-  display: grid;
-  place-items: center;
-  width: 28px;
+/* On macOS the traffic lights sit in the header, left of the icon. */
+.mac .top {
+  padding-left: 78px;
 }
 
-.logo b {
-  display: grid;
-  place-items: center;
-  width: 18px;
-  height: 18px;
-  border-radius: 4px;
-  background: var(--text);
-  color: var(--panel);
-  font-size: 11px;
+.logo {
+  width: 22px;
+  height: 22px;
+  margin-right: 2px;
+  -webkit-user-drag: none;
 }
 
 .proj {
@@ -528,10 +523,6 @@ svg.i {
     animation: rise 0.16s cubic-bezier(0.2, 0.8, 0.2, 1);
   }
 
-  .center > * {
-    animation: fadein 0.18s ease-out;
-  }
-
   .dialog {
     animation: pop 0.16s cubic-bezier(0.2, 0.8, 0.2, 1);
   }
@@ -548,12 +539,6 @@ svg.i {
   from {
     opacity: 0;
     transform: translate(-50%, 6px);
-  }
-}
-
-@keyframes fadein {
-  from {
-    opacity: 0;
   }
 }
 

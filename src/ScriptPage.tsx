@@ -194,15 +194,7 @@ export function ScriptPage({
         <div className="side-foot">
           <span>
             <b className="mono">{clock(total)}</b> <span className="dim">spoken at</span>{" "}
-            <input
-              className="wpm"
-              type="number"
-              min={60}
-              max={300}
-              value={wpm}
-              aria-label="Speaking speed in words per minute"
-              onChange={(e) => setWpm(Math.min(300, Math.max(60, Number(e.currentTarget.value) || 150)))}
-            />{" "}
+            <WpmInput wpm={wpm} onChange={setWpm} />{" "}
             <span className="dim">wpm</span>
           </span>
         </div>
@@ -309,6 +301,42 @@ export function ScriptPage({
         </div>
       </aside>
     </div>
+  );
+}
+
+/// The speaking speed, typed freely and clamped to 60–300 once it's done
+/// (Enter or leaving the field); Escape puts the old value back.
+function WpmInput({ wpm, onChange }: { wpm: number; onChange: (wpm: number) => void }) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const commit = (text: string) => {
+    setDraft(null);
+    const n = Math.round(Number(text));
+    if (text.trim() && Number.isFinite(n)) onChange(Math.min(300, Math.max(60, n)));
+  };
+  return (
+    <input
+      className="wpm"
+      type="number"
+      min={60}
+      max={300}
+      value={draft ?? wpm}
+      aria-label="Speaking speed in words per minute"
+      onChange={(e) => {
+        const text = e.currentTarget.value;
+        setDraft(text);
+        // The arrows and steady typing within range apply at once.
+        const n = Number(text);
+        if (text.trim() && n >= 60 && n <= 300 && Number.isInteger(n)) onChange(n);
+      }}
+      onBlur={(e) => commit(e.currentTarget.value)}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") e.currentTarget.blur();
+        else if (e.key === "Escape") {
+          setDraft(null);
+          e.currentTarget.blur();
+        }
+      }}
+    />
   );
 }
 

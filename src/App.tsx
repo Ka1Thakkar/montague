@@ -15,6 +15,7 @@ import { ScriptPage } from "./ScriptPage";
 import { editorUndo } from "./ScriptEditor";
 import { Icon } from "./Icon";
 import { THEMES, loadTheme, saveTheme, type Mode } from "./theme";
+import appIcon from "../src-tauri/icons/icon.svg";
 import "./App.css";
 
 /// Where playback is. `rate` is its speed: 1 normally, 2 for twice as
@@ -281,10 +282,10 @@ function App() {
   // while the picture is in this window.
   useLayoutEffect(() => {
     if (previewHost !== "main") return;
-    const scale = window.devicePixelRatio;
     if (page === "script") {
-      // The page has no hole for it; shrink it to nothing until it's back.
-      invoke("preview_set_rect", { x: 0, y: 0, width: 0, height: 0, scale }).catch(fail);
+      // The Script page is opaque and covers the picture, so it stays where
+      // it is: coming back then shows it in place at once, where moving it
+      // back would leave a frame of see-through window first.
       if (latest.current.position.playing) invoke("preview_pause").catch(fail);
       return;
     }
@@ -646,11 +647,10 @@ function App() {
 
   return (
     <div className="app">
-      <header className="top">
-        <span className="logo" aria-hidden>
-          <b>M</b>
-        </span>
-        <div className="proj">
+      {/* The window's title bar: drag it by its empty parts. */}
+      <header className="top" data-tauri-drag-region>
+        <img className="logo" src={appIcon} alt="" data-tauri-drag-region />
+        <div className="proj" data-tauri-drag-region>
           <span className="proj-name">
             {name}
             {snapshot?.dirty && <span className="faint" title="Unsaved changes"> • edited</span>}
@@ -664,7 +664,7 @@ function App() {
             </button>
           ))}
         </nav>
-        <span className="spacer" />
+        <span className="spacer" data-tauri-drag-region />
         <button className="ghost" onClick={importMedia} title="Import media (⌘I)">
           <Icon name="import" /> Import
         </button>

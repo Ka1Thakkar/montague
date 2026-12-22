@@ -7,6 +7,7 @@ import { PreviewWindow } from "./PreviewWindow";
 import { followTheme } from "./theme";
 
 followTheme();
+if (navigator.userAgent.includes("Mac")) document.documentElement.classList.add("mac");
 
 // Every window loads this page; its label says which view it is.
 const label = getCurrentWindow().label;
