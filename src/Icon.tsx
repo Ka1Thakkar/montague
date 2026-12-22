@@ -35,6 +35,14 @@ const PATHS = {
       <rect x="4.5" y="5.5" width="7" height="5" rx=".5" strokeDasharray="1.5 1.5" />
     </>
   ),
+  inspect: (
+    <>
+      <path d="M2 4.5h7M12.5 4.5H14M2 11.5h1.5M7 11.5h7" />
+      <circle cx="10.7" cy="4.5" r="1.7" />
+      <circle cx="5.2" cy="11.5" r="1.7" />
+    </>
+  ),
+  freeze: <path d="M8 2v12M2.8 5l10.4 6M13.2 5 2.8 11" />,
   picture: (
     <>
       <rect x="2" y="3" width="12" height="10" rx="1" />

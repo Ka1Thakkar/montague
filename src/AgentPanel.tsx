@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { Changeset } from "./project";
@@ -84,6 +84,7 @@ export function AgentPanel({
   onError,
   onDetach,
   onFold,
+  head,
   onSettings,
 }: {
   changesets: Changeset[];
@@ -96,6 +97,8 @@ export function AgentPanel({
   onDetach?: () => void;
   /// Folds the panel to the rail beside it; absent in a window of its own.
   onFold?: () => void;
+  /// Tabs to show in place of its name.
+  head?: ReactNode;
   /// Opens Settings › Agents; absent in a window of its own.
   onSettings?: () => void;
 }) {
@@ -201,7 +204,7 @@ export function AgentPanel({
   return (
     <aside className={onDetach ? "agent" : "agent standalone"} hidden={!shown}>
       <div className="agent-head">
-        <span className="agent-title">Agent</span>
+        {head ?? <span className="agent-title">Agent</span>}
         <span className="spacer" />
         <button className="ghost icon" onClick={newConversation} aria-label="New conversation" title="Start another conversation; others carry on">
           <Icon name="plus" />
@@ -212,7 +215,7 @@ export function AgentPanel({
           </button>
         )}
         {onFold && (
-          <button className="ghost icon" onClick={onFold} aria-label="Hide" title="Hide the agent">
+          <button className="ghost icon" onClick={onFold} aria-label="Hide" title="Hide this panel">
             <Icon name="close" />
           </button>
         )}

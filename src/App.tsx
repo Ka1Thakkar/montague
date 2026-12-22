@@ -12,7 +12,7 @@ import { SHOW_PROPOSAL, sameMoment, useReview, type Focus } from "./review";
 import { AgentPanel } from "./AgentPanel";
 import { SpeechStatus, useSpeech } from "./Speech";
 import { Settings, type Section } from "./Settings";
-import { SPEEDS, useBin, useProxiesPref, useSafeAreas, useSpeed } from "./prefs";
+import { SPEEDS, useBin, useSide, type Side, useProxiesPref, useSafeAreas, useSpeed } from "./prefs";
 import { nextShuttleRate } from "./shuttle";
 import { Guides, GuidesMenu } from "./Guides";
 import { useView } from "./view";
@@ -21,8 +21,6 @@ import { PANELS, Splitter, useLayout } from "./Splitter";
 import { Timecode } from "./Timecode";
 import { Meters } from "./Meters";
 import { Menu } from "./Menu";
-import { SoundMenu } from "./SoundMenu";
-import { PictureMenu } from "./PictureMenu";
 import { Placer } from "./Placer";
 import { TitleMenu } from "./TitleMenu";
 import { refreshPictures, retryMedia } from "./clipMedia";
@@ -30,8 +28,7 @@ import { ExportDialog } from "./ExportDialog";
 import { EXPORT_FORMATS, type ExportOptions } from "./exports";
 import { ProjectSettings } from "./ProjectSettings";
 import { MediaBin } from "./MediaBin";
-import { SpeedMenu } from "./SpeedMenu";
-import { TransitionMenu, type ClipEdge } from "./TransitionMenu";
+import { Inspector, type ClipEdge } from "./Inspector";
 import { shapeOf, sizeIn, usePlacing, useTitleSize } from "./placement";
 import { ScriptPage } from "./ScriptPage";
 import { editorUndo } from "./ScriptEditor";
@@ -154,8 +151,17 @@ function App() {
   const { layout, resize } = useLayout(root);
   const [page, setPage] = useState<Page>(() => (localStorage.getItem(PAGE_KEY) === "script" ? "script" : "edit"));
   useEffect(() => localStorage.setItem(PAGE_KEY, page), [page]);
-  const agentShown = docks[page];
-  const setAgentShown = useCallback((shown: boolean) => setDocks((d) => ({ ...d, [page]: shown })), [page]);
+  const sideShown = docks[page];
+  const setSideShown = useCallback((shown: boolean) => setDocks((d) => ({ ...d, [page]: shown })), [page]);
+  const [chosenSide, setSide] = useSide();
+  /// Opens the panel beside the page on one of its tabs.
+  const openSide = useCallback(
+    (tab: Side) => {
+      setSide(tab);
+      setSideShown(true);
+    },
+    [setSide, setSideShown],
+  );
   const changesets = snapshot?.changesets ?? [];
 
   useEffect(() => {
@@ -178,14 +184,14 @@ function App() {
   /// What agents propose, shown on the timeline.
   const { review, show: showReview, hide: hideReview } = useReview(session, project, changesets);
   /// Which side the user picked, for the proposals it was picked for.
-  const [side, setSide] = useState<{ key: string; proposed: boolean } | null>(null);
+  const [picked, setPicked] = useState<{ key: string; proposed: boolean } | null>(null);
   const reviewKey = review ? `${session}-${review.focus.changeset}-${review.focus.proposal}` : "";
   // Things removed show on the timeline as it is; things only added or
   // adjusted, on
   // the timeline as it would be. That one also plays, so it only comes up
   // unasked when there's nothing to interrupt.
   const onlyAdds = review !== null && !review.removed.length && (review.added.length > 0 || review.rearranged || review.adjusted > 0);
-  const proposedShown = review !== null && (side?.key === reviewKey ? side.proposed : onlyAdds && (review.asked || !hasClips));
+  const proposedShown = review !== null && (picked?.key === reviewKey ? picked.proposed : onlyAdds && (review.asked || !hasClips));
   const changes = useMemo(
     () => review && (proposedShown ? { kind: "added" as const, spans: review.added } : { kind: "removed" as const, spans: review.removed }),
     [review, proposedShown],
@@ -203,7 +209,7 @@ function App() {
     const { proposedShown, reviewKey } = latest.current;
     if (proposedShown) {
       landAt.current = at ?? null;
-      setSide({ key: reviewKey, proposed: false });
+      setPicked({ key: reviewKey, proposed: false });
     }
     return proposedShown;
   }, []);
@@ -366,7 +372,7 @@ function App() {
       window.removeEventListener("resize", send);
       window.removeEventListener(PANELS, send);
     };
-  }, [fail, previewHost, page, binShown, agentShown, agentDetached]);
+  }, [fail, previewHost, page, binShown, sideShown, agentDetached]);
 
   /// Asks before throwing away unsaved changes.
   const confirmDiscard = useCallback(async () => {
@@ -616,7 +622,9 @@ function App() {
     if (!added?.length) return;
     adding.current = null;
     setSelection(new Set(added));
-  }, [project]);
+    // To write in it.
+    openSide("inspector");
+  }, [project, openSide]);
   /// Holds the frame at the playhead: the selected clip's when it is there.
   const freeze = () => {
     const { snapshot: s, selection: ids } = latest.current;
@@ -789,6 +797,11 @@ function App() {
       if (latest.current.page === "script" || latest.current.settings || latest.current.dialog) return;
       const target = e.target instanceof HTMLElement ? e.target : null;
       if (target?.closest(TEXT)) return;
+      // So has a control reached in the inspector; Escape leaves it.
+      if (target?.closest(".insp-body") && !e.metaKey && !e.ctrlKey) {
+        if (e.code === "Escape") target.blur();
+        return;
+      }
       // An open panel has its own keys, and a slider the ones that move it.
       const slides = /^(Arrow|Home|End|Page)/.test(e.code) && target?.closest('input[type="range"]');
       if ((slides || target?.closest(".menu")) && !e.metaKey && !e.ctrlKey) return;
@@ -915,15 +928,6 @@ function App() {
     );
   }, [project, selection]);
 
-  /// The selected clips whose sound is heard.
-  const withSound = useMemo(
-    () =>
-      (project?.tracks ?? []).flatMap((t) =>
-        t.locked ? [] : t.clips.filter((c) => selection.has(c.id) && c.sound && project!.media[String(c.media)]?.hasAudio),
-      ),
-    [project, selection],
-  );
-
   /// The selected clips whose picture can be placed.
   const withPicture = useMemo(
     () =>
@@ -931,14 +935,13 @@ function App() {
     [project, selection],
   );
   const { tried, attempt, place } = usePlacing(project, fail);
-  const selectedClips = useMemo(() => (project?.tracks ?? []).flatMap((t) => (t.locked ? [] : t.clips.filter((c) => selection.has(c.id)))), [project, selection]);
-  const withSpeed = useMemo(() => selectedClips.filter((c) => !c.title && c.speed !== 0 && !project!.media[String(c.media)]?.still), [selectedClips, project]);
-  /// Which end of them the transition panel is about.
-  const [edge, setEdge] = useState<ClipEdge>("start");
+  /// The transition last pressed, for the inspector to bring into view.
+  const [asked, setAsked] = useState<{ clip: number; edge: ClipEdge } | null>(null);
   const showTransition = useCallback((clip: number, at: ClipEdge) => {
     setSelection(new Set([clip]));
-    setEdge(at);
-  }, []);
+    setAsked({ clip, edge: at });
+    openSide("inspector");
+  }, [openSide]);
   /// The clip with handles on the picture: the only one selected, when it
   /// is on screen.
   const only = useMemo(() => {
@@ -952,10 +955,9 @@ function App() {
   const placing = onScreen ? only : null;
 
   const titleSize = useTitleSize(placing?.title, project?.settings);
-  const selectedTitles = useMemo(() => withPicture.filter((c) => c.title), [withPicture]);
 
   /// Opens the agent panel, wherever it is.
-  const openAgent = () => (agentDetached ? detachAgent() : setAgentShown(true));
+  const openAgent = () => (agentDetached ? detachAgent() : openSide("agent"));
 
   /// Has the agent build a first cut from a script, in a conversation of
   /// its own, with the panel open on it.
@@ -976,7 +978,21 @@ function App() {
   const finder = navigator.userAgent.includes("Mac") ? "Show in Finder" : "Show in Folder";
 
   const muted = audio.muted || audio.volume === 0;
-  const agentHere = agentShown && !agentDetached;
+  // The Script page has no clips to inspect.
+  const tabs = (["inspector", "agent"] as const).filter((t) => (t === "agent" ? !agentDetached : page === "edit"));
+  const tab = tabs.includes(chosenSide) ? chosenSide : tabs[0];
+  const sideOpen = sideShown ? tab : undefined;
+  const sideHead = (
+    <div className="side-tabs" role="tablist" aria-label="Side panel">
+      {tabs.map((t) => (
+        <button key={t} role="tab" aria-selected={t === tab} onClick={() => setSide(t)}>
+          {t === "inspector" ? "Inspector" : "Agent"}
+          {t === "agent" && changesets.length > 0 && <b>{changesets.length}</b>}
+        </button>
+      ))}
+    </div>
+  );
+  const toggle = (t: Side) => (sideOpen === t ? setSideShown(false) : openSide(t));
 
   return (
     <div className="app" ref={root}>
@@ -1056,14 +1072,19 @@ function App() {
         )}
         <button
           className="ghost icon"
-          onClick={() => (agentHere ? setAgentShown(false) : openAgent())}
-          aria-pressed={agentHere}
+          onClick={() => (agentDetached ? detachAgent() : toggle("agent"))}
+          aria-pressed={sideOpen === "agent"}
           aria-label="Agent"
           title={agentDetached ? "The agent is in its own window" : changesets.length ? "Changes the agent proposed, waiting for you" : "Show or hide the agent"}
         >
           <Icon name="chat" />
           {changesets.length > 0 && <b className="count">{changesets.length}</b>}
         </button>
+        {page === "edit" && (
+          <button className="ghost icon" onClick={() => toggle("inspector")} aria-pressed={sideOpen === "inspector"} aria-label="Inspector" title="Show or hide the selected clips' settings">
+            <Icon name="inspect" />
+          </button>
+        )}
         <button className="ghost icon" onClick={() => setSettings("Appearance")} title="Settings (⌘,)" aria-label="Settings">
           <Icon name="settings" />
         </button>
@@ -1224,15 +1245,38 @@ function App() {
             </div>
           </section>
         )}
-        {agentHere && <Splitter name="side" side="after" label="Resize the agent" now={layout.side} onResize={resize} />}
-        <aside className="side" hidden={!agentHere}>
+        {sideOpen && <Splitter name="side" side="after" label="Resize the side panel" now={layout.side} onResize={resize} />}
+        <aside className="side" hidden={!sideOpen}>
+          {sideOpen === "inspector" && (
+            <Inspector
+              head={
+                <div className="agent-head">
+                  {sideHead}
+                  <span className="spacer" />
+                  <button className="ghost icon" onClick={() => setSideShown(false)} aria-label="Hide" title="Hide this panel">
+                    <Icon name="close" />
+                  </button>
+                </div>
+              }
+              project={project}
+              selection={selection}
+              away={proposedShown}
+              tried={tried}
+              onTry={attempt}
+              onPlace={place}
+              onEdit={edit}
+              asked={asked}
+              onProject={() => setDialog("project")}
+            />
+          )}
           <AgentPanel
             changesets={changesets}
             session={session}
-            shown={agentHere}
+            shown={sideOpen === "agent"}
+            head={sideHead}
             onError={fail}
             onDetach={detachAgent}
-            onFold={() => setAgentShown(false)}
+            onFold={() => setSideShown(false)}
             onSettings={() => setSettings("Agents")}
           />
         </aside>
@@ -1273,21 +1317,17 @@ function App() {
                     <button className="ghost icon" onClick={detachSound} disabled={!selectedVideoWithSound || proposedShown} aria-label="Detach sound" title="Move the clip's sound to an audio track">
                       <Icon name="detach" />
                     </button>
+                    <button
+                      className="ghost icon"
+                      onClick={freeze}
+                      disabled={!hasClips || proposedShown}
+                      aria-label="Freeze frame"
+                      title="Hold the frame at the playhead for 2 seconds, then play on"
+                    >
+                      <Icon name="freeze" />
+                    </button>
                     <span className="divider" />
-                    <SoundMenu clips={proposedShown ? [] : withSound} onEdit={edit} />
-                    {project && (
-                      <PictureMenu
-                        clips={proposedShown ? [] : withPicture}
-                        frame={project.settings}
-                        shape={withPicture[0] ? shapeOf(project, withPicture[0]) : 1}
-                        tried={tried && tried.clip === withPicture[0]?.id ? tried.placement : null}
-                        onTry={(placement) => attempt(withPicture[0].id, placement)}
-                        onPlace={(change, reset) => place(withPicture.map((c) => c.id), change, reset)}
-                      />
-                    )}
-                    <SpeedMenu clips={proposedShown ? [] : withSpeed} disabled={!project || proposedShown} onEdit={edit} onFreeze={freeze} />
-                    <TransitionMenu project={project} clips={proposedShown ? [] : selectedClips} edge={edge} onEdge={setEdge} onEdit={edit} />
-                    <TitleMenu clips={proposedShown ? [] : selectedTitles} disabled={!project || proposedShown} onAdd={addTitle} onEdit={edit} />
+                    <TitleMenu disabled={!project || proposedShown} onAdd={addTitle} />
                     <Menu
                       label={
                         <>
@@ -1342,7 +1382,7 @@ function App() {
                     <ReviewBar
                       review={review}
                       proposed={proposedShown}
-                      onProposed={(proposed) => setSide({ key: reviewKey, proposed })}
+                      onProposed={(proposed) => setPicked({ key: reviewKey, proposed })}
                       onShow={showReview}
                       onHide={() => hideReview(review.changeset.id)}
                     />

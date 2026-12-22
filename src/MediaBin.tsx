@@ -6,7 +6,7 @@ import { baseName, type Edit, type Media, type Project, secs } from "./project";
 const length = (t: number) => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, "0")}`;
 
 /// A frame from a little way in, or a note for sound.
-function Thumb({ media }: { media: Media }) {
+export function Thumb({ media }: { media: Media }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const owner = useRef({}).current;
   const [, redraw] = useReducer((n: number) => n + 1, 0);

@@ -3246,33 +3246,6 @@ table.sheet {
   opacity: 0.45;
 }
 
-.sound-panel {
-  display: grid;
-  gap: 8px;
-  width: 250px;
-  padding: 8px;
-}
-
-.sound-panel label {
-  display: grid;
-  grid-template-columns: 58px minmax(0, 1fr) 62px;
-  align-items: center;
-  gap: 8px;
-}
-
-.sound-panel input[type="range"] {
-  width: 100%;
-  min-width: 0;
-}
-
-.sound-panel p {
-  margin: 0;
-}
-
-.sound-panel input[type="number"] {
-  width: 70px;
-}
-
 /* A clip's volume, when changed, and its fades as the wedge they take off. */
 .tl-clip-gain {
   position: absolute;
@@ -3375,100 +3348,6 @@ table.sheet {
   cursor: grab;
 }
 
-.sound-panel.picture-panel {
-  width: 330px;
-}
-
-.picture-panel .pair {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px 14px;
-}
-
-.picture-panel .pair label {
-  grid-template-columns: minmax(0, 1fr) 64px 16px;
-  gap: 6px;
-}
-
-.picture-panel .pair input[type="number"] {
-  width: 100%;
-}
-
-.picture-panel hr {
-  width: 100%;
-  margin: 2px 0;
-}
-
-.picture-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 6px;
-}
-
-.title-panel textarea {
-  width: 100%;
-  resize: vertical;
-}
-
-.title-panel .title-styles {
-  display: grid;
-  grid-template-columns: repeat(4, auto);
-  gap: 6px;
-}
-
-.menu .title-styles button,
-.menu .title-row button {
-  justify-content: center;
-  width: auto;
-  height: 24px;
-  padding: 0 8px;
-  background: var(--raised);
-  border: 1px solid var(--line-strong);
-}
-
-.menu .title-row button[aria-pressed="true"] {
-  border-color: var(--accent);
-}
-
-.title-panel .title-row {
-  display: flex;
-  gap: 6px;
-}
-
-.title-panel label.wide {
-  grid-template-columns: 58px minmax(0, 1fr);
-}
-
-.title-panel select {
-  width: 100%;
-  min-width: 0;
-}
-
-.title-panel .pair .title-weight {
-  grid-template-columns: auto minmax(0, 1fr);
-}
-
-.title-panel .title-colour {
-  display: grid;
-  grid-template-columns: 58px 34px minmax(0, 1fr) 40px;
-  align-items: center;
-  gap: 8px;
-}
-
-.title-panel input[type="color"] {
-  width: 34px;
-  height: 22px;
-  padding: 1px;
-  background: var(--sunken);
-  border: 1px solid var(--line-strong);
-  border-radius: 4px;
-}
-
-.title-panel .title-check {
-  display: flex;
-  gap: 6px;
-}
-
 /* A transition, over the clips it runs across. */
 .tl-transition {
   position: absolute;
@@ -3524,10 +3403,6 @@ table.sheet {
   background: color-mix(in srgb, var(--sunken) 70%, transparent);
   color: var(--text);
   font: 9.5px var(--mono);
-}
-
-.speed-panel label:not(.title-check) {
-  grid-template-columns: 58px 64px 16px;
 }
 
 /* The project's files, beside the preview. */
@@ -3853,5 +3728,360 @@ button:active:not(:disabled) {
   *::after {
     animation: none !important;
     transition: none !important;
+  }
+}
+
+/* The panel beside the preview, and its tabs. */
+.side-tabs {
+  display: flex;
+  align-self: stretch;
+  gap: 14px;
+}
+
+.side-tabs button {
+  height: 100%;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: none;
+  color: var(--text-faint);
+}
+
+.side-tabs button:hover {
+  color: var(--text);
+}
+
+.side-tabs button[aria-selected="true"] {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.side-tabs b {
+  color: var(--accent);
+}
+
+/* Inspector (see Inspector.tsx) */
+.inspector {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.insp-body {
+  container-type: inline-size;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.insp-empty {
+  margin: 0;
+  padding: 24px 20px 16px;
+  color: var(--text-faint);
+  text-align: center;
+}
+
+.insp-who {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+}
+
+.insp-who > div {
+  min-width: 0;
+}
+
+.insp-who b,
+.insp-who div span {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.insp-who div span {
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.insp-section {
+  border-top: 1px solid var(--ground);
+}
+
+.insp-head {
+  display: flex;
+  align-items: center;
+  height: 32px;
+  padding-right: 12px;
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.insp-head > button:first-child {
+  flex: 1;
+  justify-content: flex-start;
+  height: 100%;
+  padding: 0 8px;
+  border: none;
+  background: none;
+  font-weight: 600;
+}
+
+.insp-head > button:first-child .i {
+  width: 11px;
+  height: 11px;
+  color: var(--text-faint);
+  transition: transform 120ms ease-out;
+}
+
+.insp-head > button[aria-expanded="true"] .i {
+  transform: rotate(90deg);
+}
+
+.insp-head .insp-reset {
+  width: 22px;
+  height: 22px;
+  margin-right: -4px;
+  padding: 0;
+  justify-content: center;
+  border: none;
+  background: none;
+  color: var(--text-faint);
+}
+
+.insp-head .insp-reset:hover {
+  color: var(--accent);
+}
+
+.insp-reset .i {
+  width: 13px;
+  height: 13px;
+}
+
+.insp-rows {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
+  padding: 0 12px 12px 26px;
+}
+
+.insp-rows.about {
+  padding-left: 12px;
+}
+
+.insp-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 22px;
+  color: var(--text-dim);
+}
+
+.insp-row > span:first-child {
+  flex: 0 0 68px;
+}
+
+.insp-row > input[type="range"] {
+  flex: 1;
+  min-width: 0;
+  background:
+    linear-gradient(var(--text-faint), var(--text-faint)) calc(min(var(--home), var(--now))) 50% / 0 2px no-repeat,
+    linear-gradient(var(--line-strong), var(--line-strong)) center / 100% 2px no-repeat;
+}
+
+/* From where it starts to where it is, once it's been changed. */
+.insp-row > input[type="range"].changed {
+  background:
+    linear-gradient(
+        90deg,
+        transparent min(var(--home), var(--now)),
+        var(--accent) min(var(--home), var(--now)) max(var(--home), var(--now)),
+        transparent max(var(--home), var(--now))
+      )
+      center / 100% 2px no-repeat,
+    linear-gradient(var(--line-strong), var(--line-strong)) center / 100% 2px no-repeat;
+}
+
+.insp-row > input[type="range"].changed::-webkit-slider-thumb {
+  background: var(--accent);
+}
+
+.insp-value {
+  flex: 0 0 64px;
+  width: 64px;
+  height: 22px;
+  padding: 0 6px;
+  overflow: hidden;
+  border: none;
+  border-radius: 4px;
+  background: var(--sunken);
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  line-height: 22px;
+  text-align: right;
+  white-space: nowrap;
+  cursor: ew-resize;
+  touch-action: none;
+}
+
+.insp-value:hover {
+  background: var(--raised);
+}
+
+input.insp-value {
+  cursor: text;
+}
+
+div.insp-value {
+  display: flex;
+  justify-content: flex-end;
+}
+
+@container (max-width: 260px) {
+  .insp-rows {
+    padding-left: 12px;
+  }
+
+  .insp-row > span:first-child {
+    flex-basis: 56px;
+  }
+}
+
+.insp-value i {
+  min-width: 0;
+  margin-right: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-faint);
+  font-style: normal;
+}
+
+/* Two or more side by side share the row. */
+.insp-row > .insp-value + .insp-value,
+.insp-row > .insp-value:has(+ .insp-value),
+.insp-four .insp-value {
+  flex: 1 1 0;
+  width: auto;
+  min-width: 0;
+}
+
+.insp-row:has(.insp-four) {
+  align-items: flex-start;
+}
+
+.insp-row:has(.insp-four) > span {
+  line-height: 22px;
+}
+
+.insp-four {
+  display: grid;
+  flex: 1;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px 8px;
+}
+
+.insp-row select {
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+}
+
+.insp-choices {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  gap: 1px;
+  overflow: hidden;
+  border-radius: 5px;
+}
+
+.insp-italic {
+  flex: 0 0 28px;
+}
+
+.insp-choices button {
+  flex: 1;
+  min-width: 0;
+  justify-content: center;
+  height: 24px;
+  padding: 0 4px;
+  border: none;
+  border-radius: 0;
+  background: var(--sunken);
+  color: var(--text-dim);
+}
+
+.insp-choices button:hover {
+  color: var(--text);
+}
+
+.insp-choices button[aria-pressed="true"] {
+  background: var(--raised);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.insp-check {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 22px;
+  color: var(--text-dim);
+}
+
+.insp-check input {
+  margin: 0;
+}
+
+.insp-do {
+  justify-self: start;
+}
+
+.insp-rows textarea {
+  width: 100%;
+  resize: none;
+}
+
+.insp-rows input[type="color"] {
+  flex: 1;
+  width: 0;
+  height: 22px;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--line-strong);
+  border-radius: 4px;
+  background: none;
+}
+
+.insp-rows input[type="color"]::-webkit-color-swatch-wrapper {
+  padding: 0;
+}
+
+.insp-rows input[type="color"]::-webkit-color-swatch {
+  border: none;
+}
+
+.insp-edge {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
+}
+
+.insp-edge + .insp-edge {
+  margin-top: 5px;
+}
+
+/* Points it out, then leaves it be. */
+.insp-edge.asked select {
+  animation: insp-asked 1.6s ease-out;
+}
+
+@keyframes insp-asked {
+  0%,
+  50% {
+    border-color: var(--accent);
   }
 }

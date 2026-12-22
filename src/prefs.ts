@@ -60,6 +60,13 @@ const cropGuide = (raw: string | null) => (raw && /^\d+:\d+$/.test(raw) ? raw : 
 export const useCropGuide = () => usePref("montague.guides.crop", cropGuide, (c) => c ?? "");
 /// Whether the project's files show beside the preview.
 export const useBin = () => usePref("montague.bin", onOff(true), showOnOff);
+/// The inspector's sections that are folded away.
+const names = (raw: string | null): string[] => (raw ? raw.split(",") : []);
+export const useFolded = () => usePref("montague.inspector.folded", names, String);
+/// Which panel is beside the preview.
+export type Side = "inspector" | "agent";
+const side = (raw: string | null): Side => (raw === "agent" ? "agent" : "inspector");
+export const useSide = () => usePref("montague.side", side, String);
 /// How fast Play plays, for reviewing long cuts.
 export const SPEEDS = [1, 1.5, 2];
 const speed = (raw: string | null) => (SPEEDS.includes(Number(raw)) ? Number(raw) : 1);
