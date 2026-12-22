@@ -34,7 +34,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use audio::Volume;
 use player::PlayerCmd;
 
-use crate::project::{ClipId, Placement};
+use crate::project::{ClipId, Color, Placement};
 
 pub struct Plane {
     pub data: Vec<u8>,
@@ -74,6 +74,17 @@ pub struct Layer {
     /// How big it is at a scale of 1, as parts of the timeline's frame, for
     /// a title. Footage is fitted in the frame instead.
     pub own_size: Option<(f64, f64)>,
+    pub effect: Effect,
+}
+
+/// What a transition does to a layer, besides moving or fading it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Effect {
+    /// A colour it is mixed with, and how much of it, from 0 to 1.
+    pub tint: Option<(Color, f64)>,
+    /// The only part of the timeline's frame it is drawn in: left, top,
+    /// right and bottom, from 0 to 1.
+    pub window: Option<[f64; 4]>,
 }
 
 /// What a frame of the timeline shows: the layers that can be seen, bottom
@@ -94,7 +105,7 @@ impl Picture {
     /// with nothing to blend: then it needs no compositing.
     pub fn plain(&self) -> Option<&Arc<VideoFrame>> {
         match &self.layers[..] {
-            [only] if only.placement == Placement::default() && only.own_size.is_none() && only.frame.alpha.is_none() => Some(&only.frame),
+            [only] if only.placement == Placement::default() && only.own_size.is_none() && only.effect == Effect::default() && only.frame.alpha.is_none() => Some(&only.frame),
             _ => None,
         }
     }

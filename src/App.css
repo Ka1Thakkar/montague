@@ -3313,3 +3313,42 @@ table.sheet {
   display: flex;
   gap: 6px;
 }
+
+/* A transition, over the clips it runs across. */
+.tl-transition {
+  position: absolute;
+  bottom: 3px;
+  z-index: 2;
+  height: 15px;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--text) 45%, transparent);
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--sunken) 78%, transparent);
+}
+
+.tl-transition::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: color-mix(in srgb, var(--text) 60%, transparent);
+  clip-path: polygon(0 0, 100% 100%, 100% 0, 0 100%);
+}
+
+.tl-transition.start::after {
+  clip-path: polygon(0 100%, 100% 0, 100% 100%);
+}
+
+.tl-transition.end::after {
+  clip-path: polygon(0 0, 100% 100%, 0 100%);
+}
+
+.tl-transition:hover,
+.tl-transition:focus-visible {
+  border-color: var(--accent);
+}
+
+.tl-row.locked .tl-transition,
+.timeline.picture .tl-transition {
+  pointer-events: none;
+}

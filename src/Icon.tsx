@@ -35,6 +35,7 @@ const PATHS = {
       <rect x="8" y="8" width="4.5" height="3.5" rx=".5" fill="currentColor" stroke="none" />
     </>
   ),
+  transition: <path d="M2.5 3.5v9l11-9v9z" />,
   text: <path d="M3 5V3h10v2M8 3v10M6 13h4" />,
   sound: <path d="M2.5 6h2.5l3.5-3v10L5 10H2.5zM11 5.5a3.5 3.5 0 0 1 0 5" />,
   muted: <path d="M2.5 6h2.5l3.5-3v10L5 10H2.5zM11 6l3 4M14 6l-3 4" />,

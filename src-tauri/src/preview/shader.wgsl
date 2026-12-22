@@ -17,6 +17,8 @@ struct Params {
     full_range: u32,
     // 1 to soften the edges, when they cross the pixels at an angle.
     soften: u32,
+    // A colour to mix it with, and in w, how much of it.
+    tint: vec4<f32>,
 };
 
 @group(0) @binding(0) var tex_y: texture_2d<f32>;
@@ -64,7 +66,8 @@ fn colour(uv: vec2<f32>) -> vec4<f32> {
         rgb = vec3(y + 1.402 * v, y - 0.344136 * u - 0.714136 * v, y + 1.772 * u);
     }
     let a = textureSampleLevel(tex_a, samp, uv, 0.0).r;
-    return vec4(clamp(rgb, vec3(0.0), vec3(1.0)) * a, a);
+    let mixed = mix(clamp(rgb, vec3(0.0), vec3(1.0)), params.tint.rgb, params.tint.w);
+    return vec4(mixed * a, a);
 }
 
 @fragment

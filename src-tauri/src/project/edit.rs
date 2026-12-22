@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::model::{Clip, ClipId, EditError, Level, Media, MediaId, Op, Project, Track, TrackId, TrackKind};
 use super::time::Time;
+use super::transition::{Transition, TransitionKind};
 
 /// Registers a source file.
 pub fn add_media(project: &Project, path: PathBuf, duration: Time, has_video: bool, has_audio: bool) -> Op {
@@ -25,19 +26,20 @@ pub fn append(project: &Project, track: TrackId, media: MediaId) -> Result<Op, E
     let start = project.track(track).ok_or(EditError::UnknownTrack(track))?.end();
     let duration = project.media.get(&media).ok_or(EditError::UnknownMedia(media))?.duration;
     let id = ClipId(project.new_id());
-    Ok(Op::AddClip { track, clip: Clip { id, media, start, source_in: Time::ZERO, duration, sound: true, level: Default::default(), placement: Default::default(), title: None } })
+    Ok(Op::AddClip { track, clip: Clip { id, media, start, source_in: Time::ZERO, duration, sound: true, level: Default::default(), placement: Default::default(), title: None, enter: None, exit: None } })
 }
 
 /// `c` as two clips meeting at `at`, which is inside it. The first keeps its
-/// id and its fade in, and the second its fade out.
+/// id and how it comes on, and the second how it goes off.
 fn halves(project: &Project, c: &Clip, at: Time) -> (Clip, Clip) {
-    let head = Clip { duration: at - c.start, level: Level { fade_out: Time::ZERO, ..c.level }, ..c.clone() };
+    let head = Clip { duration: at - c.start, level: Level { fade_out: Time::ZERO, ..c.level }, exit: None, ..c.clone() };
     let tail = Clip {
         id: ClipId(project.new_id()),
         start: at,
         source_in: c.source_in + (at - c.start),
         duration: c.end() - at,
         level: Level { fade_in: Time::ZERO, ..c.level },
+        enter: None,
         ..c.clone()
     };
     (head, tail)
@@ -243,14 +245,15 @@ pub fn restore(project: &Project, cut: &Cut, from: Time, to: Time) -> Vec<Op> {
             removes.push(Op::RemoveClip { id: a.id });
         }
         let duration = len + join_after.map_or(Time::ZERO, |a| a.duration);
+        let exit = join_after.map_or(join_before.and_then(|b| b.exit), |a| a.exit);
         places.push(match join_before {
             Some(b) => {
                 let level = Level { fade_out: join_after.map_or(b.level.fade_out, |a| a.level.fade_out), ..b.level };
-                Op::SetClip { track: track.id, clip: Clip { duration: b.duration + duration, level, ..b.clone() } }
+                Op::SetClip { track: track.id, clip: Clip { duration: b.duration + duration, level, exit, ..b.clone() } }
             }
             None => {
                 let level = Level { gain, fade_in: Time::ZERO, fade_out: join_after.map_or(Time::ZERO, |a| a.level.fade_out) };
-                let clip = Clip { id: ClipId(project.new_id()), media, start: at, source_in: from, duration, sound, level, placement, title: None };
+                let clip = Clip { id: ClipId(project.new_id()), media, start: at, source_in: from, duration, sound, level, placement, title: None, enter: join_after.and_then(|a| a.enter), exit };
                 Op::AddClip { track: track.id, clip }
             }
         });
@@ -270,7 +273,9 @@ pub fn detach_sound(project: &Project, clip: ClipId, audio_track: TrackId) -> Re
     if track.kind != TrackKind::Video || !c.sound || !has_audio || target.kind != TrackKind::Audio {
         return Err(EditError::WrongTrackKind { clip, track: audio_track });
     }
-    let sound = Clip { id: ClipId(project.new_id()), sound: true, ..c.clone() };
+    // Sound only fades: there is no picture to wipe or push.
+    let fade = |t: Option<Transition>| t.map(|t| Transition { kind: if t.kind == TransitionKind::Dip { t.kind } else { TransitionKind::Dissolve }, ..t });
+    let sound = Clip { id: ClipId(project.new_id()), sound: true, enter: fade(c.enter), exit: fade(c.exit), ..c.clone() };
     Ok(vec![
         Op::SetClip { track: track.id, clip: Clip { sound: false, ..c.clone() } },
         Op::AddClip { track: audio_track, clip: sound },

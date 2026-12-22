@@ -34,8 +34,10 @@ use crate::index::{Index, stills};
 use crate::index::transcript::{Status as TranscriptStatus, Transcripts};
 use crate::project::changeset::{Intent, Mark};
 use crate::project::edit::Edge;
-use crate::project::session::{CropChange, Edit, PlacementChange, Session};
-use crate::project::{Align, ClipId, CueClass, CueEntry, CueKey, CueKind, CueRef, MediaId, Placement, Project, TitleChange, TitleStyle, TrackId, TrackKind};
+use crate::project::session::{CropChange, Edit, NewTransition, PlacementChange, Session};
+use crate::project::{
+    Align, ClipId, CueClass, CueEntry, CueKey, CueKind, CueRef, Direction, MediaId, Passage, Placement, Project, TitleChange, TitleStyle, TrackId, TrackKind, TransitionKind,
+};
 
 /// What a call to [`Desk::with_session`] changed, so the app can tell the UI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -619,6 +621,48 @@ pub struct SetTitle {
     label: Option<String>,
 }
 
+#[derive(Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum TransitionParam {
+    /// None: straight from one to the next.
+    Cut,
+    /// One picture fades into the other.
+    Dissolve,
+    /// Fades to a colour, then from it.
+    Dip,
+    /// An edge crosses the frame, with the new picture behind it.
+    Wipe,
+    /// The new picture pushes the old one out.
+    Push,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum DirectionParam {
+    #[default]
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SetTransition {
+    clips: Vec<u64>,
+    /// Which end of the clips. Where two meet there is one transition
+    /// between them, set from either side.
+    edge: EdgeParam,
+    kind: TransitionParam,
+    /// Seconds; 0.5 when not given. It never takes more than half of a clip.
+    length: Option<f64>,
+    /// The way a wipe or push moves.
+    #[serde(default)]
+    direction: DirectionParam,
+    /// What a dip fades through, as #rrggbb; black when not given.
+    color: Option<String>,
+    label: Option<String>,
+}
+
 #[derive(Deserialize, JsonSchema)]
 pub struct SetTrack {
     track: u64,
@@ -634,6 +678,18 @@ pub struct SetTrack {
 pub struct NameChangeset {
     /// What the changes are for, e.g. "Tighten the intro".
     title: String,
+}
+
+fn transition(p: &Passage) -> serde_json::Value {
+    let t = &p.transition;
+    json!({
+        "kind": t.kind,
+        "start": secs(p.from),
+        "end": secs(p.to),
+        "betweenClips": p.across,
+        "direction": matches!(t.kind, TransitionKind::Wipe | TransitionKind::Push).then_some(t.direction),
+        "color": (t.kind == TransitionKind::Dip).then_some(t.color),
+    })
 }
 
 fn ok(value: serde_json::Value) -> Result<CallToolResult, ErrorData> {
@@ -823,7 +879,7 @@ fn describe(project: &Project) -> serde_json::Value {
             "muted": t.muted,
             "hidden": t.hidden,
             "locked": t.locked,
-            "clips": t.clips.iter().map(|c| json!({
+            "clips": t.clips.iter().enumerate().map(|(i, c)| json!({
                 "id": c.id.0,
                 "media": c.title.is_none().then_some(c.media.0),
                 "title": c.title,
@@ -836,6 +892,8 @@ fn describe(project: &Project) -> serde_json::Value {
                 "fadeIn": secs(c.level.fade_in),
                 "fadeOut": secs(c.level.fade_out),
                 "picture": (t.kind == TrackKind::Video && c.placement != Placement::default()).then_some(c.placement),
+                "transitionIn": t.entering(i).as_ref().map(transition),
+                "transitionOut": t.leaving(i).as_ref().map(transition),
             })).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
     })
@@ -1580,6 +1638,34 @@ impl Tools {
         }
     }
 
+    #[tool(description = "Propose how clips come on at their start or go off at their end: a dissolve, a dip through a colour, a wipe, a push, or a plain cut. Between two clips that meet it runs either side of the cut, showing and playing a little of what was cut off each. Their sound fades along with it, on audio tracks too, which crossfades music. A clip with nothing beside it fades in from, or out to, what is below. Straight cuts suit most edits: keep transitions for changes of subject or time.")]
+    fn set_transition(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<SetTransition>) -> Result<CallToolResult, ErrorData> {
+        let kind = match p.kind {
+            TransitionParam::Cut => None,
+            TransitionParam::Dissolve => Some(TransitionKind::Dissolve),
+            TransitionParam::Dip => Some(TransitionKind::Dip),
+            TransitionParam::Wipe => Some(TransitionKind::Wipe),
+            TransitionParam::Push => Some(TransitionKind::Push),
+        };
+        let direction = match p.direction {
+            DirectionParam::Left => Direction::Left,
+            DirectionParam::Right => Direction::Right,
+            DirectionParam::Up => Direction::Up,
+            DirectionParam::Down => Direction::Down,
+        };
+        let color = match p.color.map(|c| c.parse()).transpose() {
+            Ok(color) => color,
+            Err(why) => return refuse(why),
+        };
+        let edge = match p.edge {
+            EdgeParam::Start => Edge::Start,
+            EdgeParam::End => Edge::End,
+        };
+        let clips = p.clips.into_iter().map(ClipId).collect();
+        let transition = kind.map(|kind| NewTransition { kind, length: p.length, direction, color });
+        self.propose_edit(&context, p.label, "Change a transition", Edit::SetTransition { clips, edge, transition })
+    }
+
     #[tool(description = "Propose renaming a track, muting its sound or hiding its picture. Only the user locks and unlocks tracks; what is on a locked track can't be changed.")]
     fn set_track(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<SetTrack>) -> Result<CallToolResult, ErrorData> {
         let edit = Edit::SetTrack { track: TrackId(p.track), name: p.name, muted: p.muted, hidden: p.hidden, locked: None };
@@ -1612,6 +1698,7 @@ impl ServerHandler for Tools {
                  Screen and asset cues leave placeholders: get_shot_list says what the user must supply, and fill_shot places the files they bring. \
                  Lay pictures over others with place_on_top, and place, size and crop them with set_picture. \
                  Put words on screen with add_title, such as for a script's text and card cues. \
+                 Soften a change of subject with set_transition. \
                  Changes you ask for are proposals: they go into your changeset, which the user reviews and applies in \
                  Montague. Prefer cut_media_ranges for removing material, since media time stays right as the timeline changes.",
             )

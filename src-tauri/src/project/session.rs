@@ -4,7 +4,7 @@
 //! Independent of Tauri and FFmpeg (imports arrive already probed), so it is
 //! tested headless.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -16,7 +16,8 @@ use super::edit;
 use super::model::{Clip, ClipId, Crop, EditError, History, Level, MediaId, Placement, Op, Project, ScriptDoc, ScriptId, Settings, Track, TrackId, TrackKind, Transaction};
 use super::store::{self, StoreError};
 use super::time::{Rate, Time};
-use super::title::{TitleChange, TitleStyle};
+use super::title::{Color, TitleChange, TitleStyle};
+use super::transition::{Direction, Transition, TransitionKind};
 
 pub const PROJECT_EXTENSION: &str = "montague";
 
@@ -25,6 +26,9 @@ const TITLE_LABEL: &str = "Change Title";
 
 /// How long a new title shows for, seconds.
 const TITLE_SECS: f64 = 4.0;
+
+/// How long a new transition takes, seconds.
+const TRANSITION_SECS: f64 = 0.5;
 
 /// What import needs to know about a file, read by the caller.
 #[derive(Clone, Debug)]
@@ -117,6 +121,15 @@ pub enum Edit {
     },
     /// Changes what titles say or how they look.
     SetTitle { clips: Vec<ClipId>, change: Box<TitleChange> },
+    /// Sets how clips come on at their start, or go off at their end; `None`
+    /// is all at once. Where two clips meet there is one transition between
+    /// them, set from either side.
+    SetTransition {
+        clips: Vec<ClipId>,
+        edge: edit::Edge,
+        #[serde(default)]
+        transition: Option<NewTransition>,
+    },
     /// Puts copies of clips at timeline time `at`, spaced as they were. They
     /// replace what is there, or with `insert`, everything from there on
     /// moves along to make room.
@@ -137,6 +150,21 @@ pub enum Edit {
         #[serde(default)]
         locked: Option<bool>,
     },
+}
+
+/// A [`Transition`] as asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewTransition {
+    pub kind: TransitionKind,
+    /// Seconds; [`TRANSITION_SECS`] when not given.
+    #[serde(default)]
+    pub length: Option<f64>,
+    #[serde(default)]
+    pub direction: Direction,
+    /// Black when not given.
+    #[serde(default)]
+    pub color: Option<Color>,
 }
 
 /// Changes to a [`Placement`], in its units.
@@ -805,6 +833,9 @@ pub(super) fn edit_ops(project: &Project, edit: &Edit) -> Result<(&'static str, 
         Edit::Overlay { media, at, from, length } => ("Add on Top", overlay(project, *media, *at, *from, *length)?),
         Edit::AddTitle { at, length, style, title, change } => ("Add Title", add_title(project, *at, *length, *style, title, change)?),
         Edit::SetTitle { clips, change } => (TITLE_LABEL, set_title(project, clips, change)?),
+        Edit::SetTransition { clips, edge, transition } => {
+            (if transition.is_some() { "Transition" } else { "Remove Transition" }, set_transition(project, clips, *edge, *transition)?)
+        }
         Edit::Paste { clips, at, insert } => (if *insert { "Insert" } else { "Paste" }, paste(project, clips, *at, *insert)?),
         Edit::AddTrack { track } => {
             let index = if *track == TrackKind::Video { 0 } else { project.tracks.len() };
@@ -905,6 +936,8 @@ fn overlay(project: &Project, media: MediaId, at: f64, from: Option<f64>, length
         level: Default::default(),
         placement: Default::default(),
         title: None,
+        enter: None,
+        exit: None,
     };
     lay_on_top(project, clip)
 }
@@ -946,6 +979,8 @@ fn add_title(project: &Project, at: f64, length: Option<f64>, style: TitleStyle,
         level: Default::default(),
         placement: placement.clamped(),
         title: Some(title.clamped()),
+        enter: None,
+        exit: None,
     };
     lay_on_top(project, clip)
 }
@@ -972,6 +1007,53 @@ fn set_title(project: &Project, clips: &[ClipId], change: &TitleChange) -> Resul
     // All of them, even those already like that: undoing this then restores
     // each one, whatever joins the same step.
     Ok(if changed { ops } else { Vec::new() })
+}
+
+fn set_transition(project: &Project, clips: &[ClipId], edge: edit::Edge, new: Option<NewTransition>) -> Result<Vec<Op>, SessionError> {
+    let rate = project.settings.rate;
+    let transition = match new {
+        None => None,
+        Some(new) => {
+            let length = new.length.unwrap_or(TRANSITION_SECS);
+            if !length.is_finite() {
+                return Err(SessionError::Nothing("a transition's length must be a number"));
+            }
+            let length = snap(length.min(Transition::LONGEST.as_secs_f64()), rate).clamp(rate.frame(), Transition::LONGEST);
+            // Always solid: it is what shows when neither picture does.
+            let color = Color { a: 255, ..new.color.unwrap_or(Color::BLACK) };
+            Some(Transition { kind: new.kind, length, direction: new.direction, color })
+        }
+    };
+    // A clip can change at both ends, from the clips either side of it.
+    let mut changed: BTreeMap<ClipId, (TrackId, Clip)> = BTreeMap::new();
+    let mut found = false;
+    for (ti, ci) in clips.iter().filter_map(|&id| project.find_clip(id)) {
+        found = true;
+        let track = &project.tracks[ti];
+        // The clips that end and start there.
+        let (before, after) = match edge {
+            edit::Edge::Start => (ci.checked_sub(1).filter(|&p| track.clips[p].end() == track.clips[ci].start), Some(ci)),
+            edit::Edge::End => (Some(ci), Some(ci + 1).filter(|&n| track.clips.get(n).is_some_and(|n| n.start == track.clips[ci].end()))),
+        };
+        let mut change = |i: usize, set: &dyn Fn(&mut Clip)| {
+            let c = &track.clips[i];
+            set(&mut changed.entry(c.id).or_insert_with(|| (track.id, c.clone())).1);
+        };
+        if let Some(before) = before {
+            change(before, &|c| c.exit = transition.filter(|_| after.is_none()));
+        }
+        if let Some(after) = after {
+            change(after, &|c| c.enter = transition);
+        }
+    }
+    if !found {
+        return Err(SessionError::Nothing("no clip selected"));
+    }
+    Ok(changed
+        .into_iter()
+        .filter(|(id, (_, clip))| project.clip(*id).is_some_and(|(_, was)| was != clip))
+        .map(|(_, (track, clip))| Op::SetClip { track, clip })
+        .collect())
 }
 
 fn paste(project: &Project, clips: &[Copied], at: f64, insert: bool) -> Result<Vec<Op>, SessionError> {
@@ -1127,6 +1209,8 @@ fn ripple_delete(project: &Project, clips: &[ClipId]) -> Result<Vec<Op>, Session
 
 fn detach_sound(project: &Project, clips: &[ClipId]) -> Result<Vec<Op>, SessionError> {
     let mut draft = Draft::new(project);
+    // Sounds that were crossfaded with the clip before.
+    let mut crossed = Vec::new();
     for &id in clips {
         let Some((track, clip)) = draft.project.clip(id) else { continue };
         let has_audio = draft.project.media.get(&clip.media).is_some_and(|m| m.has_audio);
@@ -1134,6 +1218,7 @@ fn detach_sound(project: &Project, clips: &[ClipId]) -> Result<Vec<Op>, SessionE
             continue;
         }
         let (start, end) = (clip.start, clip.end());
+        let across = clip.enter.is_some() && track.clips.iter().any(|c| c.end() == start);
         let free = draft.project.tracks.iter().find(|t| {
             t.kind == TrackKind::Audio && !t.locked && t.clips.iter().all(|c| c.end() <= start || c.start >= end)
         });
@@ -1146,10 +1231,22 @@ fn detach_sound(project: &Project, clips: &[ClipId]) -> Result<Vec<Op>, SessionE
             }
         };
         let ops = edit::detach_sound(&draft.project, id, target)?;
+        if across {
+            crossed.extend(ops.iter().flat_map(Op::created_ids).map(ClipId));
+        }
         draft.apply(ops)?;
     }
     if draft.ops.is_empty() {
         return Err(SessionError::Nothing("no selected video clip has sound to detach"));
+    }
+    // Detached without the one before, there is nothing to crossfade with,
+    // and fading in by itself would leave a dip.
+    for id in crossed {
+        let Some((track, clip)) = draft.project.clip(id) else { continue };
+        if !track.clips.iter().any(|c| c.end() == clip.start) {
+            let op = Op::SetClip { track: track.id, clip: Clip { enter: None, ..clip.clone() } };
+            draft.apply([op])?;
+        }
     }
     Ok(draft.ops)
 }

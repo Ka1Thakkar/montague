@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex};
 use super::decode::{self, Error};
 use super::frames::{FrameSource, Prepared, ready_bytes};
 use super::titles::{self, Drawn};
-use super::{Layer, Picture, VideoFrame};
-use crate::project::{Clip, ClipId, MediaId, Placement, Project, Rate, Time, Title, TrackKind};
+use super::{Effect, Layer, Picture, VideoFrame};
+use crate::project::{Clip, ClipId, Direction, MediaId, Passage, Placement, Project, Rate, Time, Title, TrackKind, TransitionKind};
 
 /// Media files kept open at once, unless more are on screen together. Each
 /// holds a decoder and a frame cache.
@@ -61,6 +61,14 @@ struct Source {
     /// When it was last used.
     used: u64,
     frames: FrameSource,
+}
+
+/// A clip as it is to be drawn: where it is placed, unless a transition is
+/// moving or fading it, and what else that does to it.
+struct Shot {
+    clip: Clip,
+    placement: Placement,
+    effect: Effect,
 }
 
 /// A clip on screen, played on from where it is.
@@ -262,39 +270,96 @@ impl TimelineVideo {
         self.tried = tried;
     }
 
-    /// The clips at `t` on the tracks that aren't hidden, top to bottom,
-    /// leaving out any too see-through to matter.
-    fn clips_at(&self, t: Time) -> Vec<Clip> {
+    /// The clips to draw at `t`, from the tracks that aren't hidden, top to
+    /// bottom, leaving out any too see-through to matter.
+    fn shots_at(&self, t: Time) -> Vec<Shot> {
+        // The middle of the frame, so a transition is as far from its start
+        // on its first frame as it is from its end on its last.
+        let middle = t + Time(self.rate.frame().0 / 2);
         self.project
             .tracks
             .iter()
             .filter(|tr| tr.kind == TrackKind::Video && !tr.hidden)
-            .filter_map(|tr| tr.clip_at(t))
-            .map(|c| match self.tried {
-                Some((id, placement)) if id == c.id => Clip { placement, ..c.clone() },
-                _ => c.clone(),
+            .flat_map(|tr| {
+                let mut shots: Vec<(Shot, Option<Passage>)> = tr
+                    .showing_at(t)
+                    .into_iter()
+                    .map(|(c, passage)| {
+                        let clip = match self.tried {
+                            Some((id, placement)) if id == c.id => Clip { placement, ..c.clone() },
+                            _ => c.clone(),
+                        };
+                        (Shot { placement: clip.placement, clip, effect: Effect::default() }, passage)
+                    })
+                    .collect();
+                if let [(new, Some(p)), (old, Some(_))] = &mut shots[..]
+                    && p.transition.kind == TransitionKind::Dissolve
+                {
+                    // Where one hides the other, only the one in front fades:
+                    // with both half see-through, what is below would show.
+                    let on = p.progress(middle);
+                    if self.hides(new, old) {
+                        new.placement.opacity *= on;
+                    } else if self.hides(old, new) {
+                        old.placement.opacity *= 1.0 - on;
+                        shots.swap(0, 1);
+                    } else {
+                        new.placement.opacity *= on;
+                        old.placement.opacity *= 1.0 - on;
+                    }
+                } else {
+                    for (shot, passage) in &mut shots {
+                        if let Some(p) = passage {
+                            pass(shot, p, p.progress(middle));
+                        }
+                    }
+                }
+                shots.into_iter().map(|(shot, _)| shot)
             })
-            .filter(|c| c.placement.opacity > 0.0)
+            .filter(|s| s.placement.opacity > 0.0)
             .collect()
     }
 
-    /// Whether `clip` fills the frame, as far as is known before decoding it.
-    fn likely_covers(&self, clip: &Clip) -> bool {
+    /// What is known of the shape of `clip`'s picture before decoding it.
+    fn shape(&self, clip: &Clip) -> Shape {
         if let Some(title) = &clip.title {
-            return title.solid() && clip.placement.covers(self.aspect, self.aspect);
+            return Shape { aspect: self.aspect, solid: title.solid() };
         }
         let imported = || self.project.media.get(&clip.media).and_then(|m| m.aspect).map(|aspect| Shape { aspect, solid: true });
-        let shape = self.shapes.get(&clip.media).copied().or_else(imported).unwrap_or(Shape { aspect: self.aspect, solid: true });
-        shape.solid && clip.placement.covers(shape.aspect, self.aspect)
+        self.shapes.get(&clip.media).copied().or_else(imported).unwrap_or(Shape { aspect: self.aspect, solid: true })
+    }
+
+    /// Whether nothing of `below` can be seen past `above`.
+    fn hides(&self, above: &Shot, below: &Shot) -> bool {
+        let (a, b) = (self.shape(&above.clip), self.shape(&below.clip));
+        let alike = a.solid && above.placement.opacity >= 1.0 && above.placement == below.placement && (a.aspect - b.aspect).abs() < 0.01;
+        alike || self.likely_covers(above)
+    }
+
+    /// Whether `shot` fills the frame, as far as is known before decoding it.
+    fn likely_covers(&self, shot: &Shot) -> bool {
+        let shape = self.shape(&shot.clip);
+        shape.solid && shot.effect.window.is_none() && shot.placement.covers(shape.aspect, self.aspect)
     }
 
     /// The clips at `t` likely to be seen, top to bottom.
     fn seen_at(&self, t: Time) -> Vec<Clip> {
-        let mut clips = self.clips_at(t);
-        if let Some(i) = clips.iter().position(|c| self.likely_covers(c)) {
-            clips.truncate(i + 1);
+        let mut shots = self.shots_at(t);
+        if let Some(i) = shots.iter().position(|s| self.likely_covers(s)) {
+            shots.truncate(i + 1);
         }
-        clips
+        shots.into_iter().map(|s| s.clip).collect()
+    }
+
+    /// Where in its media `clip` is at `t`, seconds. A transition can want
+    /// more of it than there is: then it waits on the first or last frame.
+    fn source_time(&self, clip: &Clip, t: Time) -> f64 {
+        let at = clip.source_in + (t - clip.start);
+        let inside = clip.start <= t && t < clip.end();
+        match self.project.media.get(&clip.media) {
+            Some(media) if !inside => at.min(media.duration - self.rate.frame()).max(Time::ZERO).as_secs_f64(),
+            _ => at.as_secs_f64(),
+        }
     }
 
     /// The file `clip` is decoded from; none for a title.
@@ -383,7 +448,7 @@ impl TimelineVideo {
             .tracks
             .iter()
             .filter(|t| t.kind == TrackKind::Video && !t.hidden)
-            .flat_map(|t| t.clips.iter().flat_map(|c| [c.start, c.end()]))
+            .flat_map(|t| (0..t.clips.len()).flat_map(|i| <[Time; 2]>::from(t.shown(i))))
             .filter(|&e| e > now && e <= horizon)
             .collect();
         edges.sort();
@@ -401,7 +466,7 @@ impl TimelineVideo {
                 .into_iter()
                 .filter_map(|clip| {
                     let path = self.path_of(&clip).ok()?;
-                    let source_time = (clip.source_in + (t - clip.start)).as_secs_f64();
+                    let source_time = self.source_time(&clip, t);
                     Some(Cut { index: at, still: self.project.is_still(&clip), clip, path, source_time, frame: frame_size(&self.project) })
                 })
                 .collect();
@@ -420,13 +485,15 @@ impl TimelineVideo {
     fn frame_at(&mut self, index: i64, playback: bool, cancelled: &dyn Fn() -> bool) -> Result<Shown, Error> {
         let t = Time::from_frames(index, self.rate);
         self.index = Some(index);
-        let clips = self.clips_at(t);
+        let shots = self.shots_at(t);
+        let clips: Vec<Clip> = shots.iter().map(|s| s.clip.clone()).collect();
         let on_screen: Vec<ClipId> = clips.iter().map(|c| c.id).collect();
         let mut before = std::mem::take(&mut self.playing);
         let mut layers = Vec::new();
         let (mut exact, mut decoded, mut cached, mut prepared) = (true, 0, true, false);
         // From the top, down to the first that fills the frame.
-        for clip in &clips {
+        for shot in &shots {
+            let clip = &shot.clip;
             let was = before.iter().position(|p| p.clip == clip.id).map(|i| before.swap_remove(i));
             let mut own_size = None;
             let got = if let Some(title) = &clip.title {
@@ -453,9 +520,9 @@ impl TimelineVideo {
             if clip.title.is_none() {
                 self.shapes.insert(clip.media, Shape { aspect: frame.display_aspect, solid: frame.alpha.is_none() });
             }
-            layers.push(Layer { frame, placement: clip.placement, own_size });
+            layers.push(Layer { frame, placement: shot.placement, own_size, effect: shot.effect });
             // Now known for sure.
-            if self.likely_covers(clip) {
+            if self.likely_covers(shot) {
                 break;
             }
         }
@@ -466,7 +533,7 @@ impl TimelineVideo {
 
     /// Playing on through the same clip: decodes forward from where it is.
     fn play_on(&mut self, clip: &Clip, t: Time, mut playing: Playing, on_screen: &[ClipId]) -> Result<Got, Error> {
-        let source_time = (clip.source_in + (t - clip.start)).as_secs_f64();
+        let source_time = self.source_time(clip, t);
         let source = self.source(clip, on_screen)?;
         let eps = source.frame_duration() * 0.01;
         loop {
@@ -576,9 +643,44 @@ impl TimelineVideo {
             return Ok(Some(got(seek.frame, true, seek.decoded, false, true)));
         }
         let t = Time::from_frames(index, self.rate);
-        let source_time = (clip.source_in + (t - clip.start)).as_secs_f64();
+        let source_time = self.source_time(clip, t);
         let seek = self.source(clip, on_screen)?.seek_cancellable(source_time, cancelled)?;
         Ok(seek.map(|s| got(s.frame, s.exact, s.decoded, s.cached, false)))
+    }
+}
+
+/// Draws `shot` as the transition `p` has it, `on` of the way through.
+fn pass(shot: &mut Shot, p: &Passage, on: f64) {
+    let Shot { placement, effect, .. } = shot;
+    // How much of the clip is to be seen.
+    let much = if p.entering { on } else { 1.0 - on };
+    match p.transition.kind {
+        TransitionKind::Dissolve => placement.opacity *= much,
+        TransitionKind::Dip => {
+            // Between two clips each has half of it, up to the cut.
+            let much = if p.across { (much * 2.0 - 1.0).max(0.0) } else { much };
+            effect.tint = Some((p.transition.color, 1.0 - much));
+        }
+        TransitionKind::Wipe => {
+            let window = |from: f64, to: f64| match p.transition.direction {
+                Direction::Right => [from, 0.0, to, 1.0],
+                Direction::Left => [1.0 - to, 0.0, 1.0 - from, 1.0],
+                Direction::Down => [0.0, from, 1.0, to],
+                Direction::Up => [0.0, 1.0 - to, 1.0, 1.0 - from],
+            };
+            effect.window = Some(if p.entering { window(0.0, on) } else { window(on, 1.0) });
+        }
+        TransitionKind::Push => {
+            // Sets off and arrives gently.
+            let on = on * on * (3.0 - 2.0 * on);
+            let by = if p.entering { on - 1.0 } else { on };
+            match p.transition.direction {
+                Direction::Right => placement.x += by,
+                Direction::Left => placement.x -= by,
+                Direction::Down => placement.y += by,
+                Direction::Up => placement.y -= by,
+            }
+        }
     }
 }
 

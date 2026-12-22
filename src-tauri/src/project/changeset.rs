@@ -174,7 +174,7 @@ fn named_clips(edit: &Edit) -> Vec<ClipId> {
             clips.clone()
         }
         Edit::Trim { clip, .. } => vec![*clip],
-        Edit::SetLevel { clips, .. } | Edit::Place { clips, .. } | Edit::SetTitle { clips, .. } => clips.clone(),
+        Edit::SetLevel { clips, .. } | Edit::Place { clips, .. } | Edit::SetTitle { clips, .. } | Edit::SetTransition { clips, .. } => clips.clone(),
         Edit::Restore { .. } | Edit::Paste { .. } | Edit::Overlay { .. } | Edit::AddTitle { .. } | Edit::AddTrack { .. } | Edit::RemoveTrack { .. } | Edit::SetTrack { .. } => Vec::new(),
     }
 }
@@ -225,7 +225,7 @@ fn fill(project: &Project, marker: MarkerId, media: MediaId, from: f64) -> Resul
     if duration <= Time::ZERO {
         return Err(SessionError::Nothing("the file ends before then"));
     }
-    let clip = Clip { id: ClipId(project.new_id()), media, start: at, source_in, duration, sound: false, level: Default::default(), placement: Default::default(), title: None };
+    let clip = Clip { id: ClipId(project.new_id()), media, start: at, source_in, duration, sound: false, level: Default::default(), placement: Default::default(), title: None, enter: None, exit: None };
     Ok(vec![Op::AddClip { track: video[0].id, clip }])
 }
 
@@ -265,7 +265,7 @@ fn place(project: &Project, media: MediaId, ranges: &[(f64, f64)], marks: &[Mark
                 Op::SetClip { track, clip: Clip { duration: to - c.source_in, ..c } }
             }
             _ => {
-                let clip = Clip { id: ClipId(scratch.new_id()), media, start: at, source_in: from, duration: to - from, sound: true, level: Default::default(), placement: Default::default(), title: None };
+                let clip = Clip { id: ClipId(scratch.new_id()), media, start: at, source_in: from, duration: to - from, sound: true, level: Default::default(), placement: Default::default(), title: None, enter: None, exit: None };
                 at += to - from;
                 Op::AddClip { track, clip }
             }

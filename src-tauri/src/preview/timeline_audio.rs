@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use super::audio::{AudioDecoder, AudioSource};
 use super::decode::Error;
-use crate::project::{Clip, ClipId, MediaId, Project, Time, TrackKind, time::FLICKS_PER_SECOND};
+use crate::project::{Clip, ClipId, MediaId, Passage, Project, Time, Track, TrackKind, TransitionKind, time::FLICKS_PER_SECOND};
 
 /// Frames mixed per read.
 const BLOCK_FRAMES: i64 = 1024;
@@ -53,12 +53,37 @@ impl TimelineAudio {
         }
     }
 
+    /// How the sound of the clip at `i` on `track` comes on and goes off.
+    fn mixing(&self, track: &Track, i: usize) -> Vec<Mixing> {
+        let c = &track.clips[i];
+        // Two halves of one recording that carries on through the cut.
+        let one = |a: &Clip, b: &Clip| a.media == b.media && a.source_in + a.duration == b.source_in;
+        let mixing = |p: Passage, one: bool| {
+            let dip = p.across && p.transition.kind == TransitionKind::Dip;
+            let (from, to) = match (dip, p.entering) {
+                (false, _) => (p.from, p.to),
+                (true, true) => (c.start, p.to),
+                (true, false) => (p.from, c.end()),
+            };
+            Mixing { from: self.samples(from), to: self.samples(to), entering: p.entering, even: p.across && !dip && !one }
+        };
+        let before = i.checked_sub(1).map(|p| &track.clips[p]);
+        let entering = track.entering(i).map(|p| mixing(p, before.is_some_and(|b| one(b, c))));
+        let leaving = track.leaving(i).map(|p| mixing(p, track.clips.get(i + 1).is_some_and(|n| one(c, n))));
+        entering.into_iter().chain(leaving).collect()
+    }
+
     /// Adds `clip`'s sound for output samples `[from, to)` into `mix`, which
     /// starts at output sample `block`.
-    fn mix_clip(&mut self, clip: &Clip, from: i64, to: i64, block: i64, mix: &mut [f32]) -> Result<(), Error> {
+    fn mix_clip(&mut self, clip: &Clip, mixing: &[Mixing], from: i64, to: i64, block: i64, mix: &mut [f32]) -> Result<(), Error> {
         let ch = usize::from(self.channels);
         let (clip_start, clip_end) = (self.samples(clip.start), self.samples(clip.end()));
         let (fade_in, fade_out) = (self.samples(clip.level.fade_in), self.samples(clip.level.fade_out));
+        // Coming on before the media starts, there is nothing to hear yet.
+        let from = from.max(clip_start - self.samples(clip.source_in));
+        if from >= to {
+            return Ok(());
+        }
         let need = self.samples(clip.source_in) + (from - clip_start);
         if !self.voices.contains_key(&clip.id) {
             // A clip continuing the same media where another just left off
@@ -120,7 +145,8 @@ impl TimelineAudio {
             // How far into its fades the clip is, counting from either end.
             let at = from - clip_start + i as i64;
             let fade = ramp(at, fade_in).min(ramp(length - at, fade_out));
-            let k = (gain * fade) as f32;
+            let mixed: f64 = mixing.iter().map(|m| m.at(from + i as i64)).product();
+            let k = (gain * fade * mixed) as f32;
             for (m, s) in frame.iter_mut().zip(voice.buffer.drain(..ch)) {
                 *m += s * k;
             }
@@ -135,7 +161,26 @@ impl TimelineAudio {
 
 /// How loud a fade `len` samples long is `at` samples into it.
 fn ramp(at: i64, len: i64) -> f64 {
-    if at >= len { 1.0 } else { at as f64 / len as f64 }
+    if len <= 0 || at >= len { 1.0 } else { at.max(0) as f64 / len as f64 }
+}
+
+/// What a transition does to a clip's sound, over output samples.
+struct Mixing {
+    from: i64,
+    to: i64,
+    entering: bool,
+    /// Mixed with another sound: both a little louder half way, so together
+    /// they stay as loud.
+    even: bool,
+}
+
+impl Mixing {
+    /// What it multiplies the sample at `position` by.
+    fn at(&self, position: i64) -> f64 {
+        let on = ramp(position - self.from, self.to - self.from);
+        let k = if self.entering { on } else { 1.0 - on };
+        if self.even { (k * std::f64::consts::FRAC_PI_2).sin() } else { k }
+    }
 }
 
 impl AudioSource for TimelineAudio {
@@ -161,16 +206,19 @@ impl AudioSource for TimelineAudio {
 
         let project = self.project.clone();
         for track in project.tracks.iter().filter(|t| !t.muted) {
-            let first = track.clips.partition_point(|c| self.samples(c.end()) <= block);
-            for clip in &track.clips[first..] {
-                let (cs, ce) = (self.samples(clip.start), self.samples(clip.end()));
+            // A transition can keep the clip before these on a little longer.
+            let first = track.clips.partition_point(|c| self.samples(c.end()) <= block).saturating_sub(1);
+            for (i, clip) in track.clips.iter().enumerate().skip(first) {
+                let (from, to) = track.shown(i);
+                let (cs, ce) = (self.samples(from), self.samples(to));
                 if cs >= block_end {
                     break;
                 }
                 if ce <= block || !self.plays_sound(track.kind, clip) || self.silent.contains(&clip.id) {
                     continue;
                 }
-                self.mix_clip(clip, cs.max(block), ce.min(block_end), block, &mut mix)?;
+                let mixing = self.mixing(track, i);
+                self.mix_clip(clip, &mixing, cs.max(block), ce.min(block_end), block, &mut mix)?;
             }
         }
         // Close decoders for clips that finished before this block; ones that

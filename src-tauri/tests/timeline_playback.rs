@@ -11,7 +11,7 @@ use montague_lib::preview::audio::AudioSource;
 use montague_lib::preview::{Picture, decode};
 use montague_lib::preview::timeline_audio::TimelineAudio;
 use montague_lib::preview::timeline_video::TimelineVideo;
-use montague_lib::project::{Clip, ClipId, MediaId, Op, Placement, Project, Rate, Settings, Time, TrackId, TrackKind, edit};
+use montague_lib::project::{Clip, ClipId, MediaId, Op, Placement, Project, Rate, Settings, Time, TrackId, TrackKind, Transition, TransitionKind, edit};
 
 const FRAME: f64 = 1.0 / 30.0;
 /// Where the tone starts in the generated clip's audio.
@@ -93,6 +93,8 @@ impl Fixture {
             level: Default::default(),
             placement: Default::default(),
             title: None,
+            enter: None,
+            exit: None,
         };
         self.project.apply(Op::AddClip { track: self.tracks[track], clip }).unwrap();
         id
@@ -430,4 +432,100 @@ fn layers_of_one_file_play_side_by_side() {
     assert_eq!(layer_times(&video.seek(1.55, &|| false).unwrap().unwrap()).len(), 2);
     video.try_placement(Some((top, Placement { opacity: 0.0, ..Default::default() })));
     assert_eq!(layer_times(&video.seek(1.55, &|| false).unwrap().unwrap()).len(), 1);
+}
+
+impl Fixture {
+    /// Has a clip come on with a transition `length` seconds long.
+    fn enter(&mut self, id: ClipId, kind: TransitionKind, length: f64) {
+        let (track, clip) = self.project.clip(id).unwrap();
+        let enter = Some(Transition { kind, length: secs(length), direction: Default::default(), color: montague_lib::project::Color::BLACK });
+        let op = Op::SetClip { track: track.id, clip: Clip { enter, ..clip.clone() } };
+        self.project.apply(op).unwrap();
+    }
+}
+
+#[test]
+fn a_dissolve_plays_on_into_what_was_cut_off_and_holds_where_there_is_nothing() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let mut f = fixture(&make_clip(), &[TrackKind::Video]);
+    f.clip(0, 0.0, 0.0, 1.0, true); // Then 0.2 s more of it.
+    let second = f.clip(0, 1.0, 3.0, 1.0, true); // To the end of the file.
+    let third = f.clip(0, 2.0, 0.0, 1.0, true); // From its start.
+    f.enter(second, TransitionKind::Dissolve, 0.4);
+    f.enter(third, TransitionKind::Dissolve, 0.4);
+    let project = Arc::new(f.project);
+    let check = |t: f64, shown: &montague_lib::preview::timeline_video::Shown, how: &str| {
+        let times = layer_times(shown);
+        // The old picture below, and the new one fading in over it.
+        let want = match t {
+            t if (0.8..1.2).contains(&t) => vec![t, t + 2.0],
+            t if (1.8..2.2).contains(&t) => vec![(t + 2.0).min(4.0 - FRAME), (t - 2.0).max(0.0)],
+            t if t < 1.0 => vec![t],
+            t if t < 2.0 => vec![t + 2.0],
+            t => vec![t - 2.0],
+        };
+        assert_eq!(times.len(), want.len(), "{how} {t:.3}: {times:?}");
+        for (got, want) in times.iter().zip(&want) {
+            assert!((got - want).abs() < FRAME * 0.6, "{how} {t:.3}: {times:?}, want {want:.3}");
+        }
+        let top = &shown.picture.layers[times.len() - 1];
+        if times.len() == 2 {
+            let on = (t + FRAME / 2.0 - if t < 1.5 { 0.8 } else { 1.8 }) / 0.4;
+            assert!((top.placement.opacity - on).abs() < 1e-3, "{how} {t:.3}: {}", top.placement.opacity);
+            assert_eq!(shown.picture.layers[0].placement.opacity, 1.0);
+        }
+    };
+    let mut video = TimelineVideo::new(project.clone());
+    let mut shown = video.seek(0.0, &|| false).unwrap();
+    let mut index = 0;
+    while let Some(s) = shown {
+        check(f64::from(index) * FRAME + 1e-9, &s, "playing");
+        index += 1;
+        shown = video.next(None).unwrap();
+    }
+    assert_eq!(index, 90);
+    for index in [70, 24, 35, 54, 65, 30, 29, 60] {
+        check(f64::from(index) * FRAME + 1e-9, &video.seek(f64::from(index) * FRAME, &|| false).unwrap().unwrap(), "seeking");
+    }
+}
+
+#[test]
+fn transitions_mix_the_sound() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let path = make_clip();
+    let mix = |kind: Option<TransitionKind>, second: f64| {
+        let mut f = fixture(&path, &[TrackKind::Audio]);
+        f.clip(0, 0.0, 2.2, 1.0, true);
+        let next = f.clip(0, 1.0, second, 0.8, true);
+        if let Some(kind) = kind {
+            f.enter(next, kind, 0.4);
+        }
+        read_all(&mut TimelineAudio::new(Arc::new(f.project), RATE, 2))
+    };
+    // From the tone to silence: heard a little past the cut, going down.
+    let cut = mix(None, 0.5);
+    assert!(peak(&cut, 1.02, 1.8) < 0.05);
+    let crossed = mix(Some(TransitionKind::Dissolve), 0.5);
+    assert_eq!(crossed.len(), cut.len());
+    let loud = peak(&cut, 0.5, 0.78);
+    assert!(loud > 0.3, "the tone is there: {loud}");
+    assert!((peak(&crossed, 0.5, 0.78) - loud).abs() < 0.02, "as loud as before until then");
+    let half = peak(&crossed, 0.99, 1.01);
+    assert!((half - loud * std::f32::consts::FRAC_1_SQRT_2).abs() < 0.04, "half way: {half}");
+    assert!(peak(&crossed, 1.15, 1.19) < 0.35 && peak(&crossed, 1.15, 1.19) > 0.05);
+    assert!(peak(&crossed, 1.21, 1.8) < 0.05);
+    // A dip is silent at the cut and doesn't reach past it.
+    let dipped = mix(Some(TransitionKind::Dip), 0.5);
+    assert!(peak(&dipped, 0.995, 1.8) < 0.06);
+    assert!((peak(&dipped, 0.895, 0.905) - loud / 2.0).abs() < 0.04, "half way down");
+    // Where the recording carries on through the cut, nothing changes.
+    let (plain, crossed) = (mix(None, 3.2), mix(Some(TransitionKind::Dissolve), 3.2));
+    let most = plain.iter().zip(&crossed).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(most < 0.02, "differs by up to {most}");
 }

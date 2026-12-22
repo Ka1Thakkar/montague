@@ -510,5 +510,14 @@ async fn agents_put_words_on_screen() {
     assert!(refused.is_err(), "{refused:?}");
     let seen = call_raw(addr, "secret", "get_frames", json!({"times": [2.0], "width": 160})).await;
     assert_ne!(seen["isError"], json!(true), "{seen}");
+
+    // It fades in, then not.
+    let asked = json!({"clips": [clip["id"]], "edge": "start", "kind": "dissolve", "length": 1.0});
+    call(addr, "secret", "set_transition", asked).await.unwrap();
+    let faded = title_of(&call(addr, "secret", "get_timeline", json!({})).await.unwrap());
+    let expected = json!({"kind": "dissolve", "start": 1.0, "end": 2.0, "betweenClips": false, "direction": null, "color": null});
+    assert_eq!((&faded["transitionIn"], &faded["transitionOut"]), (&expected, &Value::Null));
+    call(addr, "secret", "set_transition", json!({"clips": [clip["id"]], "edge": "start", "kind": "cut"})).await.unwrap();
+    assert_eq!(title_of(&call(addr, "secret", "get_timeline", json!({})).await.unwrap())["transitionIn"], Value::Null);
     server.stop();
 }

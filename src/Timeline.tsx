@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "./Icon";
 import type { Span } from "./review";
+import { passages } from "./transitions";
 import { baseName, Clip, clipName, type Cut, type Edit, filled, markerTimes, Project, secs, Track } from "./project";
 
 /// Width of the track name column, px.
@@ -33,6 +34,8 @@ type Props = {
   onSeek: (time: number) => void;
   /// Trims and moves made by dragging clips.
   onEdit: (edit: Edit) => void;
+  /// A transition was clicked: the one at this end of this clip.
+  onTransition: (clip: number, edge: "start" | "end") => void;
   /// Range marks, timeline seconds.
   marks: { in: number | null; out: number | null };
   /// Changes when a different project is loaded, to zoom it to fit.
@@ -174,7 +177,7 @@ const TrackHead = memo(function TrackHead({ track, onEdit }: { track: Track; onE
   );
 });
 
-export function Timeline({ project, duration, fps, time, playing, selection, onSelect, onSeek, onEdit, marks, fitKey, cuts, changes, picture }: Props) {
+export function Timeline({ project, duration, fps, time, playing, selection, onSelect, onSeek, onEdit, onTransition, marks, fitKey, cuts, changes, picture }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const [pps, setPps] = useState(50);
@@ -546,6 +549,21 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
                 />
               );
             })}
+            {!drag &&
+              passages(track).map(({ clip, edge, transition, from, to, across }) => {
+                const what = `${transition.kind[0].toUpperCase()}${transition.kind.slice(1)}, ${secs(to - from).toFixed(2)} s`;
+                return (
+                  <button
+                    key={`${clip.id}-${edge}`}
+                    className={`tl-transition ${across ? "across" : edge}`}
+                    style={{ left: secs(from) * pps, width: Math.max(6, secs(to - from) * pps) }}
+                    title={what}
+                    aria-label={what}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={() => onTransition(clip.id, edge)}
+                  />
+                );
+              })}
             {changes?.spans
               .filter((s) => s.track === track.id)
               .map((s) => (
@@ -581,7 +599,7 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
       );
     });
     // startScrub reads pps, fps, duration, onSeek and onSelect.
-  }, [project, pps, selection, width, grab, drag, fps, duration, onSeek, onSelect, onEdit, cuts, changes, picture]);
+  }, [project, pps, selection, width, grab, drag, fps, duration, onSeek, onSelect, onEdit, onTransition, cuts, changes, picture]);
 
   return (
     <div

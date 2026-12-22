@@ -5,8 +5,8 @@
 use std::path::PathBuf;
 
 use montague_lib::project::edit::Edge;
-use montague_lib::project::session::{Copied, CropChange, Edit, PlacementChange, Probe, Session, SessionError, project_dir};
-use montague_lib::project::{Clip, ClipId, EditError, MediaId, Placement, Project, Rate, Time, Title, TitleChange, TitleStyle, TrackKind};
+use montague_lib::project::session::{Copied, CropChange, Edit, NewTransition, PlacementChange, Probe, Session, SessionError, project_dir};
+use montague_lib::project::{Clip, ClipId, EditError, MediaId, Placement, Project, Rate, Time, Title, TitleChange, TitleStyle, TrackKind, TransitionKind};
 
 fn video(name: &str, secs: f64) -> Probe {
     Probe {
@@ -1216,4 +1216,49 @@ fn a_title_is_saved_and_opened() {
     let opened = Session::open(&dir).unwrap();
     assert_eq!(opened.project(), s.project());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two clips of a talk that meet at 4 s, 2 s of it cut out between them,
+/// with a push between them.
+fn pushed() -> (Session, Vec<ClipId>) {
+    let mut s = Session::default();
+    s.import(&[video("talk", 10.0)]).unwrap();
+    let media = media_id(s.project(), "talk");
+    let c = s.open_changeset("Cut", "agent");
+    s.propose(c, "Cut", montague_lib::project::changeset::Intent::CutSource { media, ranges: vec![(4.0, 6.0)] }).unwrap();
+    s.apply_changeset(c, None).unwrap();
+    let ids: Vec<ClipId> = s.project().tracks[0].clips.iter().map(|c| c.id).collect();
+    assert_eq!(ids.len(), 2);
+    let transition = Some(NewTransition { kind: TransitionKind::Push, length: Some(1.0), direction: Default::default(), color: None });
+    s.edit(&Edit::SetTransition { clips: vec![ids[1]], edge: Edge::Start, transition }).unwrap();
+    (s, ids)
+}
+
+#[test]
+fn detached_sounds_keep_a_crossfade_only_with_each_other() {
+    let enters = |s: &Session| -> Vec<_> {
+        s.project().tracks.iter().filter(|t| t.kind == TrackKind::Audio).flat_map(|t| &t.clips).map(|c| c.enter.map(|t| t.kind)).collect()
+    };
+    let (mut s, ids) = pushed();
+    s.edit(&Edit::DetachSound { clips: vec![ids[1]] }).unwrap();
+    assert_eq!(enters(&s), [None]);
+    s.undo().unwrap();
+    // Whichever way round they were selected.
+    s.edit(&Edit::DetachSound { clips: vec![ids[1], ids[0]] }).unwrap();
+    assert_eq!(enters(&s), [None, Some(TransitionKind::Dissolve)]);
+    assert_eq!(s.project().tracks[0].clips[1].enter.map(|t| t.kind), Some(TransitionKind::Push));
+}
+
+#[test]
+fn bringing_back_part_of_a_cut_keeps_its_transition() {
+    let (mut s, _) = pushed();
+    let media = media_id(s.project(), "talk");
+    s.edit(&Edit::Restore { media, from: 5.0, to: 6.0, at: None }).unwrap();
+    let clips = &s.project().tracks[0].clips;
+    assert_eq!((clips.len(), clips[1].source_in, clips[1].duration), (2, secs(5.0), secs(5.0)));
+    assert_eq!(clips[1].enter.map(|t| t.kind), Some(TransitionKind::Push));
+    // All of it back leaves no cut to have one.
+    s.edit(&Edit::Restore { media, from: 4.0, to: 5.0, at: None }).unwrap();
+    let clips = &s.project().tracks[0].clips;
+    assert_eq!((clips.len(), clips[0].enter, clips[0].exit), (1, None, None));
 }

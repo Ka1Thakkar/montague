@@ -25,6 +25,7 @@ struct Params {
     full_range: u32,
     soften: u32,
     _pad: [u32; 2],
+    tint: [f32; 4],
 }
 
 /// A drawn picture: BGRA, 8 bits a channel, rows `width * 4` bytes apart.
@@ -425,7 +426,7 @@ impl Renderer {
 
     /// Where `layer` goes in a frame of this shape.
     fn params(&self, layer: &Layer, aspect: f64) -> Params {
-        let Layer { frame, placement: p, own_size } = layer;
+        let Layer { frame, placement: p, own_size, effect } = layer;
         let (w, h) = match own_size {
             Some((w, h)) => (w * p.scale, h * p.scale),
             None => p.size(frame.display_aspect, aspect),
@@ -447,28 +448,27 @@ impl Renderer {
             full_range: u32::from(frame.full_range),
             soften: u32::from(p.rotation % 90.0 != 0.0),
             _pad: [0; 2],
+            tint: effect.tint.map_or([0.0; 4], |(c, much)| [f32::from(c.r) / 255.0, f32::from(c.g) / 255.0, f32::from(c.b) / 255.0, much as f32]),
         }
     }
 
-    /// The frame's rectangle on the target, in pixels: left, top, width and
-    /// height. What a layer has outside it isn't drawn. `None` when it is
+    /// Where a part of the frame (left, top, right, bottom, from 0 to 1) is on
+    /// the target, in pixels: left, top, width and height. `None` when it is
     /// all off the target.
-    fn frame_rect(&self, aspect: f64) -> Option<(u32, u32, u32, u32)> {
+    fn frame_rect(&self, aspect: f64, [left, top, right, bottom]: [f64; 4]) -> Option<(u32, u32, u32, u32)> {
         let (fit_w, fit_h) = self.fit(aspect);
-        let span = |size: u32, fit: f64, off: f32| {
+        let span = |size: u32, fit: f64, off: f32, from: f64, to: f64| {
             let (size, middle) = (f64::from(size), 0.5 + f64::from(off));
-            let from = ((middle - fit / 2.0) * size).round().clamp(0.0, size);
-            let to = ((middle + fit / 2.0) * size).round().clamp(0.0, size);
-            (from as u32, (to - from) as u32)
+            let at = |part: f64| ((middle + fit * (part - 0.5)) * size).round().clamp(0.0, size) as u32;
+            (at(from), at(to).saturating_sub(at(from)))
         };
-        let ((x, w), (y, h)) = (span(self.size.0, fit_w, self.view.x), span(self.size.1, fit_h, self.view.y));
+        let ((x, w), (y, h)) = (span(self.size.0, fit_w, self.view.x, left, right), span(self.size.1, fit_h, self.view.y, top, bottom));
         (w > 0 && h > 0).then_some((x, y, w, h))
     }
 
     /// Records drawing the current picture (or black) into `view`.
     fn encode(&self, view: &wgpu::TextureView) -> wgpu::CommandEncoder {
-        let shown = self.picture.as_ref().and_then(|p| Some((p, self.frame_rect(p.aspect)?)));
-        if let Some((picture, _)) = shown {
+        if let Some(picture) = &self.picture {
             for (layer, planes) in picture.layers.iter().zip(&self.planes) {
                 self.queue.write_buffer(&planes.params, 0, bytemuck::bytes_of(&self.params(layer, picture.aspect)));
             }
@@ -489,10 +489,13 @@ impl Renderer {
                 })],
                 ..Default::default()
             });
-            if let Some((_, (x, y, w, h))) = shown {
+            if let Some(picture) = &self.picture {
                 pass.set_pipeline(&self.pipeline);
-                pass.set_scissor_rect(x, y, w, h);
-                for planes in &self.planes {
+                for (layer, planes) in picture.layers.iter().zip(&self.planes) {
+                    // What a layer has outside the frame isn't drawn.
+                    let part = layer.effect.window.unwrap_or([0.0, 0.0, 1.0, 1.0]);
+                    let Some((x, y, w, h)) = self.frame_rect(picture.aspect, part) else { continue };
+                    pass.set_scissor_rect(x, y, w, h);
                     pass.set_bind_group(0, &planes.bind_group, &[]);
                     pass.draw(0..4, 0..1);
                 }

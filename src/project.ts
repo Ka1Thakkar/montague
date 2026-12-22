@@ -27,7 +27,12 @@ export type Clip = {
   level: Level;
   placement: Placement;
   title?: Title;
+  /// How it comes on, from the clip before it when they meet, and goes off.
+  enter?: Transition;
+  exit?: Transition;
 };
+/// See transition.rs. `length` is in flicks.
+export type Transition = { kind: "dissolve" | "dip" | "wipe" | "push"; length: number; direction: "left" | "right" | "up" | "down"; color: string };
 export type Align = "left" | "center" | "right";
 /// What a title says and how it looks (see title.rs). Sizes are parts of the
 /// frame, and colours `#rrggbb` or `#rrggbbaa`.
@@ -156,6 +161,8 @@ export type Edit =
   | { kind: "addTitle"; at: number; style: TitleStyle }
   /// What is left out of `change` stays as it is.
   | { kind: "setTitle"; clips: number[]; change: TitleChange }
+  /// Null is a plain cut. `length` is in seconds.
+  | { kind: "setTransition"; clips: number[]; edge: "start" | "end"; transition: Partial<Omit<Transition, "kind">> & Pick<Transition, "kind"> | null }
   | { kind: "paste"; clips: Copied[]; at: number; insert: boolean }
   | { kind: "addTrack"; track: TrackKind }
   | { kind: "removeTrack"; track: number }

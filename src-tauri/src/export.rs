@@ -298,9 +298,10 @@ fn needs_compositing(project: &Project) -> bool {
     let tracks = || project.tracks.iter().filter(|t| t.kind == TrackKind::Video && !t.hidden);
     let placed = tracks().flat_map(|t| &t.clips).any(|c| c.placement != Placement::default());
     let stills = tracks().flat_map(|t| &t.clips).any(|c| project.is_still(c));
+    let passing = tracks().flat_map(|t| &t.clips).any(|c| c.enter.is_some() || c.exit.is_some());
     let mut spans: Vec<_> = tracks().flat_map(|t| &t.clips).map(|c| (c.start, c.end())).collect();
     spans.sort();
-    placed || stills || spans.windows(2).any(|w| w[1].0 < w[0].1)
+    placed || stills || passing || spans.windows(2).any(|w| w[1].0 < w[0].1)
 }
 
 /// Draws the timeline's pictures into the encoder's frames. One way for the

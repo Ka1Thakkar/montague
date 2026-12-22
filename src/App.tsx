@@ -22,6 +22,7 @@ import { SoundMenu } from "./SoundMenu";
 import { PictureMenu } from "./PictureMenu";
 import { Placer } from "./Placer";
 import { TitleMenu } from "./TitleMenu";
+import { TransitionMenu, type ClipEdge } from "./TransitionMenu";
 import { shapeOf, sizeIn, usePlacing, useTitleSize } from "./placement";
 import { ScriptPage } from "./ScriptPage";
 import { editorUndo } from "./ScriptEditor";
@@ -831,6 +832,13 @@ function App() {
     [project, selection],
   );
   const { tried, attempt, place } = usePlacing(project, fail);
+  const selectedClips = useMemo(() => (project?.tracks ?? []).flatMap((t) => (t.locked ? [] : t.clips.filter((c) => selection.has(c.id)))), [project, selection]);
+  /// Which end of them the transition panel is about.
+  const [edge, setEdge] = useState<ClipEdge>("start");
+  const showTransition = useCallback((clip: number, at: ClipEdge) => {
+    setSelection(new Set([clip]));
+    setEdge(at);
+  }, []);
   /// The clip with handles on the picture: the only one selected, when it
   /// is on screen.
   const placing = useMemo(() => {
@@ -1079,6 +1087,7 @@ function App() {
                       onPlace={(change, reset) => place(withPicture.map((c) => c.id), change, reset)}
                     />
                   )}
+                  <TransitionMenu project={project} clips={proposedShown ? [] : selectedClips} edge={edge} onEdge={setEdge} onEdit={edit} />
                   <TitleMenu clips={proposedShown ? [] : selectedTitles} disabled={!project || proposedShown} onAdd={addTitle} onEdit={edit} />
                   <span className="divider" />
                   <Menu
@@ -1156,6 +1165,7 @@ function App() {
                     onSelect={setSelection}
                     onSeek={seekTo}
                     onEdit={edit}
+                    onTransition={showTransition}
                     marks={marks}
                     fitKey={snapshot?.path ?? ""}
                     cuts={snapshot.cuts}
