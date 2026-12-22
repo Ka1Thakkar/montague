@@ -4,7 +4,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emit } from "@tauri-apps/api/event";
-import { duration, FLICKS_PER_SECOND, secs, type Changeset, type Project } from "./project";
+import { duration, FLICKS_PER_SECOND, secs, type Changeset, type Clip, type Project } from "./project";
 
 /// A stretch of a track (timeline seconds) that only one side has.
 export type Span = { track: number; start: number; end: number };
@@ -16,6 +16,14 @@ export type Focus = { changeset: number; proposal: number | null };
 /// window of its own.
 export const SHOW_PROPOSAL = "review://show";
 export const showProposal = (focus: Focus) => emit(SHOW_PROPOSAL, focus);
+
+/// Whether two clips show the same thing: the same media, or for titles,
+/// which have none, the same title. A split gives the later part an id of
+/// its own, starting further into the same words.
+function sameSource(a: Clip, b: Clip): boolean {
+  if (!a.title || !b.title) return a.media === b.media;
+  return a.id === b.id || (a.sourceIn !== b.sourceIn && JSON.stringify(a.title) === JSON.stringify(b.title));
+}
 
 /// The parts of `a`'s clips whose media `b` doesn't have on the same track.
 export function onlyIn(a: Project, b: Project): Span[] {
@@ -33,7 +41,7 @@ export function onlyIn(a: Project, b: Project): Span[] {
       };
       let from = clip.sourceIn;
       const shared = others
-        .filter((c) => c.media === clip.media && c.sourceIn < end && c.sourceIn + c.duration > clip.sourceIn)
+        .filter((c) => sameSource(c, clip) && c.sourceIn < end && c.sourceIn + c.duration > clip.sourceIn)
         .sort((x, y) => x.sourceIn - y.sourceIn);
       for (const c of shared) {
         if (c.sourceIn > from) add(from, c.sourceIn);
@@ -56,7 +64,7 @@ export type Review = {
   added: Span[];
   /// Clips differ in some way the stretches don't show, such as a move.
   rearranged: boolean;
-  /// Clips whose picture or volume changes.
+  /// Clips whose picture, words or volume change.
   adjusted: number;
   /// How long the timeline is now, and would be, seconds.
   lengths: [number, number];
@@ -64,11 +72,11 @@ export type Review = {
   withEarlier: boolean;
 };
 
-const layout = (p: Project) => JSON.stringify(p.tracks.map((t) => [t.id, t.clips.map((c) => [c.media, c.start, c.sourceIn, c.duration, c.sound])]));
+const layout = (p: Project) => JSON.stringify(p.tracks.map((t) => [t.id, t.clips.map((c) => [c.title ? c.id : c.media, c.start, c.sourceIn, c.duration, c.sound])]));
 
 /// How many clips in both look or sound different.
 function adjustments(a: Project, b: Project) {
-  const looks = (p: Project) => new Map(p.tracks.flatMap((t) => t.clips.map((c) => [c.id, JSON.stringify([c.placement, c.level])])));
+  const looks = (p: Project) => new Map(p.tracks.flatMap((t) => t.clips.map((c) => [c.id, JSON.stringify([c.placement, c.level, c.title])])));
   const after = looks(b);
   return [...looks(a)].filter(([id, look]) => after.has(id) && after.get(id) !== look).length;
 }
@@ -86,7 +94,7 @@ export function sameMoment(from: Project, to: Project, t: number): number {
   const fallback = Math.min(t, duration(to));
   if (!clip) return fallback;
   const moment = clip.sourceIn + at - clip.start;
-  const same = clipsOf(to).filter((c) => c.media === clip.media);
+  const same = clipsOf(to).filter((c) => sameSource(c, clip));
   const last = playing.length ? 0 : 1;
   const holds = same.filter((c) => c.sourceIn <= moment && moment < c.sourceIn + c.duration + last).map((c) => c.start + moment - c.sourceIn);
   if (holds.length) return secs(holds.reduce((best, x) => (Math.abs(x - at) < Math.abs(best - at) ? x : best)));

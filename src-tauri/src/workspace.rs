@@ -411,6 +411,7 @@ pub fn menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         .separator()
         .item(&item("import", "Import Media…", Some("CmdOrCtrl+I"))?)
         .item(&item("import_on_top", "Add on Top at Playhead…", Some("CmdOrCtrl+Shift+I"))?)
+        .item(&item("add_title", "Add Title at Playhead", Some("CmdOrCtrl+T"))?)
         .item(&item("export", "Export…", Some("CmdOrCtrl+E"))?)
         .separator()
         .close_window();

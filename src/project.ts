@@ -18,6 +18,7 @@ export type Media = {
 };
 export type Clip = {
   id: number;
+  /// 0 for a title, which has no media.
   media: number;
   start: number;
   sourceIn: number;
@@ -25,7 +26,31 @@ export type Clip = {
   sound: boolean;
   level: Level;
   placement: Placement;
+  title?: Title;
 };
+export type Align = "left" | "center" | "right";
+/// What a title says and how it looks (see title.rs). Sizes are parts of the
+/// frame, and colours `#rrggbb` or `#rrggbbaa`.
+export type Title = {
+  text: string;
+  detail: string;
+  font: string;
+  size: number;
+  weight: number;
+  italic: boolean;
+  color: string;
+  align: Align;
+  lineHeight: number;
+  width: number;
+  background: string;
+  fill: boolean;
+  outline: string;
+  outlineWidth: number;
+  shadow: number;
+};
+export type TitleChange = Partial<Title>;
+/// What a new title starts as.
+export type TitleStyle = "title" | "card" | "lowerThird" | "caption";
 /// Where a clip's picture is drawn: its middle's distance from the frame's in
 /// frame widths and heights, its size where 1 fits the frame, degrees
 /// clockwise, how solid it is, and the parts cut off each side.
@@ -128,6 +153,9 @@ export type Edit =
   /// What is left out of `change` stays as it is, or with `reset` goes back
   /// to filling the frame.
   | { kind: "place"; clips: number[]; change: PlacementChange; reset: boolean }
+  | { kind: "addTitle"; at: number; style: TitleStyle }
+  /// What is left out of `change` stays as it is.
+  | { kind: "setTitle"; clips: number[]; change: TitleChange }
   | { kind: "paste"; clips: Copied[]; at: number; insert: boolean }
   | { kind: "addTrack"; track: TrackKind }
   | { kind: "removeTrack"; track: number }
@@ -151,6 +179,17 @@ export function duration(project: Project) {
 }
 
 export const baseName = (path: string) => path.split(/[\\/]/).pop() ?? path;
+
+/// What a clip is called: its file, or a title's first line. Mirrors
+/// `Title::name`.
+export function clipName(project: Project, clip: Clip) {
+  if (clip.title) {
+    const lines = `${clip.title.text}\n${clip.title.detail}`.split("\n");
+    return lines.map((l) => l.trim()).find(Boolean) ?? "Title";
+  }
+  const media = project.media[String(clip.media)];
+  return media ? baseName(media.path) : "missing";
+}
 
 /// "Talk" for ".../Talk.montague".
 export const projectName = (path: string | null) =>
@@ -194,7 +233,7 @@ export function markerTimes(project: Project, marker: Marker): number[] {
 }
 
 /// Whether another file's picture covers placeholder `marker` wherever it
-/// shows. Mirrors `Project::filled`.
+/// shows. Titles over it don't count. Mirrors `Project::filled`.
 export function filled(project: Project, marker: Marker): boolean {
   if (marker.length == null) return false;
   const times = markerTimes(project, marker);
@@ -206,7 +245,7 @@ export function filled(project: Project, marker: Marker): boolean {
       const spans = project.tracks
         .filter((t) => t.kind === "video")
         .flatMap((t) => t.clips)
-        .filter((c) => c.media !== marker.media && c.start + c.duration > start && c.start < end)
+        .filter((c) => !c.title && c.media !== marker.media && c.start + c.duration > start && c.start < end)
         .map((c) => [c.start, c.start + c.duration] as const)
         .sort((a, b) => a[0] - b[0]);
       let covered = start;

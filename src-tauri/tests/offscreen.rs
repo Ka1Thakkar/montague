@@ -44,7 +44,7 @@ fn draw_view(frame: Option<VideoFrame>, width: u32, height: u32, view: View) -> 
     renderer.resize(width, height);
     renderer.set_view(view);
     if let Some(frame) = frame {
-        let layers = vec![Layer { frame: Arc::new(frame), placement: Placement::default() }];
+        let layers = vec![Layer { frame: Arc::new(frame), placement: Placement::default(), own_size: None }];
         renderer.show(Arc::new(Picture { layers, aspect: 16.0 / 9.0 })).unwrap();
     }
     assert!(renderer.draw(), "the draw handed nothing over");
@@ -116,7 +116,7 @@ fn flat(w: u32, h: u32, luma: u8) -> VideoFrame {
 
 /// Draws layers, bottom to top, in a 16:9 frame 160 wide.
 fn compose(layers: Vec<(VideoFrame, Placement)>) -> Image {
-    let layers = layers.into_iter().map(|(frame, placement)| Layer { frame: Arc::new(frame), placement }).collect();
+    let layers = layers.into_iter().map(|(frame, placement)| Layer { frame: Arc::new(frame), placement, own_size: None }).collect();
     let mut compositor = Compositor::new(160, 90).expect("a GPU adapter, or a software one");
     compositor.draw(Arc::new(Picture { layers, aspect: 16.0 / 9.0 })).unwrap()
 }
@@ -187,7 +187,7 @@ fn see_through_parts_show_what_is_below() {
 fn pictures_are_cut_off_at_the_frame() {
     // A 16:9 frame in a square target has bars above and below; a picture
     // bigger than the frame doesn't spill into them.
-    let layers = vec![Layer { frame: Arc::new(flat(64, 36, 235)), placement: Placement { scale: 3.0, ..Default::default() } }];
+    let layers = vec![Layer { frame: Arc::new(flat(64, 36, 235)), placement: Placement { scale: 3.0, ..Default::default() }, own_size: None }];
     let mut compositor = Compositor::new(160, 160).unwrap();
     let image = compositor.draw(Arc::new(Picture { layers, aspect: 16.0 / 9.0 })).unwrap();
     near(rgb(&image, 80, 80), WHITE, "in the frame");
@@ -210,7 +210,7 @@ fn a_picture_drawn_very_small_is_averaged() {
 #[test]
 fn a_frame_a_hair_off_its_target_has_no_dark_edges() {
     // An odd-sized project drawn at the even size nearest it.
-    let layers = vec![Layer { frame: Arc::new(flat(64, 36, 235)), placement: Placement::default() }];
+    let layers = vec![Layer { frame: Arc::new(flat(64, 36, 235)), placement: Placement::default(), own_size: None }];
     let mut compositor = Compositor::new(160, 90).unwrap();
     let image = compositor.draw(Arc::new(Picture { layers, aspect: 161.0 / 90.9 })).unwrap();
     for (x, y) in [(0, 45), (159, 45), (80, 0), (80, 89)] {

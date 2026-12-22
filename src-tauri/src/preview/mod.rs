@@ -18,6 +18,7 @@ pub mod timeline_video;
 mod player;
 pub mod renderer;
 mod stretch;
+pub mod titles;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
@@ -42,7 +43,7 @@ pub struct Plane {
     pub height: u32,
 }
 
-/// A decoded planar YUV 4:2:0 frame.
+/// A planar YUV frame: 4:2:0 when decoded, and 4:4:4 for a title.
 pub struct VideoFrame {
     pub planes: [Plane; 3],
     /// Presentation time in seconds.
@@ -70,6 +71,9 @@ impl VideoFrame {
 pub struct Layer {
     pub frame: Arc<VideoFrame>,
     pub placement: Placement,
+    /// How big it is at a scale of 1, as parts of the timeline's frame, for
+    /// a title. Footage is fitted in the frame instead.
+    pub own_size: Option<(f64, f64)>,
 }
 
 /// What a frame of the timeline shows: the layers that can be seen, bottom
@@ -90,7 +94,7 @@ impl Picture {
     /// with nothing to blend: then it needs no compositing.
     pub fn plain(&self) -> Option<&Arc<VideoFrame>> {
         match &self.layers[..] {
-            [only] if only.placement == Placement::default() && only.frame.alpha.is_none() => Some(&only.frame),
+            [only] if only.placement == Placement::default() && only.own_size.is_none() && only.frame.alpha.is_none() => Some(&only.frame),
             _ => None,
         }
     }
@@ -470,6 +474,19 @@ pub fn preview_set_volume(preview: State<'_, Preview>, volume: f32) {
 #[tauri::command]
 pub fn preview_seek(preview: State<'_, Preview>, time: f64) -> Result<(), String> {
     preview.player(PlayerCmd::Seek(time))
+}
+
+/// The font families titles can use.
+#[tauri::command]
+pub async fn title_fonts() -> Vec<String> {
+    titles::families()
+}
+
+/// How big `title`'s box is in a frame of this size, as parts of its width
+/// and height.
+#[tauri::command]
+pub async fn title_size(title: crate::project::Title, width: u32, height: u32) -> (f64, f64) {
+    titles::inner_size(&title, (width.max(1), height.max(1)))
 }
 
 /// Draws `clip` as if it were placed like this, until the project next

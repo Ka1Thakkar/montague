@@ -297,7 +297,7 @@ fn write(project: Arc<Project>, path: &Path, progress: &mut dyn FnMut(f64) -> bo
 fn needs_compositing(project: &Project) -> bool {
     let tracks = || project.tracks.iter().filter(|t| t.kind == TrackKind::Video && !t.hidden);
     let placed = tracks().flat_map(|t| &t.clips).any(|c| c.placement != Placement::default());
-    let stills = tracks().flat_map(|t| &t.clips).any(|c| project.media.get(&c.media).is_some_and(|m| m.still));
+    let stills = tracks().flat_map(|t| &t.clips).any(|c| project.is_still(c));
     let mut spans: Vec<_> = tracks().flat_map(|t| &t.clips).map(|c| (c.start, c.end())).collect();
     spans.sort();
     placed || stills || spans.windows(2).any(|w| w[1].0 < w[0].1)

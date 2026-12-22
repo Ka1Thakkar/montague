@@ -487,3 +487,28 @@ async fn an_agent_lays_a_picture_on_top_and_places_it() {
     assert_eq!(desk.session.lock().unwrap().project().tracks.iter().filter(|t| t.name.starts_with('V')).count(), 1);
     server.stop();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_put_words_on_screen() {
+    let desk = Arc::new(TestDesk::default());
+    let callers = Arc::new(Callers::default());
+    callers.allow("secret", "Agent");
+    let server = mcp::serve(desk.clone(), callers, 0).await.unwrap();
+    let addr = server.addr;
+    let asked = json!({"text": "Kavan", "at": 1.0, "style": "lowerThird", "look": {"color": "#ff8800", "align": "right"}});
+    call(addr, "secret", "add_title", asked).await.unwrap();
+    let title_of = |timeline: &Value| timeline["tracks"].as_array().unwrap().iter().flat_map(|t| t["clips"].as_array().unwrap().clone()).find(|c| !c["title"].is_null()).unwrap();
+    let clip = title_of(&call(addr, "secret", "get_timeline", json!({})).await.unwrap());
+    assert_eq!((clip["media"].clone(), clip["start"].clone(), clip["end"].clone()), (Value::Null, json!(1.0), json!(5.0)), "{clip}");
+    let title = &clip["title"];
+    assert_eq!((title["text"].clone(), title["detail"].clone(), title["color"].clone(), title["align"].clone()), (json!("Kavan"), json!(""), json!("#ff8800"), json!("right")));
+
+    call(addr, "secret", "set_title", json!({"clips": [clip["id"]], "detail": "Editor", "look": {"size": 0.08}})).await.unwrap();
+    let title = title_of(&call(addr, "secret", "get_timeline", json!({})).await.unwrap())["title"].clone();
+    assert_eq!((title["text"].clone(), title["detail"].clone(), title["size"].clone()), (json!("Kavan"), json!("Editor"), json!(0.08)));
+    let refused = call(addr, "secret", "set_title", json!({"clips": [clip["id"]], "look": {"color": "orange"}})).await;
+    assert!(refused.is_err(), "{refused:?}");
+    let seen = call_raw(addr, "secret", "get_frames", json!({"times": [2.0], "width": 160})).await;
+    assert_ne!(seen["isError"], json!(true), "{seen}");
+    server.stop();
+}

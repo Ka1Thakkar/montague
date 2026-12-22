@@ -92,6 +92,7 @@ impl Fixture {
             sound,
             level: Default::default(),
             placement: Default::default(),
+            title: None,
         };
         self.project.apply(Op::AddClip { track: self.tracks[track], clip }).unwrap();
         id

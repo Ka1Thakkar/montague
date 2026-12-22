@@ -51,7 +51,7 @@ fn key(t: f64) -> i64 {
     (t * 1e6).round() as i64
 }
 
-fn ready_bytes(frame: &VideoFrame) -> usize {
+pub(super) fn ready_bytes(frame: &VideoFrame) -> usize {
     frame.planes.iter().chain(&frame.alpha).map(|p| p.data.len()).sum()
 }
 

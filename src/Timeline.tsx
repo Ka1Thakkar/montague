@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "./Icon";
 import type { Span } from "./review";
-import { baseName, Clip, type Cut, type Edit, filled, markerTimes, Project, secs, Track } from "./project";
+import { baseName, Clip, clipName, type Cut, type Edit, filled, markerTimes, Project, secs, Track } from "./project";
 
 /// Width of the track name column, px.
 const HEAD = 116;
@@ -82,6 +82,7 @@ const ClipBlock = memo(function ClipBlock({
   hasSound: boolean;
   onGrab: (e: React.PointerEvent, clip: Clip, track: number, part: Part) => void;
 }) {
+  const isTitle = clip.title !== undefined;
   const sound = kind === "video" && clip.sound && hasSound;
   const audible = kind === "audio" || sound;
   const grab = (part: Part) => (e: React.PointerEvent) => {
@@ -90,14 +91,19 @@ const ClipBlock = memo(function ClipBlock({
   };
   return (
     <div
-      className={`tl-clip ${kind}${selected ? " selected" : ""}${dragging ? " dragging" : ""}`}
+      className={`tl-clip ${kind}${isTitle ? " title" : ""}${selected ? " selected" : ""}${dragging ? " dragging" : ""}`}
       style={{ left: start * pps, width: Math.max(2, length * pps - 1) }}
-      title={`${name}\n${length.toFixed(2)} s from ${secs(clip.sourceIn).toFixed(2)} s${
-        kind === "video" && !sound ? "\nno sound" : ""
-      }`}
+      title={
+        isTitle
+          ? `${name}\n${length.toFixed(2)} s`
+          : `${name}\n${length.toFixed(2)} s from ${secs(clip.sourceIn).toFixed(2)} s${kind === "video" && !sound ? "\nno sound" : ""}`
+      }
       onPointerDown={grab("body")}
     >
-      <span className="tl-clip-name">{name}</span>
+      <span className="tl-clip-name">
+        {isTitle && <Icon name="text" />}
+        {name}
+      </span>
       {sound && <span className="tl-clip-sound" />}
       {audible && clip.level.gain !== 0 && <span className="tl-clip-gain">{clip.level.gain <= -60 ? "silent" : `${clip.level.gain > 0 ? "+" : "−"}${Math.abs(clip.level.gain)} dB`}</span>}
       {audible && clip.level.fadeIn > 0 && <span className="tl-fade in" style={{ width: Math.min(length, secs(clip.level.fadeIn)) * pps }} />}
@@ -361,8 +367,9 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
       const media = project.media[String(clip.media)];
       const prevEnd = index > 0 ? secs(track.clips[index - 1].start + track.clips[index - 1].duration) : 0;
       const nextStart = index + 1 < track.clips.length ? secs(track.clips[index + 1].start) : Infinity;
-      const mediaEnd = !media ? end : media.still ? Infinity : start + secs(media.duration - clip.sourceIn);
-      const mediaStart = media?.still ? 0 : start - secs(clip.sourceIn);
+      const still = media?.still || clip.title !== undefined;
+      const mediaEnd = still ? Infinity : !media ? end : start + secs(media.duration - clip.sourceIn);
+      const mediaStart = still ? 0 : start - secs(clip.sourceIn);
 
       const [x0, y0] = [e.clientX, e.clientY];
       const pointer = e.pointerId;
@@ -529,7 +536,7 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
                   track={from}
                   start={start}
                   length={length}
-                  name={media ? baseName(media.path) : "missing"}
+                  name={clipName(project, clip)}
                   kind={track.kind}
                   pps={pps}
                   selected={selection.has(clip.id)}

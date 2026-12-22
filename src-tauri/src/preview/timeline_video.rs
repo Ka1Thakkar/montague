@@ -12,9 +12,10 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 
 use super::decode::{self, Error};
-use super::frames::{FrameSource, Prepared};
+use super::frames::{FrameSource, Prepared, ready_bytes};
+use super::titles::{self, Drawn};
 use super::{Layer, Picture, VideoFrame};
-use crate::project::{Clip, ClipId, MediaId, Placement, Project, Rate, Time, TrackKind};
+use crate::project::{Clip, ClipId, MediaId, Placement, Project, Rate, Time, Title, TrackKind};
 
 /// Media files kept open at once, unless more are on screen together. Each
 /// holds a decoder and a frame cache.
@@ -23,6 +24,10 @@ const MAX_OPEN_SOURCES: usize = 4;
 /// Decoded still pictures kept, unless more are on screen together. A large
 /// photo is tens of megabytes.
 const MAX_STILLS: usize = 8;
+
+/// Memory for drawn titles, unless those on screen together need more. One
+/// line of words in 4K is a few megabytes, and a card tens of them.
+const TITLE_BYTES: usize = 256 << 20;
 
 /// How far ahead playback looks for the next cut, to open and position the
 /// incoming clips' media before it is needed, seconds.
@@ -83,6 +88,13 @@ struct Shape {
     solid: bool,
 }
 
+/// A title as it was drawn, and what for.
+struct Kept {
+    title: Title,
+    density: f64,
+    drawn: Arc<Drawn>,
+}
+
 pub struct TimelineVideo {
     project: Arc<Project>,
     rate: Rate,
@@ -90,6 +102,7 @@ pub struct TimelineVideo {
     sources: Vec<Source>,
     /// Still pictures, kept once decoded.
     stills: HashMap<MediaId, (PathBuf, Arc<VideoFrame>)>,
+    titles: HashMap<ClipId, Kept>,
     shapes: HashMap<MediaId, Shape>,
     paths: Option<MediaPaths>,
     tick: u64,
@@ -113,11 +126,14 @@ struct Cut {
     path: PathBuf,
     source_time: f64,
     still: bool,
+    /// The timeline's size, for drawing a title.
+    frame: (u32, u32),
 }
 
 enum Ready {
     Video(Prepared),
     Still(Arc<VideoFrame>),
+    Title(Arc<Drawn>),
 }
 
 /// A thread that opens and positions upcoming clips. Only the latest request
@@ -147,7 +163,9 @@ impl Preparer {
                     // Whatever an earlier request left wasn't used.
                     ready_t.lock().unwrap_or_else(|e| e.into_inner()).clear();
                     for cut in cuts {
-                        let made = if cut.still {
+                        let made = if let Some(title) = &cut.clip.title {
+                            Some(Ready::Title(Arc::new(titles::draw(title, cut.frame, titles::density(cut.clip.placement.scale)))))
+                        } else if cut.still {
                             decode::still(&cut.path).ok().map(|f| Ready::Still(Arc::new(f)))
                         } else {
                             Prepared::open(&cut.path, cut.source_time, &cancelled).ok().flatten().map(Ready::Video)
@@ -190,7 +208,7 @@ impl TimelineVideo {
     pub fn reusing(project: Arc<Project>, previous: Option<TimelineVideo>, paths: Option<MediaPaths>) -> Self {
         let rate = project.settings.rate;
         let aspect = f64::from(project.settings.width) / f64::from(project.settings.height);
-        let (mut sources, mut stills, mut shapes) = (Vec::new(), HashMap::new(), HashMap::new());
+        let (mut sources, mut stills, mut drawn, mut shapes) = (Vec::new(), HashMap::new(), HashMap::new(), HashMap::new());
         let mut preparer = None;
         if let Some(previous) = previous {
             preparer = Some(previous.preparer);
@@ -199,6 +217,12 @@ impl TimelineVideo {
             sources.retain(|s| same_file(s.media, &s.path));
             stills = previous.stills;
             stills.retain(|id, (path, _)| same_file(*id, path));
+            // They are drawn for a size of timeline, and checked against
+            // the clip's title when used.
+            if frame_size(&previous.project) == frame_size(&project) {
+                drawn = previous.titles;
+                drawn.retain(|id, _| project.clip(*id).is_some());
+            }
             // A proxy has the shape of the file it stands for.
             shapes = previous.shapes;
             shapes.retain(|id, _| project.media.contains_key(id));
@@ -209,6 +233,7 @@ impl TimelineVideo {
             aspect,
             sources,
             stills,
+            titles: drawn,
             shapes,
             paths,
             tick: 0,
@@ -255,6 +280,9 @@ impl TimelineVideo {
 
     /// Whether `clip` fills the frame, as far as is known before decoding it.
     fn likely_covers(&self, clip: &Clip) -> bool {
+        if let Some(title) = &clip.title {
+            return title.solid() && clip.placement.covers(self.aspect, self.aspect);
+        }
         let imported = || self.project.media.get(&clip.media).and_then(|m| m.aspect).map(|aspect| Shape { aspect, solid: true });
         let shape = self.shapes.get(&clip.media).copied().or_else(imported).unwrap_or(Shape { aspect: self.aspect, solid: true });
         shape.solid && clip.placement.covers(shape.aspect, self.aspect)
@@ -269,12 +297,12 @@ impl TimelineVideo {
         clips
     }
 
-    fn is_still(&self, media: MediaId) -> bool {
-        self.project.media.get(&media).is_some_and(|m| m.still)
-    }
-
-    fn path_of(&self, media: MediaId) -> Result<PathBuf, Error> {
-        let original = &self.project.media.get(&media).ok_or(Error::StreamNotFound)?.path;
+    /// The file `clip` is decoded from; none for a title.
+    fn path_of(&self, clip: &Clip) -> Result<PathBuf, Error> {
+        if clip.title.is_some() {
+            return Ok(PathBuf::new());
+        }
+        let original = &self.project.media.get(&clip.media).ok_or(Error::StreamNotFound)?.path;
         Ok(decode_path(self.paths.as_ref(), original))
     }
 
@@ -306,7 +334,7 @@ impl TimelineVideo {
             Some(i) => i,
             None => {
                 self.make_room(on_screen);
-                let path = self.path_of(clip.media)?;
+                let path = self.path_of(clip)?;
                 let (frames, _) = FrameSource::open(&path)?;
                 self.sources.push(Source { media: clip.media, path, clip: clip.id, used: 0, frames });
                 self.sources.len() - 1
@@ -365,16 +393,16 @@ impl TimelineVideo {
             let at = (edge.0 + frame.0 - 1).div_euclid(frame.0);
             let t = Time::from_frames(at, self.rate);
             let mut coming = self.seen_at(t);
-            coming.retain(|c| !self.playing.iter().any(|p| p.clip == c.id) && !self.stills.contains_key(&c.media));
+            coming.retain(|c| !self.playing.iter().any(|p| p.clip == c.id) && !self.stills.contains_key(&c.media) && self.kept_title(c).is_none());
             if coming.is_empty() {
                 continue;
             }
             return coming
                 .into_iter()
                 .filter_map(|clip| {
-                    let path = self.path_of(clip.media).ok()?;
+                    let path = self.path_of(&clip).ok()?;
                     let source_time = (clip.source_in + (t - clip.start)).as_secs_f64();
-                    Some(Cut { index: at, still: self.is_still(clip.media), clip, path, source_time })
+                    Some(Cut { index: at, still: self.project.is_still(&clip), clip, path, source_time, frame: frame_size(&self.project) })
                 })
                 .collect();
         }
@@ -400,7 +428,12 @@ impl TimelineVideo {
         // From the top, down to the first that fills the frame.
         for clip in &clips {
             let was = before.iter().position(|p| p.clip == clip.id).map(|i| before.swap_remove(i));
-            let got = if self.is_still(clip.media) {
+            let mut own_size = None;
+            let got = if let Some(title) = &clip.title {
+                let (got, size) = self.title_frame(clip, title, index, &clips);
+                own_size = Some(size);
+                got
+            } else if self.project.is_still(clip) {
                 self.still_frame(clip, index, &clips)?
             } else {
                 match was {
@@ -417,10 +450,12 @@ impl TimelineVideo {
             prepared |= got.prepared;
             let frame = got.playing.frame.clone();
             self.playing.push(got.playing);
-            let shape = Shape { aspect: frame.display_aspect, solid: frame.alpha.is_none() };
-            self.shapes.insert(clip.media, shape);
-            layers.push(Layer { frame, placement: clip.placement });
-            if shape.solid && clip.placement.covers(shape.aspect, self.aspect) {
+            if clip.title.is_none() {
+                self.shapes.insert(clip.media, Shape { aspect: frame.display_aspect, solid: frame.alpha.is_none() });
+            }
+            layers.push(Layer { frame, placement: clip.placement, own_size });
+            // Now known for sure.
+            if self.likely_covers(clip) {
                 break;
             }
         }
@@ -461,6 +496,35 @@ impl TimelineVideo {
         self.preparer.take(&cut).map(|ready| (cut, ready))
     }
 
+    /// `clip`'s title as last drawn, if it still looks like that.
+    fn kept_title(&self, clip: &Clip) -> Option<&Arc<Drawn>> {
+        let kept = self.titles.get(&clip.id)?;
+        let same = clip.title.as_ref() == Some(&kept.title) && titles::density(clip.placement.scale) == kept.density;
+        same.then_some(&kept.drawn)
+    }
+
+    /// `clip`'s title, and how big it is in the frame.
+    fn title_frame(&mut self, clip: &Clip, title: &Title, index: i64, on_screen: &[Clip]) -> (Got, (f64, f64)) {
+        let got = |drawn: &Drawn, cached: bool, prepared| {
+            let playing = Playing { clip: clip.id, frame: drawn.frame.clone(), ahead: None, ended: true };
+            (Got { playing, exact: true, decoded: u32::from(!cached), cached, prepared }, drawn.size)
+        };
+        if let Some(drawn) = self.kept_title(clip) {
+            return got(drawn, true, false);
+        }
+        let density = titles::density(clip.placement.scale);
+        let (drawn, prepared) = match self.take_prepared(clip, index) {
+            Some((_, Ready::Title(drawn))) => (drawn, true),
+            _ => (Arc::new(titles::draw(title, frame_size(&self.project), density)), false),
+        };
+        let kept: usize = self.titles.values().map(|k| ready_bytes(&k.drawn.frame)).sum();
+        if kept + ready_bytes(&drawn.frame) > TITLE_BYTES {
+            self.titles.retain(|id, _| on_screen.iter().any(|c| c.id == *id));
+        }
+        self.titles.insert(clip.id, Kept { title: title.clone(), density, drawn: drawn.clone() });
+        got(&drawn, false, prepared)
+    }
+
     fn still_frame(&mut self, clip: &Clip, index: i64, on_screen: &[Clip]) -> Result<Got, Error> {
         let got = |frame, cached: bool, prepared| Got {
             playing: Playing { clip: clip.id, frame, ahead: None, ended: true },
@@ -472,7 +536,7 @@ impl TimelineVideo {
         if let Some((_, frame)) = self.stills.get(&clip.media) {
             return Ok(got(frame.clone(), true, false));
         }
-        let path = self.path_of(clip.media)?;
+        let path = self.path_of(clip)?;
         let (frame, prepared) = match self.take_prepared(clip, index) {
             Some((_, Ready::Still(frame))) => (frame, true),
             _ => (Arc::new(decode::still(&path)?), false),
@@ -516,6 +580,10 @@ impl TimelineVideo {
         let seek = self.source(clip, on_screen)?.seek_cancellable(source_time, cancelled)?;
         Ok(seek.map(|s| got(s.frame, s.exact, s.decoded, s.cached, false)))
     }
+}
+
+fn frame_size(project: &Project) -> (u32, u32) {
+    (project.settings.width, project.settings.height)
 }
 
 fn decode_path(paths: Option<&MediaPaths>, original: &Path) -> PathBuf {

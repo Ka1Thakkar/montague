@@ -16,10 +16,15 @@ use super::edit;
 use super::model::{Clip, ClipId, Crop, EditError, History, Level, MediaId, Placement, Op, Project, ScriptDoc, ScriptId, Settings, Track, TrackId, TrackKind, Transaction};
 use super::store::{self, StoreError};
 use super::time::{Rate, Time};
+use super::title::{TitleChange, TitleStyle};
 
 pub const PROJECT_EXTENSION: &str = "montague";
 
 const TYPING_LABEL: &str = "Typing";
+const TITLE_LABEL: &str = "Change Title";
+
+/// How long a new title shows for, seconds.
+const TITLE_SECS: f64 = 4.0;
 
 /// What import needs to know about a file, read by the caller.
 #[derive(Clone, Debug)]
@@ -96,6 +101,22 @@ pub enum Edit {
         #[serde(default)]
         length: Option<f64>,
     },
+    /// Adds a title over what is on the timeline at `at`, on a track chosen
+    /// as for `Overlay`: `style`, then changed by `title` and `change`.
+    AddTitle {
+        at: f64,
+        /// Seconds; [`TITLE_SECS`] when not given.
+        #[serde(default)]
+        length: Option<f64>,
+        #[serde(default)]
+        style: TitleStyle,
+        #[serde(default)]
+        title: Box<TitleChange>,
+        #[serde(default)]
+        change: PlacementChange,
+    },
+    /// Changes what titles say or how they look.
+    SetTitle { clips: Vec<ClipId>, change: Box<TitleChange> },
     /// Puts copies of clips at timeline time `at`, spaced as they were. They
     /// replace what is there, or with `insert`, everything from there on
     /// moves along to make room.
@@ -337,12 +358,31 @@ pub struct Session {
     saved: Option<u64>,
     changesets: Vec<Changeset>,
     next_id: u64,
-    /// The script last typed into, and when: more typing soon after joins
-    /// the same undo step.
-    typing: Option<(ScriptId, Instant)>,
+    /// What was last typed into, and when: more typing soon after joins the
+    /// same undo step.
+    typing: Option<(Typed, Instant)>,
 }
 
-/// Typing into a script within this long of the last change is the same
+/// Something changed bit by bit, as by typing or by dragging a slider.
+#[derive(Clone, Debug, PartialEq)]
+enum Typed {
+    Script(ScriptId),
+    /// These titles, in these ways.
+    Titles(Vec<ClipId>, TitleChange),
+}
+
+impl Typed {
+    /// Whether `next` carries on with the same change.
+    fn goes_on(&self, next: &Typed) -> bool {
+        match (self, next) {
+            (Typed::Script(a), Typed::Script(b)) => a == b,
+            (Typed::Titles(a, was), Typed::Titles(b, is)) => a == b && was.same_fields(is),
+            _ => false,
+        }
+    }
+}
+
+/// Typing within this long of the last change is the same
 /// undo step.
 const TYPING_STEP: Duration = Duration::from_secs(2);
 
@@ -562,7 +602,33 @@ impl Session {
 
     pub fn edit(&mut self, edit: &Edit) -> Result<(), SessionError> {
         let (label, ops) = edit_ops(&self.project, edit)?;
-        self.commit(label, ops)
+        match edit {
+            Edit::SetTitle { .. } if ops.is_empty() => Ok(()),
+            Edit::SetTitle { clips, change } => self.type_into(Typed::Titles(clips.clone(), (**change).clone()), label, ops),
+            _ => self.commit(label, ops),
+        }
+    }
+
+    /// Applies `ops`, which change `what`. Changes to it that follow each
+    /// other quickly are one undo step, so the UI can send them as the user
+    /// makes them. Every one must replace the same things as a whole.
+    fn type_into(&mut self, what: Typed, label: &str, ops: Vec<Op>) -> Result<(), SessionError> {
+        let now = Instant::now();
+        let joins = self.typing.as_ref().is_some_and(|(last, at)| last.goes_on(&what) && now.duration_since(*at) < TYPING_STEP)
+            && self.history.undo_label() == Some(label)
+            && !self.history.can_redo();
+        if joins {
+            self.history.amend_last(&mut self.project, ops)?;
+            // A new state (it differs from the saved one), but undo still
+            // goes back to before the typing started.
+            self.state = self.next_state;
+            self.next_state += 1;
+            self.rebase_changesets();
+        } else {
+            self.commit(label, ops)?;
+        }
+        self.typing = Some((what, now));
+        Ok(())
     }
 
     /// Adds a script at the end of the list and returns its id.
@@ -595,22 +661,7 @@ impl Session {
             return Ok(());
         }
         let ops = vec![Op::SetScript { script: ScriptDoc { source: source.into(), ..old.clone() } }];
-        let now = Instant::now();
-        let joins = self.typing.is_some_and(|(last, at)| last == id && now.duration_since(at) < TYPING_STEP)
-            && self.history.undo_label() == Some(TYPING_LABEL)
-            && !self.history.can_redo();
-        if joins {
-            self.history.amend_last(&mut self.project, ops)?;
-            // A new state (it differs from the saved one), but undo still
-            // goes back to before the typing started.
-            self.state = self.next_state;
-            self.next_state += 1;
-            self.rebase_changesets();
-        } else {
-            self.commit(TYPING_LABEL, ops)?;
-        }
-        self.typing = Some((id, now));
-        Ok(())
+        self.type_into(Typed::Script(id), TYPING_LABEL, ops)
     }
 
     pub fn changesets(&self) -> &[Changeset] {
@@ -752,6 +803,8 @@ pub(super) fn edit_ops(project: &Project, edit: &Edit) -> Result<(&'static str, 
         Edit::SetLevel { clips, gain, fade_in, fade_out } => ("Volume", set_level(project, clips, *gain, *fade_in, *fade_out)?),
         Edit::Place { clips, change, reset } => ("Change Picture", place(project, clips, change, *reset)?),
         Edit::Overlay { media, at, from, length } => ("Add on Top", overlay(project, *media, *at, *from, *length)?),
+        Edit::AddTitle { at, length, style, title, change } => ("Add Title", add_title(project, *at, *length, *style, title, change)?),
+        Edit::SetTitle { clips, change } => (TITLE_LABEL, set_title(project, clips, change)?),
         Edit::Paste { clips, at, insert } => (if *insert { "Insert" } else { "Paste" }, paste(project, clips, *at, *insert)?),
         Edit::AddTrack { track } => {
             let index = if *track == TrackKind::Video { 0 } else { project.tracks.len() };
@@ -851,9 +904,16 @@ fn overlay(project: &Project, media: MediaId, at: f64, from: Option<f64>, length
         sound: true,
         level: Default::default(),
         placement: Default::default(),
+        title: None,
     };
+    lay_on_top(project, clip)
+}
+
+/// Adds `clip` on the lowest video track above everything there then with
+/// room for it, or on a new one.
+fn lay_on_top(project: &Project, clip: Clip) -> Result<Vec<Op>, SessionError> {
     // The tracks above the highest with something on it then.
-    let busy = |t: &Track| t.clips.iter().any(|c| c.end() > start && c.start < clip.end());
+    let busy = |t: &Track| t.clips.iter().any(|c| c.end() > clip.start && c.start < clip.end());
     let above: Vec<&Track> = project.tracks.iter().filter(|t| t.kind == TrackKind::Video).take_while(|t| !busy(t)).collect();
     // On a hidden track it wouldn't be seen.
     if let Some(t) = above.into_iter().rev().find(|t| !t.locked && !t.hidden) {
@@ -863,6 +923,55 @@ fn overlay(project: &Project, media: MediaId, at: f64, from: Option<f64>, length
     let track = draft.add_track(TrackKind::Video, next_track_name(project, TrackKind::Video), 0)?;
     draft.apply([Op::AddClip { track, clip }])?;
     Ok(draft.ops)
+}
+
+fn add_title(project: &Project, at: f64, length: Option<f64>, style: TitleStyle, title: &TitleChange, change: &PlacementChange) -> Result<Vec<Op>, SessionError> {
+    let length = length.unwrap_or(TITLE_SECS);
+    if [at, length].iter().any(|v| !v.is_finite() || *v > 1e6) {
+        return Err(SessionError::Nothing("times must be seconds on a timeline"));
+    }
+    let (made, placement) = style.title();
+    let (title, placement) = (title.of(made), change.of(placement));
+    if !title.is_finite() || !placement.is_finite() {
+        return Err(SessionError::Nothing("a title's sizes and position must be numbers"));
+    }
+    let rate = project.settings.rate;
+    let clip = Clip {
+        id: ClipId(project.new_id()),
+        media: MediaId::NONE,
+        start: snap(at, rate),
+        source_in: Time::ZERO,
+        duration: snap(length, rate).max(rate.frame()),
+        sound: false,
+        level: Default::default(),
+        placement: placement.clamped(),
+        title: Some(title.clamped()),
+    };
+    lay_on_top(project, clip)
+}
+
+fn set_title(project: &Project, clips: &[ClipId], change: &TitleChange) -> Result<Vec<Op>, SessionError> {
+    let mut ids = clips.to_vec();
+    ids.sort();
+    ids.dedup();
+    let mut ops = Vec::new();
+    let mut changed = false;
+    for (track, c) in ids.iter().filter_map(|&id| project.clip(id)) {
+        let Some(now) = &c.title else { continue };
+        let title = change.of(now.clone());
+        if !title.is_finite() {
+            return Err(SessionError::Nothing("a title's sizes must be numbers"));
+        }
+        let title = title.clamped();
+        changed |= title != *now;
+        ops.push(Op::SetClip { track: track.id, clip: Clip { title: Some(title), ..c.clone() } });
+    }
+    if ops.is_empty() {
+        return Err(SessionError::Nothing("no selected clip is a title"));
+    }
+    // All of them, even those already like that: undoing this then restores
+    // each one, whatever joins the same step.
+    Ok(if changed { ops } else { Vec::new() })
 }
 
 fn paste(project: &Project, clips: &[Copied], at: f64, insert: bool) -> Result<Vec<Op>, SessionError> {

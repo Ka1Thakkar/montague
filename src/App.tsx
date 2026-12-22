@@ -5,7 +5,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ask, open, save } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
-import { duration as projectDuration, fps as rateFps, projectName, secs, Snapshot, type Copied, type Edit, type Project, type ScriptDoc } from "./project";
+import { duration as projectDuration, fps as rateFps, projectName, secs, Snapshot, type Copied, type Edit, type Project, type ScriptDoc, type TitleStyle } from "./project";
 import { Timeline } from "./Timeline";
 import { ReviewBar } from "./ReviewBar";
 import { SHOW_PROPOSAL, sameMoment, useReview, type Focus } from "./review";
@@ -21,7 +21,8 @@ import { Menu } from "./Menu";
 import { SoundMenu } from "./SoundMenu";
 import { PictureMenu } from "./PictureMenu";
 import { Placer } from "./Placer";
-import { shapeOf, usePlacing } from "./placement";
+import { TitleMenu } from "./TitleMenu";
+import { shapeOf, sizeIn, usePlacing, useTitleSize } from "./placement";
 import { ScriptPage } from "./ScriptPage";
 import { editorUndo } from "./ScriptEditor";
 import { Icon } from "./Icon";
@@ -50,7 +51,7 @@ const PAGE_KEY = "montague.page";
 type Page = "script" | "edit";
 /// Menu actions that act on the timeline; on the Script page they'd change
 /// something out of sight, so they wait for the Edit page.
-const TIMELINE_ACTIONS = new Set(["import_on_top", "split", "delete", "ripple_delete", "detach_sound", "paste_insert", "duplicate", "mark_in", "mark_out", "clear_marks", "go_in", "go_out", "toggle_loop", "toggle_safe_areas"]);
+const TIMELINE_ACTIONS = new Set(["import_on_top", "add_title", "split", "delete", "ripple_delete", "detach_sound", "paste_insert", "duplicate", "mark_in", "mark_out", "clear_marks", "go_in", "go_out", "toggle_loop", "toggle_safe_areas"]);
 
 const DOCKS_KEY = "montague.docks";
 /// Whether the agent dock is open, for each page. Folded, it's a rail that
@@ -523,6 +524,19 @@ function App() {
     const tracks = latest.current.snapshot?.project.tracks ?? [];
     setSelection(new Set(tracks.filter((t) => !t.locked).flatMap((t) => t.clips.map((c) => c.id))));
   };
+  /// The titles there were when one was added, to select the new one.
+  const adding = useRef<Set<number> | null>(null);
+  const titleIds = (p: Project | undefined) => (p?.tracks ?? []).flatMap((t) => t.clips.filter((c) => c.title).map((c) => c.id));
+  const addTitle = (style: TitleStyle = "title") => {
+    if (!latest.current.proposedShown) adding.current = new Set(titleIds(latest.current.snapshot?.project));
+    edit({ kind: "addTitle", at: latest.current.position.time, style });
+  };
+  useEffect(() => {
+    const added = adding.current && titleIds(project).filter((id) => !adding.current!.has(id));
+    if (!added?.length) return;
+    adding.current = null;
+    setSelection(new Set(added));
+  }, [project]);
   const detachSound = () => edit({ kind: "detachSound", clips: selected() });
   // While the script editor has focus, Undo and Redo are its own: finer
   // steps than the project's, and they never touch the timeline.
@@ -567,6 +581,7 @@ function App() {
     save_as: saveAs,
     import: importMedia,
     import_on_top: importOnTop,
+    add_title: () => addTitle(),
     export: exportVideo,
     undo,
     redo,
@@ -826,6 +841,9 @@ function App() {
     return seen && position.time >= start - 1e-3 && position.time < end - 1e-3 ? clip : null;
   }, [withPicture, position, proposedShown, project]);
 
+  const titleSize = useTitleSize(placing?.title, project?.settings);
+  const selectedTitles = useMemo(() => withPicture.filter((c) => c.title), [withPicture]);
+
   /// Opens the agent panel, wherever it is.
   const openAgent = () => (agentDetached ? detachAgent() : setAgentShown(true));
 
@@ -909,11 +927,11 @@ function App() {
                   {playable && previewHost === "main" && project && (
                     <Guides width={project.settings.width} height={project.settings.height} view={view} />
                   )}
-                  {placing && previewHost === "main" && project && (
+                  {placing && previewHost === "main" && project && (!placing.title || titleSize) && (
                     <Placer
                       key={placing.id}
                       frame={project.settings}
-                      shape={shapeOf(project, placing)}
+                      size={titleSize ?? sizeIn(1, shapeOf(project, placing), project.settings.width / project.settings.height)}
                       view={view}
                       placement={tried?.clip === placing.id ? tried.placement : placing.placement}
                       onTry={(placement) => attempt(placing.id, placement)}
@@ -1061,6 +1079,7 @@ function App() {
                       onPlace={(change, reset) => place(withPicture.map((c) => c.id), change, reset)}
                     />
                   )}
+                  <TitleMenu clips={proposedShown ? [] : selectedTitles} disabled={!project || proposedShown} onAdd={addTitle} onEdit={edit} />
                   <span className="divider" />
                   <Menu
                     label={

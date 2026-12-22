@@ -41,6 +41,8 @@ tokio = { version = "1", features = ["net", "rt", "macros", "sync", "time"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "http1"] }
 whisper-rs = "0.16"
 tauri-plugin-notification = "2"
+parley = "0.14"
+vello_cpu = { version = "0.5", features = ["text"] }
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

@@ -35,7 +35,7 @@ use crate::index::transcript::{Status as TranscriptStatus, Transcripts};
 use crate::project::changeset::{Intent, Mark};
 use crate::project::edit::Edge;
 use crate::project::session::{CropChange, Edit, PlacementChange, Session};
-use crate::project::{ClipId, CueClass, CueEntry, CueKey, CueKind, CueRef, MediaId, Placement, Project, TrackId, TrackKind};
+use crate::project::{Align, ClipId, CueClass, CueEntry, CueKey, CueKind, CueRef, MediaId, Placement, Project, TitleChange, TitleStyle, TrackId, TrackKind};
 
 /// What a call to [`Desk::with_session`] changed, so the app can tell the UI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -506,6 +506,119 @@ pub struct PlaceOnTop {
     label: Option<String>,
 }
 
+#[derive(Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum StyleParam {
+    /// Large words over the picture.
+    Title,
+    /// Words on a plain background that covers the picture.
+    Card,
+    /// A name, and who they are, low on the left.
+    LowerThird,
+    /// A line of text along the bottom.
+    Caption,
+}
+
+#[derive(Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum AlignParam {
+    Left,
+    Center,
+    Right,
+}
+
+/// How a title's words look. Anything not given stays as it is. Colours are
+/// written #rrggbb, or #rrggbbaa to be see-through.
+#[derive(Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LookParam {
+    /// A font family on the user's computer; empty for the system's own.
+    /// Falls back to that when it isn't there.
+    font: Option<String>,
+    /// Height of the letters, as a part of the frame's shorter side: 0.1 is
+    /// a large title and 0.045 a caption.
+    size: Option<f64>,
+    /// 100 to 900: 400 is regular and 700 bold.
+    weight: Option<u16>,
+    italic: Option<bool>,
+    color: Option<String>,
+    align: Option<AlignParam>,
+    /// Distance between lines, in letter sizes.
+    line_height: Option<f64>,
+    /// How wide the text can be before it wraps, as a part of the frame's
+    /// width.
+    width: Option<f64>,
+    /// Drawn behind the words; #00000000 for none.
+    background: Option<String>,
+    /// Whether the background covers the whole frame.
+    fill: Option<bool>,
+    /// The colour of a line around the letters.
+    outline: Option<String>,
+    /// In letter sizes, such as 0.05; 0 for none.
+    outline_width: Option<f64>,
+    /// A soft shadow behind the words, from 0, none, to 1.
+    shadow: Option<f64>,
+}
+
+impl LookParam {
+    fn change(self, text: Option<String>, detail: Option<String>) -> Result<TitleChange, String> {
+        let color = |c: Option<String>| c.map(|c| c.parse()).transpose();
+        Ok(TitleChange {
+            text,
+            detail,
+            font: self.font,
+            size: self.size,
+            weight: self.weight,
+            italic: self.italic,
+            color: color(self.color)?,
+            align: self.align.map(|a| match a {
+                AlignParam::Left => Align::Left,
+                AlignParam::Center => Align::Center,
+                AlignParam::Right => Align::Right,
+            }),
+            line_height: self.line_height,
+            width: self.width,
+            background: color(self.background)?,
+            fill: self.fill,
+            outline: color(self.outline)?,
+            outline_width: self.outline_width,
+            shadow: self.shadow,
+        })
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct AddTitle {
+    text: String,
+    /// A smaller line below, such as what the person named does.
+    detail: Option<String>,
+    /// Timeline seconds where it starts.
+    at: f64,
+    /// How many seconds it shows for; 4 when not given.
+    length: Option<f64>,
+    /// What it starts out as; look then changes it.
+    style: StyleParam,
+    #[serde(default)]
+    look: LookParam,
+    /// How far right of the frame's middle its box's middle is, in frame
+    /// widths; negative is left. The style's own place when not given.
+    x: Option<f64>,
+    /// How far below the frame's middle, in frame heights; negative is up.
+    y: Option<f64>,
+    label: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SetTitle {
+    clips: Vec<u64>,
+    text: Option<String>,
+    /// The smaller line below; empty for none.
+    detail: Option<String>,
+    #[serde(default)]
+    look: LookParam,
+    label: Option<String>,
+}
+
 #[derive(Deserialize, JsonSchema)]
 pub struct SetTrack {
     track: u64,
@@ -712,7 +825,8 @@ fn describe(project: &Project) -> serde_json::Value {
             "locked": t.locked,
             "clips": t.clips.iter().map(|c| json!({
                 "id": c.id.0,
-                "media": c.media.0,
+                "media": c.title.is_none().then_some(c.media.0),
+                "title": c.title,
                 "start": secs(c.start),
                 "end": secs(c.end()),
                 "sourceIn": secs(c.source_in),
@@ -1440,6 +1554,32 @@ impl Tools {
         self.propose_edit(&context, p.label, "Add on top", edit)
     }
 
+    #[tool(description = "Propose adding words on screen at a time, on a track above what is there: a title, a card that covers the picture, a lower third naming someone, or a caption. get_timeline then shows it as a clip with a title and no media: set_title changes it, set_picture moves, turns or fades it, and trim_clip changes how long it shows. Check it with get_frames.")]
+    fn add_title(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<AddTitle>) -> Result<CallToolResult, ErrorData> {
+        let style = match p.style {
+            StyleParam::Title => TitleStyle::Title,
+            StyleParam::Card => TitleStyle::Card,
+            StyleParam::LowerThird => TitleStyle::LowerThird,
+            StyleParam::Caption => TitleStyle::Caption,
+        };
+        // Never the style's stand-in words.
+        let title = match p.look.change(Some(p.text), Some(p.detail.unwrap_or_default())) {
+            Ok(title) => Box::new(title),
+            Err(why) => return refuse(why),
+        };
+        let change = PlacementChange { x: p.x, y: p.y, ..Default::default() };
+        self.propose_edit(&context, p.label, "Add a title", Edit::AddTitle { at: p.at, length: p.length, style, title, change })
+    }
+
+    #[tool(description = "Propose changing what titles say or how they look. What isn't given stays as it is.")]
+    fn set_title(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<SetTitle>) -> Result<CallToolResult, ErrorData> {
+        let clips = p.clips.into_iter().map(ClipId).collect();
+        match p.look.change(p.text, p.detail) {
+            Ok(change) => self.propose_edit(&context, p.label, "Change a title", Edit::SetTitle { clips, change: Box::new(change) }),
+            Err(why) => refuse(why),
+        }
+    }
+
     #[tool(description = "Propose renaming a track, muting its sound or hiding its picture. Only the user locks and unlocks tracks; what is on a locked track can't be changed.")]
     fn set_track(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<SetTrack>) -> Result<CallToolResult, ErrorData> {
         let edit = Edit::SetTrack { track: TrackId(p.track), name: p.name, muted: p.muted, hidden: p.hidden, locked: None };
@@ -1471,6 +1611,7 @@ impl ServerHandler for Tools {
                  choose one per sentence (check doubtful ones with get_frames), and assemble them. \
                  Screen and asset cues leave placeholders: get_shot_list says what the user must supply, and fill_shot places the files they bring. \
                  Lay pictures over others with place_on_top, and place, size and crop them with set_picture. \
+                 Put words on screen with add_title, such as for a script's text and card cues. \
                  Changes you ask for are proposals: they go into your changeset, which the user reviews and applies in \
                  Montague. Prefer cut_media_ranges for removing material, since media time stays right as the timeline changes.",
             )

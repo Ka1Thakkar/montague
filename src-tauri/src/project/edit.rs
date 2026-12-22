@@ -25,7 +25,7 @@ pub fn append(project: &Project, track: TrackId, media: MediaId) -> Result<Op, E
     let start = project.track(track).ok_or(EditError::UnknownTrack(track))?.end();
     let duration = project.media.get(&media).ok_or(EditError::UnknownMedia(media))?.duration;
     let id = ClipId(project.new_id());
-    Ok(Op::AddClip { track, clip: Clip { id, media, start, source_in: Time::ZERO, duration, sound: true, level: Default::default(), placement: Default::default() } })
+    Ok(Op::AddClip { track, clip: Clip { id, media, start, source_in: Time::ZERO, duration, sound: true, level: Default::default(), placement: Default::default(), title: None } })
 }
 
 /// `c` as two clips meeting at `at`, which is inside it. The first keeps its
@@ -161,8 +161,8 @@ pub struct Cut {
 /// Every cut in the project, track by track, in timeline order.
 pub fn cuts(project: &Project) -> Vec<Cut> {
     let mut out = Vec::new();
-    // A still has nothing more to it than what shows.
-    let still = |id: MediaId| project.media.get(&id).is_some_and(|m| m.still);
+    // A still or a title has nothing more to it than what shows.
+    let still = |c: &Clip| project.is_still(c);
     for track in &project.tracks {
         let clips = &track.clips;
         let source_end = |c: &Clip| c.source_in + c.duration;
@@ -170,13 +170,13 @@ pub fn cuts(project: &Project) -> Vec<Cut> {
         if let Some(first) = clips.first()
             && first.start == Time::ZERO
             && first.source_in > Time::ZERO
-            && !still(first.media)
+            && !still(first)
         {
             out.push(cut(Time::ZERO, first.media, Time::ZERO, first.source_in));
         }
         for pair in clips.windows(2) {
             let (a, b) = (&pair[0], &pair[1]);
-            if a.media == b.media && a.end() == b.start && source_end(a) < b.source_in && !still(a.media) {
+            if a.media == b.media && a.end() == b.start && source_end(a) < b.source_in && !still(a) {
                 out.push(cut(b.start, a.media, source_end(a), b.source_in));
             }
         }
@@ -250,7 +250,7 @@ pub fn restore(project: &Project, cut: &Cut, from: Time, to: Time) -> Vec<Op> {
             }
             None => {
                 let level = Level { gain, fade_in: Time::ZERO, fade_out: join_after.map_or(Time::ZERO, |a| a.level.fade_out) };
-                let clip = Clip { id: ClipId(project.new_id()), media, start: at, source_in: from, duration, sound, level, placement };
+                let clip = Clip { id: ClipId(project.new_id()), media, start: at, source_in: from, duration, sound, level, placement, title: None };
                 Op::AddClip { track: track.id, clip }
             }
         });
@@ -277,7 +277,7 @@ pub fn detach_sound(project: &Project, clip: ClipId, audio_track: TrackId) -> Re
     ])
 }
 
-/// How long a clip of a still can be trimmed to: a day.
+/// How long a clip of a still or a title can be trimmed to: a day.
 const LONGEST_STILL: Time = Time(24 * 3600 * super::time::FLICKS_PER_SECOND);
 
 /// Which end of a clip a trim moves.
@@ -297,13 +297,18 @@ pub fn trim(project: &Project, clip: ClipId, edge: Edge, to: Time, min_length: T
     let (ti, ci) = project.find_clip(clip).ok_or(EditError::UnknownClip(clip))?;
     let track = &project.tracks[ti];
     let c = &track.clips[ci];
-    let media = project.media.get(&c.media).ok_or(EditError::UnknownMedia(c.media))?;
+    // Until when there is more of it to show, on the timeline.
+    let media_end = if project.is_still(c) {
+        None
+    } else {
+        Some(c.start + project.media.get(&c.media).ok_or(EditError::UnknownMedia(c.media))?.duration - c.source_in)
+    };
     let prev_end = ci.checked_sub(1).map_or(Time::ZERO, |i| track.clips[i].end());
     let next_start = track.clips.get(ci + 1).map(|n| n.start);
     let (lo, hi) = match edge {
-        Edge::Start => (if media.still { prev_end } else { (c.start - c.source_in).max(prev_end) }, c.end() - min_length),
+        Edge::Start => (if media_end.is_none() { prev_end } else { (c.start - c.source_in).max(prev_end) }, c.end() - min_length),
         Edge::End => {
-            let media_end = c.start + if media.still { LONGEST_STILL } else { media.duration - c.source_in };
+            let media_end = media_end.unwrap_or(c.start + LONGEST_STILL);
             (c.start + min_length, next_start.map_or(media_end, |n| n.min(media_end)))
         }
     };

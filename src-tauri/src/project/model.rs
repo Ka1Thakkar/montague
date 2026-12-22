@@ -11,9 +11,10 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use super::time::{Rate, Time};
+use super::title::Title;
 
-/// 2 added scripts.
-pub const FORMAT_VERSION: u32 = 2;
+/// 2 added scripts, and 3 titles, whose clips have no media.
+pub const FORMAT_VERSION: u32 = 3;
 
 /// Ids fit in 53 bits so they survive a round trip through JavaScript
 /// numbers in the UI.
@@ -53,6 +54,11 @@ id!(TrackId, "track-");
 id!(ClipId, "clip-");
 id!(ScriptId, "script-");
 id!(MarkerId, "marker-");
+
+impl MediaId {
+    /// What a title's clip has for media. No file ever gets this id.
+    pub const NONE: Self = Self(0);
+}
 
 /// A moment in a media file worth finding on the timeline, such as where a
 /// script's cue falls. Kept in the media's own time, so it moves with the
@@ -213,11 +219,12 @@ pub struct Track {
     pub clips: Vec<Clip>,
 }
 
-/// A span of media placed on a track.
+/// A span of media, or a title, placed on a track.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Clip {
     pub id: ClipId,
+    /// [`MediaId::NONE`] for a title.
     pub media: MediaId,
     /// Where the clip starts on the timeline.
     pub start: Time,
@@ -236,6 +243,9 @@ pub struct Clip {
     /// Where and how its picture is drawn, on a video track.
     #[serde(default)]
     pub placement: Placement,
+    /// The words it shows, for a title, which has no media.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<Title>,
 }
 
 /// Where and how a clip's picture is drawn in the frame. The default fits
@@ -506,6 +516,7 @@ pub enum EditError {
     MediaInUse(MediaId),
     Overlap { clip: ClipId, with: ClipId },
     BadRange(ClipId),
+    BadTitle(ClipId),
     WrongTrackKind { clip: ClipId, track: TrackId },
     BadTrackIndex(usize),
     BadSettings,
@@ -529,6 +540,7 @@ impl fmt::Display for EditError {
             EditError::MediaInUse(id) => write!(f, "{id} is still used by clips"),
             EditError::Overlap { clip, with } => write!(f, "{clip} would overlap {with}"),
             EditError::BadRange(id) => write!(f, "{id} has an empty range or one outside its media"),
+            EditError::BadTitle(id) => write!(f, "{id} has a title that can't be drawn"),
             EditError::WrongTrackKind { clip, track } => write!(f, "{clip}'s media has nothing to play on {track}"),
             EditError::BadTrackIndex(i) => write!(f, "no track position {i}"),
             EditError::BadSettings => write!(f, "settings need a size, an exact frame rate and a sample rate"),
@@ -584,6 +596,12 @@ impl Project {
         self.find_clip(id).map(|(t, c)| (&self.tracks[t], &self.tracks[t].clips[c]))
     }
 
+    /// Whether `clip` shows one picture that doesn't move, a still's or a
+    /// title's, so it can be any length.
+    pub fn is_still(&self, clip: &Clip) -> bool {
+        clip.title.is_some() || self.media.get(&clip.media).is_some_and(|m| m.still)
+    }
+
     /// Length of the timeline: the end of the last clip on any track.
     pub fn duration(&self) -> Time {
         self.tracks.iter().map(Track::end).max().unwrap_or(Time::ZERO)
@@ -618,7 +636,8 @@ impl Project {
     }
 
     /// Whether something fills placeholder `marker` wherever it shows:
-    /// another file's picture covers the whole of its length there.
+    /// another file's picture covers the whole of its length there. Titles
+    /// over it don't count.
     pub fn filled(&self, marker: &Marker) -> bool {
         let Some(length) = marker.length else { return false };
         let times = self.marker_times(marker);
@@ -631,7 +650,7 @@ impl Project {
                     .iter()
                     .filter(|t| t.kind == TrackKind::Video)
                     .flat_map(|t| &t.clips)
-                    .filter(|c| c.media != marker.media && c.end() > start && c.start < end)
+                    .filter(|c| c.title.is_none() && c.media != marker.media && c.end() > start && c.start < end)
                     .map(|c| (c.start, c.end()))
                     .collect();
                 spans.sort();
@@ -661,7 +680,19 @@ impl Project {
     }
 
     fn check_clip(&self, clip: &Clip, kind: TrackKind, track: TrackId) -> Result<(), EditError> {
-        let media = self.media.get(&clip.media).ok_or(EditError::UnknownMedia(clip.media))?;
+        // What there is to show and hear, and until when.
+        let (has_video, has_audio, media_end) = match &clip.title {
+            Some(title) => {
+                if clip.media != MediaId::NONE || clip.sound || !title.valid() {
+                    return Err(EditError::BadTitle(clip.id));
+                }
+                (true, false, None)
+            }
+            None => {
+                let media = self.media.get(&clip.media).ok_or(EditError::UnknownMedia(clip.media))?;
+                (media.has_video, media.has_audio, (!media.still).then_some(media.duration))
+            }
+        };
         // Checked, so absurd values from a file or an agent are rejected
         // rather than overflowing. Clips that pass can use plain arithmetic.
         let source_end = clip.source_in.checked_add(clip.duration);
@@ -670,15 +701,15 @@ impl Project {
             || clip.source_in < Time::ZERO
             || clip.start < Time::ZERO
             || end.is_none()
-            || source_end.is_none_or(|e| e > media.duration && !media.still)
+            || source_end.is_none_or(|e| media_end.is_some_and(|end| e > end))
             || !clip.level.valid()
             || !clip.placement.valid()
         {
             return Err(EditError::BadRange(clip.id));
         }
         let plays = match kind {
-            TrackKind::Video => media.has_video,
-            TrackKind::Audio => media.has_audio,
+            TrackKind::Video => has_video,
+            TrackKind::Audio => has_audio,
         };
         if !plays || (kind == TrackKind::Audio && !clip.sound) {
             return Err(EditError::WrongTrackKind { clip: clip.id, track });
@@ -971,7 +1002,7 @@ mod tests {
     }
 
     fn clip(id: u64, media: MediaId, start: i64, source_in: i64, duration: i64) -> Clip {
-        Clip { id: ClipId(id), media, start: Time(start), source_in: Time(source_in), duration: Time(duration), sound: true, level: Default::default(), placement: Default::default() }
+        Clip { id: ClipId(id), media, start: Time(start), source_in: Time(source_in), duration: Time(duration), sound: true, level: Default::default(), placement: Default::default(), title: None }
     }
 
     #[test]

@@ -425,8 +425,11 @@ impl Renderer {
 
     /// Where `layer` goes in a frame of this shape.
     fn params(&self, layer: &Layer, aspect: f64) -> Params {
-        let Layer { frame, placement: p } = layer;
-        let (w, h) = p.size(frame.display_aspect, aspect);
+        let Layer { frame, placement: p, own_size } = layer;
+        let (w, h) = match own_size {
+            Some((w, h)) => (w * p.scale, h * p.scale),
+            None => p.size(frame.display_aspect, aspect),
+        };
         let (fit_w, fit_h) = self.fit(aspect);
         let (sin, cos) = p.rotation.to_radians().sin_cos();
         // Turned in units of half the frame's height, where both ways are

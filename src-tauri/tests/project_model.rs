@@ -374,6 +374,11 @@ fn loading_rejects_newer_formats_and_inconsistent_files() {
     store::save(&p, &dir).unwrap();
     assert!(matches!(store::load(&dir), Err(store::StoreError::UnsupportedVersion(99))));
 
+    // One from an older version is of this one from then on.
+    p.version = 2;
+    store::save(&p, &dir).unwrap();
+    assert_eq!(store::load(&dir).unwrap().version, montague_lib::project::model::FORMAT_VERSION);
+
     // Two clips overlapping on one track, as a hand-edited file might have.
     let mut p = random_project(&mut Rng(7));
     let track = p.tracks[0].id;

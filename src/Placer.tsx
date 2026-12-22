@@ -1,5 +1,5 @@
 import { useRef } from "react";
-import { LARGEST, SMALLEST, sizeIn } from "./placement";
+import { LARGEST, SMALLEST } from "./placement";
 import type { Placement, PlacementChange } from "./project";
 import type { View } from "./view";
 
@@ -12,7 +12,7 @@ const CORNERS = ["nw", "ne", "se", "sw"] as const;
 /// below the webview; this only outlines it, in the same place.
 export function Placer({
   frame,
-  shape,
+  size,
   view,
   placement,
   onTry,
@@ -20,8 +20,8 @@ export function Placer({
 }: {
   /// The timeline's size, pixels.
   frame: { width: number; height: number };
-  /// The picture's width over its height.
-  shape: number;
+  /// The picture's size at a scale of 1, as parts of the frame's.
+  size: { width: number; height: number };
   view: View;
   placement: Placement;
   /// Shows a placement while dragging; null puts it back.
@@ -30,7 +30,7 @@ export function Placer({
 }) {
   const frameRef = useRef<HTMLDivElement>(null);
   const ratio = frame.width / frame.height;
-  const { width, height } = sizeIn(placement.scale, shape, ratio);
+  const [width, height] = [size.width * placement.scale, size.height * placement.scale];
   const { crop } = placement;
 
   const drag = (part: "move" | "size" | "turn") => (down: React.PointerEvent) => {

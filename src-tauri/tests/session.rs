@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use montague_lib::project::edit::Edge;
 use montague_lib::project::session::{Copied, CropChange, Edit, PlacementChange, Probe, Session, SessionError, project_dir};
-use montague_lib::project::{ClipId, EditError, Placement, Project, Rate, Time, TrackKind};
+use montague_lib::project::{Clip, ClipId, EditError, MediaId, Placement, Project, Rate, Time, Title, TitleChange, TitleStyle, TrackKind};
 
 fn video(name: &str, secs: f64) -> Probe {
     Probe {
@@ -747,6 +747,11 @@ fn a_placeholder_waits_above_the_footage_until_a_shot_fills_it() {
     assert_eq!(s.project().marker_times(&slot), vec![secs(1.0)]);
     assert!(!s.project().filled(&slot));
 
+    // Words over it aren't the shot.
+    s.edit(&Edit::AddTitle { at: 1.0, length: Some(3.0), style: TitleStyle::Caption, title: Box::default(), change: Default::default() }).unwrap();
+    assert!(!s.project().filled(&slot));
+    s.undo().unwrap();
+
     // Filling it puts the shot's picture there, for the placeholder's length.
     let c = s.open_changeset("Shots", "claude");
     let none = s.propose(c, "Song", Intent::Fill { marker: slot.id, media: song, from: 0.0 });
@@ -1118,4 +1123,97 @@ fn laying_on_top_uses_the_lowest_free_track_above() {
     assert!(s.edit(&Edit::Overlay { media, at: 5.0, from: None, length: Some(1e12) }).is_err());
     assert_eq!(s.undo().as_deref(), Some("Add on Top"));
     s.project().validate().unwrap();
+}
+
+fn add_title(s: &mut Session, at: f64, text: &str) -> ClipId {
+    let before: Vec<ClipId> = titles(s.project()).iter().map(|c| c.id).collect();
+    let title = Box::new(says(text));
+    s.edit(&Edit::AddTitle { at, length: None, style: TitleStyle::Title, title, change: Default::default() }).unwrap();
+    titles(s.project()).iter().map(|c| c.id).find(|id| !before.contains(id)).expect("a new title")
+}
+
+fn titles(p: &Project) -> Vec<&Clip> {
+    p.tracks.iter().flat_map(|t| &t.clips).filter(|c| c.title.is_some()).collect()
+}
+
+fn set_title(s: &mut Session, clips: &[ClipId], change: TitleChange) {
+    s.edit(&Edit::SetTitle { clips: clips.to_vec(), change: Box::new(change) }).unwrap();
+}
+
+fn says(text: &str) -> TitleChange {
+    TitleChange { text: Some(text.into()), ..Default::default() }
+}
+
+#[test]
+fn titles_go_over_the_footage_and_are_edited_like_clips() {
+    let mut s = Session::default();
+    s.import(&[video("a", 10.0)]).unwrap();
+    let id = add_title(&mut s, 2.0, "Hello");
+    let p = s.project();
+    p.validate().unwrap();
+    let over = track(p, TrackKind::Video, 0);
+    let clip = &over.clips[0];
+    assert_eq!((over.name.as_str(), clip.id, clip.start, clip.duration), ("V2", id, secs(2.0), secs(4.0)));
+    assert_eq!((clip.media, clip.sound), (MediaId::NONE, false));
+    assert!(s.snapshot().cuts.is_empty(), "nothing was cut");
+
+    // Any length, and each half of a split says the same until changed.
+    s.edit(&Edit::Trim { clip: id, edge: Edge::Start, to: 0.0 }).unwrap();
+    s.edit(&Edit::Trim { clip: id, edge: Edge::End, to: 60.0 }).unwrap();
+    s.edit(&Edit::Split { at: 5.0, clips: vec![id] }).unwrap();
+    let tail = titles(s.project())[1].id;
+    set_title(&mut s, &[tail], says("Bye"));
+    let texts = |s: &Session| titles(s.project()).iter().map(|c| c.title.as_ref().unwrap().text.clone()).collect::<Vec<_>>();
+    assert_eq!(texts(&s), ["Hello", "Bye"]);
+    assert!(s.snapshot().cuts.is_empty());
+
+    // A copy is a title of its own.
+    let on = track(s.project(), TrackKind::Video, 0).id;
+    let copied = Copied { track: on, kind: TrackKind::Video, clip: titles(s.project())[0].clone() };
+    s.edit(&Edit::Paste { clips: vec![copied], at: 100.0, insert: false }).unwrap();
+    set_title(&mut s, &[id], says("Changed"));
+    assert_eq!(texts(&s), ["Changed", "Bye", "Hello"]);
+    s.project().validate().unwrap();
+
+    // Footage isn't a title, and an audio track can't hold one.
+    let footage = track(s.project(), TrackKind::Video, 1).clips[0].id;
+    assert!(matches!(s.edit(&Edit::SetTitle { clips: vec![footage], change: Box::new(says("x")) }), Err(SessionError::Nothing(_))));
+    let audio = track(s.project(), TrackKind::Audio, 0).id;
+    assert!(s.edit(&Edit::Move { clips: vec![id], by: 0.0, track: Some(audio) }).is_err());
+}
+
+#[test]
+fn quick_changes_to_titles_are_one_undo_step() {
+    let mut s = Session::default();
+    let (a, b) = (add_title(&mut s, 0.0, "A"), add_title(&mut s, 10.0, "B"));
+    let sized = |size: f64| TitleChange { size: Some(size), ..Default::default() };
+    set_title(&mut s, &[a], sized(0.2));
+    let before = s.project().clone();
+    for text in ["H", "He", "Hey"] {
+        set_title(&mut s, &[a], says(text));
+    }
+    // One of them is this big already.
+    set_title(&mut s, &[a, b], sized(0.2));
+    set_title(&mut s, &[a, b], sized(0.3));
+    s.undo().unwrap();
+    let sizes: Vec<f64> = titles(s.project()).iter().map(|c| c.title.as_ref().unwrap().size).collect();
+    assert_eq!(sizes, [0.2, Title::default().size], "both are back as they were");
+    s.undo().unwrap();
+    assert_eq!(*s.project(), before, "the typing was one step, apart from the size");
+    // Nothing to change isn't an error or a step.
+    let label = s.snapshot().undo.map(str::to_string);
+    set_title(&mut s, &[a], says("A"));
+    assert_eq!(s.snapshot().undo.map(str::to_string), label);
+}
+
+#[test]
+fn a_title_is_saved_and_opened() {
+    let dir = std::env::temp_dir().join(format!("montague-title-{}.montague", std::process::id()));
+    let mut s = Session::default();
+    add_title(&mut s, 1.0, "Kept 📚");
+    let saved = s.prepare_save(Some(&dir)).unwrap();
+    saved.write().unwrap();
+    let opened = Session::open(&dir).unwrap();
+    assert_eq!(opened.project(), s.project());
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -176,6 +176,7 @@ fn the_timeline_shows_the_proxy_with_the_original_timing() {
         sound: false,
         level: Default::default(),
         placement: Default::default(),
+        title: None,
     };
     p.apply(Op::AddClip { track, clip }).unwrap();
     let project = Arc::new(p);

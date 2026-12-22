@@ -10,6 +10,8 @@ pub mod recovery;
 pub mod session;
 pub mod store;
 pub mod time;
+pub mod title;
 
 pub use model::{Clip, ClipId, CueClass, CueEntry, CueKey, CueKind, CueRef, Crop, EditError, History, Level, Marker, MarkerId, Media, MediaId, Op, Placement, Project, ScriptDoc, ScriptId, Settings, Track, TrackId, TrackKind, Transaction};
 pub use time::{Rate, Time};
+pub use title::{Align, Color, Title, TitleChange, TitleStyle};

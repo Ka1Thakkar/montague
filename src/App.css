@@ -856,6 +856,17 @@ input.timecode {
   background: var(--audio);
 }
 
+.tl-clip.title {
+  background: color-mix(in srgb, var(--accent) 45%, var(--video));
+}
+
+.tl-clip.title .i {
+  width: 11px;
+  height: 11px;
+  margin-right: 4px;
+  vertical-align: -1px;
+}
+
 /* A waveform's texture on sound clips, until real waveforms are drawn. */
 .tl-clip.audio::after {
   content: "";
@@ -3236,5 +3247,69 @@ table.sheet {
 .picture-actions {
   display: flex;
   justify-content: flex-end;
+  gap: 6px;
+}
+
+.title-panel textarea {
+  width: 100%;
+  resize: vertical;
+}
+
+.title-panel .title-styles {
+  display: grid;
+  grid-template-columns: repeat(4, auto);
+  gap: 6px;
+}
+
+.menu .title-styles button,
+.menu .title-row button {
+  justify-content: center;
+  width: auto;
+  height: 24px;
+  padding: 0 8px;
+  background: var(--raised);
+  border: 1px solid var(--line-strong);
+}
+
+.menu .title-row button[aria-pressed="true"] {
+  border-color: var(--accent);
+}
+
+.title-panel .title-row {
+  display: flex;
+  gap: 6px;
+}
+
+.title-panel label.wide {
+  grid-template-columns: 58px minmax(0, 1fr);
+}
+
+.title-panel select {
+  width: 100%;
+  min-width: 0;
+}
+
+.title-panel .pair .title-weight {
+  grid-template-columns: auto minmax(0, 1fr);
+}
+
+.title-panel .title-colour {
+  display: grid;
+  grid-template-columns: 58px 34px minmax(0, 1fr) 40px;
+  align-items: center;
+  gap: 8px;
+}
+
+.title-panel input[type="color"] {
+  width: 34px;
+  height: 22px;
+  padding: 1px;
+  background: var(--sunken);
+  border: 1px solid var(--line-strong);
+  border-radius: 4px;
+}
+
+.title-panel .title-check {
+  display: flex;
   gap: 6px;
 }
