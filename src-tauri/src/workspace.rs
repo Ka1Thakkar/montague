@@ -138,6 +138,11 @@ pub struct ProxyState {
 }
 
 impl ProxyState {
+    /// `original`'s proxy, once it is ready.
+    pub fn lookup(&self, original: &std::path::Path) -> Option<PathBuf> {
+        self.proxies.lookup(original)
+    }
+
     /// Tells the player which files to decode.
     fn apply(&self, app: &AppHandle) -> Result<(), String> {
         let paths = self.enabled.load(Ordering::Acquire).then(|| {

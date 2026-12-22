@@ -1,6 +1,7 @@
 pub mod acp;
 pub mod adapter;
 pub mod align;
+pub mod clip_art;
 mod agents;
 pub mod connections;
 mod conversations;
@@ -63,6 +64,7 @@ pub fn run() {
         .setup(|app| {
             preview::setup(app.handle())?;
             speech::setup(app.handle())?;
+            clip_art::setup(app.handle())?;
             workspace::setup(app.handle())?;
             recovery::setup(app.handle())?;
             connections::setup(app.handle())?;
@@ -102,6 +104,8 @@ pub fn run() {
             workspace::project_redo,
             workspace::project_export,
             workspace::export_cancel,
+            clip_art::clip_waveform,
+            clip_art::clip_picture,
             workspace::proxy_statuses,
             workspace::proxy_set_enabled,
             scripts::script_parse,

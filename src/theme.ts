@@ -187,6 +187,8 @@ export function applyTheme() {
   const root = document.documentElement.style;
   for (const [k, c] of Object.entries(v)) root.setProperty("--" + kebab(k), c);
   root.colorScheme = light ? "light" : "dark";
+  // For what is drawn rather than styled.
+  window.dispatchEvent(new Event("theme"));
 }
 
 /// Applies the theme now, and again when another window or the system

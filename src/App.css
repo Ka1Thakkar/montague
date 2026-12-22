@@ -852,8 +852,7 @@ input.timecode {
 }
 
 .tl-clip.video {
-  background: var(--video) linear-gradient(90deg, #0000 0 88%, #0002 88% 100%);
-  background-size: 46px 100%;
+  background: var(--video);
 }
 
 .tl-clip.audio {
@@ -871,18 +870,32 @@ input.timecode {
   vertical-align: -1px;
 }
 
-/* A waveform's texture on sound clips, until real waveforms are drawn. */
-.tl-clip.audio::after {
-  content: "";
+/* Frames of the footage, above its sound when it plays any. */
+.tl-film,
+.tl-wave {
   position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 2px;
-  height: 55%;
-  opacity: 0.35;
-  background: repeating-linear-gradient(90deg, currentColor 0 1px, transparent 1px 3px);
-  -webkit-mask: linear-gradient(transparent 0 20%, #000 20% 80%, transparent 80%);
+  bottom: 0;
+  height: 100%;
   pointer-events: none;
+}
+
+.tl-clip.sounds .tl-film {
+  bottom: 16px;
+  height: calc(100% - 16px);
+}
+
+.tl-clip.sounds .tl-wave {
+  height: 16px;
+  background: var(--audio);
+}
+
+/* Below the name. */
+.tl-clip.audio .tl-wave {
+  height: calc(100% - 15px);
+}
+
+.tl-wave {
+  color: var(--clip-ink);
 }
 
 .tl-clip.selected {
@@ -900,6 +913,15 @@ input.timecode {
   position: relative;
   z-index: 1;
   white-space: nowrap;
+}
+
+/* Readable over any picture. */
+.tl-clip.video:not(.title) .tl-clip-name {
+  display: inline-block;
+  margin: -3px 0 0 -6px;
+  padding: 2px 6px;
+  border-radius: 0 0 3px;
+  background: color-mix(in srgb, var(--video) 85%, transparent);
 }
 
 /* Edge handles for trimming. */
@@ -934,17 +956,6 @@ input.timecode {
   width: 1px;
   background: var(--accent);
   pointer-events: none;
-}
-
-/* A video clip that plays its own sound. */
-.tl-clip-sound {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: 3px;
-  background: var(--audio);
-  filter: brightness(1.5);
 }
 
 .tl-playhead {

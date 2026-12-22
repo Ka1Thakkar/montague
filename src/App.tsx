@@ -22,6 +22,7 @@ import { SoundMenu } from "./SoundMenu";
 import { PictureMenu } from "./PictureMenu";
 import { Placer } from "./Placer";
 import { TitleMenu } from "./TitleMenu";
+import { refreshPictures } from "./clipMedia";
 import { SpeedMenu } from "./SpeedMenu";
 import { TransitionMenu, type ClipEdge } from "./TransitionMenu";
 import { shapeOf, sizeIn, usePlacing, useTitleSize } from "./placement";
@@ -630,6 +631,8 @@ function App() {
     const proxyEvents = listen<ProxyEvent>("proxy://status", (e) => {
       const { original, ...status } = e.payload;
       setProxies((p) => ({ ...p, [original]: status }));
+      // Quicker to read, and exact.
+      if (status.state === "ready") refreshPictures(original);
     });
     proxyEvents
       .then(() => invoke<ProxyEvent[]>("proxy_statuses"))

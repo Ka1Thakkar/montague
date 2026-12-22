@@ -253,3 +253,32 @@ fn a_proxy_shows_the_colours_and_shape_of_the_original() {
     assert!((aspect - 16.0 / 9.0).abs() < 0.01, "{aspect}");
     assert_eq!(matrix, 0);
 }
+
+#[test]
+fn the_timeline_gets_small_pictures_of_the_right_frames() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let pictures = montague_lib::clip_art::Pictures::default();
+    let size = |jpeg: &[u8], name: &str| {
+        let file = dir().join(name);
+        std::fs::write(&file, jpeg).unwrap();
+        let (_, info) = Media::open(&file).unwrap();
+        (info.width, info.height)
+    };
+    let small = generate("pictures.mp4", "320x180", "25", "2");
+    let first = pictures.at(&small, 0.0).unwrap();
+    assert_eq!(size(&first, "picture.jpg"), (206, 116));
+    // Within one frame it's the same picture, and later another; past the
+    // end, the last one.
+    let later = pictures.at(&small, 1.0).unwrap();
+    assert_eq!(later, pictures.at(&small, 1.02).unwrap());
+    assert_ne!(later, first);
+    assert_eq!(pictures.at(&small, 1.97).unwrap(), pictures.at(&small, 9.0).unwrap());
+    // Back again, after other files took its place.
+    for i in 0..4 {
+        pictures.at(&generate(&format!("other{i}.mp4"), "320x180", "25", "1"), 0.5).unwrap();
+    }
+    assert_eq!(pictures.at(&small, 0.0).unwrap(), first);
+    assert!(pictures.at(Path::new("/nowhere.mp4"), 0.0).is_err());
+}

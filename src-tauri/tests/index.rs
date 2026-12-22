@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use montague_lib::index::loudness;
+use montague_lib::index::{loudness, peaks};
 
 fn ffmpeg_available() -> bool {
     Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success())
@@ -29,6 +29,19 @@ fn silences_are_found_on_the_media_clock() {
         .status()
         .expect("run ffmpeg");
     assert!(status.success());
+
+    // The waveform shows the same, and is measured once.
+    let cache = dir.join("waveforms");
+    let peaks = peaks::cached(&cache, &path).unwrap();
+    assert!((peaks.len() as f64 / peaks::PER_SEC as f64 - 4.0).abs() < 0.05, "{}", peaks.len());
+    let at = |t: f64| peaks[(t * peaks::PER_SEC as f64) as usize];
+    // Half of full scale, as its square root.
+    assert!([0.5, 2.75].iter().all(|&t| at(t).abs_diff(180) < 8), "{} {}", at(0.5), at(2.75));
+    assert!([1.5, 3.5].iter().all(|&t| at(t) < 15), "{} {}", at(1.5), at(3.5));
+    let kept: Vec<_> = std::fs::read_dir(&cache).unwrap().map(|f| f.unwrap().path()).collect();
+    assert_eq!(kept.len(), 1);
+    std::fs::write(&kept[0], [7]).unwrap();
+    assert_eq!(peaks::cached(&cache, &path).unwrap(), [7]);
 
     let l = loudness::measure(&path, &mut |_| true).unwrap().expect("it has sound");
     assert!((l.duration() - 4.0).abs() < 0.05, "{}", l.duration());

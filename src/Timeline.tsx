@@ -1,12 +1,15 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Filmstrip, Waveform } from "./ClipArt";
 import { Icon } from "./Icon";
 import type { Span } from "./review";
 import { passages } from "./transitions";
-import { baseName, Clip, clipName, sourceOut, speedName, speedOf, type Cut, type Edit, filled, markerTimes, Project, secs, Track } from "./project";
+import { baseName, Clip, clipName, sourceOut, speedName, speedOf, type Cut, type Edit, filled, markerTimes, type Media, Project, secs, Track } from "./project";
 
 /// Width of the track name column, px.
 const HEAD = 116;
-const ROW = { video: 56, audio: 40 } as const;
+const ROW = { video: 64, audio: 44 } as const;
+/// Clips are drawn on in steps of this while scrolling, px.
+const STRETCH = 480;
 /// Ruler label spacing never gets tighter than this, px.
 const LABEL_GAP = 90;
 const STEPS = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800, 3600];
@@ -68,7 +71,11 @@ const ClipBlock = memo(function ClipBlock({
   pps,
   selected,
   dragging,
-  hasSound,
+  media,
+  from,
+  to,
+  trimmed,
+  trimming,
   onGrab,
 }: {
   clip: Clip;
@@ -82,11 +89,18 @@ const ClipBlock = memo(function ClipBlock({
   pps: number;
   selected: boolean;
   dragging: boolean;
-  hasSound: boolean;
+  media: Media | undefined;
+  /// The part of it to draw on, px, and how far a trim has moved its start,
+  /// seconds.
+  from: number;
+  to: number;
+  trimmed: number;
+  trimming: boolean;
   onGrab: (e: React.PointerEvent, clip: Clip, track: number, part: Part) => void;
 }) {
   const isTitle = clip.title !== undefined;
-  const sound = kind === "video" && clip.sound && hasSound && speedOf(clip) !== 0;
+  const width = Math.max(2, length * pps - 1);
+  const sound = kind === "video" && clip.sound && (media?.hasAudio ?? false) && speedOf(clip) !== 0;
   const audible = kind === "audio" || sound;
   const grab = (part: Part) => (e: React.PointerEvent) => {
     e.stopPropagation();
@@ -94,8 +108,8 @@ const ClipBlock = memo(function ClipBlock({
   };
   return (
     <div
-      className={`tl-clip ${kind}${isTitle ? " title" : ""}${selected ? " selected" : ""}${dragging ? " dragging" : ""}`}
-      style={{ left: start * pps, width: Math.max(2, length * pps - 1) }}
+      className={`tl-clip ${kind}${isTitle ? " title" : ""}${sound ? " sounds" : ""}${selected ? " selected" : ""}${dragging ? " dragging" : ""}`}
+      style={{ left: start * pps, width }}
       title={
         isTitle
           ? `${name}\n${length.toFixed(2)} s`
@@ -103,12 +117,13 @@ const ClipBlock = memo(function ClipBlock({
       }
       onPointerDown={grab("body")}
     >
+      {media && to > from && kind === "video" && <Filmstrip {...{ clip, media, pps, from, to, trimmed, width, trimming }} />}
+      {media && to > from && audible && <Waveform {...{ clip, media, pps, from, to, trimmed, width, trimming }} />}
       <span className="tl-clip-name">
         {isTitle && <Icon name="text" />}
         {speedName(clip) && <b className="tl-clip-speed">{speedName(clip)}</b>}
         {name}
       </span>
-      {sound && <span className="tl-clip-sound" />}
       {audible && clip.level.gain !== 0 && <span className="tl-clip-gain">{clip.level.gain <= -60 ? "silent" : `${clip.level.gain > 0 ? "+" : "−"}${Math.abs(clip.level.gain)} dB`}</span>}
       {audible && clip.level.fadeIn > 0 && <span className="tl-fade in" style={{ width: Math.min(length, secs(clip.level.fadeIn)) * pps }} />}
       {audible && clip.level.fadeOut > 0 && <span className="tl-fade out" style={{ width: Math.min(length, secs(clip.level.fadeOut)) * pps }} />}
@@ -485,6 +500,8 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
     return { step, out };
   }, [pps, view]);
 
+  const near = Math.floor(view.left / STRETCH) * STRETCH;
+  const far = Math.ceil((view.left + view.width) / STRETCH) * STRETCH;
   const lanes = useMemo(() => {
     // Where each clip is drawn: in place, or where the drag would put it.
     const moving = drag?.kind === "move" ? drag : null;
@@ -527,15 +544,20 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
               let start = secs(clip.start);
               let length = secs(clip.duration);
               let dragging = false;
+              let trimmed = 0;
               if (moving?.ids.has(clip.id)) {
                 start += moving.by;
                 dragging = true;
               } else if (drag?.kind === "trim" && drag.id === clip.id) {
                 const end = start + length;
-                if (drag.edge === "start") start = drag.to;
+                if (drag.edge === "start") {
+                  trimmed = drag.to - start;
+                  start = drag.to;
+                }
                 length = (drag.edge === "start" ? end : drag.to) - start;
                 dragging = true;
               }
+              const inside = (x: number) => Math.min(Math.max(0, x - start * pps), Math.max(2, length * pps - 1));
               return (
                 <ClipBlock
                   key={clip.id}
@@ -548,7 +570,11 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
                   pps={pps}
                   selected={selection.has(clip.id)}
                   dragging={dragging}
-                  hasSound={media?.hasAudio ?? false}
+                  media={media}
+                  from={inside(near)}
+                  to={inside(far)}
+                  trimmed={trimmed}
+                  trimming={dragging && !moving}
                   onGrab={grab}
                 />
               );
@@ -603,7 +629,7 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
       );
     });
     // startScrub reads pps, fps, duration, onSeek and onSelect.
-  }, [project, pps, selection, width, grab, drag, fps, duration, onSeek, onSelect, onEdit, onTransition, cuts, changes, picture]);
+  }, [project, pps, selection, width, grab, drag, fps, duration, onSeek, onSelect, onEdit, onTransition, cuts, changes, picture, near, far]);
 
   return (
     <div
