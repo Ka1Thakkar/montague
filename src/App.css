@@ -3380,3 +3380,125 @@ table.sheet {
 .speed-panel label:not(.title-check) {
   grid-template-columns: 58px 64px 16px;
 }
+
+/* The project's files, beside the preview. */
+.bin {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  width: 244px;
+  background: var(--panel);
+  border-right: 1px solid var(--line);
+}
+
+.bin-head,
+.bin-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 6px 5px 10px;
+}
+
+.bin-actions {
+  padding-left: 6px;
+  border-top: 1px solid var(--line);
+}
+
+.bin-actions button {
+  padding: 0 7px;
+}
+
+.bin-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 6px 6px;
+}
+
+.bin-list > p {
+  margin: 6px 4px;
+}
+
+.bin-file {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px;
+  border-radius: 4px;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.bin-file:hover {
+  background: var(--raised);
+}
+
+.bin-file[aria-selected="true"] {
+  background: color-mix(in srgb, var(--accent) 22%, var(--panel));
+}
+
+.bin-thumb {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 64px;
+  height: 36px;
+  border-radius: 3px;
+  background: var(--sunken);
+  color: var(--audio);
+}
+
+.bin-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bin-name small {
+  display: block;
+  color: var(--text-faint);
+}
+
+.bin-name small.warn {
+  color: var(--warn);
+}
+
+/* A file on its way to the timeline, under the pointer until it's over a
+   track, and then where it would land. */
+.carried {
+  position: fixed;
+  z-index: 20;
+  padding: 3px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 4px;
+  background: var(--raised);
+  transform: translate(8px, 8px);
+  pointer-events: none;
+}
+
+.carried.nowhere {
+  opacity: 0.6;
+}
+
+.tl-drop {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  z-index: 2;
+  overflow: hidden;
+  padding: 3px 6px;
+  border: 1px solid var(--accent);
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--video) 80%, transparent);
+  color: var(--clip-ink);
+  font-size: 10.5px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.tl-drop.audio {
+  background: color-mix(in srgb, var(--audio) 80%, transparent);
+}

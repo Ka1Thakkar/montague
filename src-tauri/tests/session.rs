@@ -2,11 +2,11 @@
 //! split, delete, ripple delete, detach sound, trim, move, undo and redo, and whether
 //! the project counts as changed since it was saved.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use montague_lib::project::edit::Edge;
 use montague_lib::project::session::{Copied, CropChange, Edit, NewTransition, PlacementChange, Probe, Session, SessionError, project_dir};
-use montague_lib::project::{Clip, ClipId, EditError, MediaId, Placement, Project, Rate, Speed, Time, Title, TitleChange, TitleStyle, TrackKind, TransitionKind};
+use montague_lib::project::{Clip, ClipId, EditError, MediaId, Op, Placement, Project, Rate, Speed, Time, Title, TitleChange, TitleStyle, TrackId, TrackKind, TransitionKind};
 
 fn video(name: &str, secs: f64) -> Probe {
     Probe {
@@ -1383,4 +1383,129 @@ fn a_clip_too_short_for_a_speed_is_refused() {
     for ripple in [true, false] {
         assert!(speed(&mut s, &ids[..1], Some(10.0), None, ripple).is_err());
     }
+}
+
+fn place(s: &mut Session, media: MediaId, at: Option<f64>, track: Option<TrackId>, insert: bool) -> Result<(), SessionError> {
+    s.edit(&Edit::PlaceMedia { media, at, track, insert })
+}
+
+#[test]
+fn files_join_the_project_and_go_on_the_timeline_later() {
+    let spans = |s: &Session, kind, n| plays(s, kind, n).iter().map(|p| (p.0, p.1)).collect::<Vec<_>>();
+    let mut s = Session::default();
+    s.import_unplaced(&[video("talk", 10.0), music("song", 4.0)]).unwrap();
+    assert!(s.project().tracks.iter().all(|t| t.clips.is_empty()));
+    assert_eq!(s.project().media.len(), 2);
+    let settings = s.project().settings.clone();
+    // Nothing new is nothing to undo.
+    s.import_unplaced(&[video("talk", 10.0)]).unwrap();
+    s.undo().unwrap();
+    assert!(s.project().media.is_empty());
+    s.redo().unwrap();
+    let (talk, song) = (media_id(s.project(), "talk"), media_id(s.project(), "song"));
+
+    place(&mut s, talk, None, None, false).unwrap();
+    assert_eq!(s.project().settings, settings, "the first file set the format already");
+    // At a time, pictures go on top, and later files under them at the end.
+    place(&mut s, talk, Some(2.0), None, false).unwrap();
+    place(&mut s, talk, None, None, false).unwrap();
+    assert_eq!(spans(&s, TrackKind::Video, 0), [(2.0, 12.0)]);
+    assert_eq!(spans(&s, TrackKind::Video, 1), [(0.0, 10.0), (10.0, 20.0)]);
+    s.undo().unwrap();
+    s.undo().unwrap();
+    // Inserted, it splits what is there and moves the rest; onto a track, it
+    // replaces it.
+    place(&mut s, talk, Some(4.0), None, true).unwrap();
+    assert_eq!(spans(&s, TrackKind::Video, 0), [(0.0, 4.0), (4.0, 14.0), (14.0, 20.0)]);
+    s.undo().unwrap();
+    let v1 = track(s.project(), TrackKind::Video, 0).id;
+    place(&mut s, talk, Some(4.0), Some(v1), false).unwrap();
+    assert_eq!(spans(&s, TrackKind::Video, 0), [(0.0, 4.0), (4.0, 14.0)]);
+
+    // Sound goes where there is room, on another track if need be.
+    place(&mut s, song, Some(1.0), None, false).unwrap();
+    place(&mut s, song, Some(3.0), None, false).unwrap();
+    assert_eq!(spans(&s, TrackKind::Audio, 0), [(1.0, 5.0)]);
+    assert_eq!(spans(&s, TrackKind::Audio, 1), [(3.0, 7.0)]);
+    let a1 = track(s.project(), TrackKind::Audio, 0).id;
+    assert!(place(&mut s, song, Some(0.0), Some(v1), false).is_err(), "sound on a video track");
+    assert!(place(&mut s, song, Some(f64::NAN), None, false).is_err());
+    s.edit(&Edit::SetTrack { track: a1, name: None, muted: None, hidden: None, locked: Some(true) }).unwrap();
+    assert!(place(&mut s, song, Some(0.0), Some(a1), false).is_err(), "onto a locked track");
+}
+
+#[test]
+fn files_leave_the_project_once_no_clip_uses_them() {
+    let mut s = Session::default();
+    s.import(&[video("talk", 10.0), video("spare", 5.0)]).unwrap();
+    let (talk, spare) = (media_id(s.project(), "talk"), media_id(s.project(), "spare"));
+    let clip = s.project().tracks[0].clips[1].id;
+    assert!(s.edit(&Edit::RemoveMedia { media: vec![spare] }).is_err());
+    s.edit(&Edit::Delete { clips: vec![clip], ripple: false }).unwrap();
+    assert!(s.project().media.contains_key(&spare), "deleting its clips keeps the file");
+    s.edit(&Edit::RemoveMedia { media: vec![spare] }).unwrap();
+    assert_eq!(s.project().media.keys().collect::<Vec<_>>(), [&talk]);
+    s.undo().unwrap();
+    s.undo().unwrap();
+    assert_eq!(s.project().tracks[0].clips[1].media, spare);
+}
+
+#[test]
+fn moved_files_are_read_from_where_they_are_now() {
+    let mut s = Session::default();
+    s.import(&[video("talk", 10.0), video("broll", 5.0)]).unwrap();
+    let (talk, broll) = (media_id(s.project(), "talk"), media_id(s.project(), "broll"));
+    let before = s.project().clone();
+    let at = |file: Probe, path: &str| Probe { path: path.into(), ..file };
+    // The one asked for has to fit; the others found with it may not.
+    assert!(s.relink(&[(talk, at(video("talk", 8.0), "/new/talk.mp4"))]).is_err());
+    assert!(s.relink(&[(talk, music("talk", 10.0))]).is_err());
+    assert_eq!(*s.project(), before);
+    let files = [(talk, at(video("talk", 12.0), "/new/talk.mp4")), (broll, at(video("broll", 1.0), "/new/broll.mp4"))];
+    assert_eq!(s.relink(&files).unwrap(), 1);
+    assert_eq!(s.project().media[&talk].path, Path::new("/new/talk.mp4"));
+    assert_eq!(s.project().media[&broll], before.media[&broll]);
+    assert_eq!(s.project().tracks, before.tracks);
+    s.project().validate().unwrap();
+    s.undo().unwrap();
+    assert_eq!(*s.project(), before);
+    // The op itself refuses a file its clips don't fit, and changes nothing.
+    let mut p = before.clone();
+    let short = montague_lib::project::Media { duration: Time::from_secs_f64(1.0), ..p.media[&talk].clone() };
+    assert!(p.apply(Op::SetMedia { media: short }).is_err());
+    assert_eq!(p, before);
+}
+
+#[test]
+fn a_file_too_short_for_its_markers_is_refused() {
+    use montague_lib::project::changeset::{Intent, Mark};
+    let mut s = Session::default();
+    s.import(&[video("talk", 10.0)]).unwrap();
+    let talk = media_id(s.project(), "talk");
+    let c = s.open_changeset("Mark", "agent");
+    let marks = vec![Mark { at: 9.0, label: "end card".into(), cue: None, length: None }];
+    s.propose(c, "Mark", Intent::Place { media: talk, ranges: vec![(0.0, 1.0)], marks }).unwrap();
+    s.apply_changeset(c, None).unwrap();
+    let long = track(s.project(), TrackKind::Video, 0).clips[0].id;
+    s.edit(&Edit::Trim { clip: long, edge: Edge::End, to: 2.0 }).unwrap();
+    assert!(s.relink(&[(talk, video("shorter", 5.0))]).is_err());
+    let short = montague_lib::project::Media { duration: secs(5.0), ..s.project().media[&talk].clone() };
+    assert!(s.project().clone().apply(Op::SetMedia { media: short }).is_err());
+    s.relink(&[(talk, video("longer", 11.0))]).unwrap();
+    s.project().validate().unwrap();
+}
+
+#[test]
+fn footage_goes_under_what_is_laid_over_it() {
+    use montague_lib::project::changeset::Intent;
+    let mut s = Session::default();
+    s.import(&[video("talk", 10.0)]).unwrap();
+    let talk = media_id(s.project(), "talk");
+    s.edit(&Edit::Overlay { media: talk, at: 0.0, from: None, length: Some(2.0) }).unwrap();
+    s.import(&[video("more", 4.0)]).unwrap();
+    let c = s.open_changeset("Cut", "agent");
+    s.propose(c, "Cut", Intent::Place { media: talk, ranges: vec![(1.0, 3.0)], marks: vec![] }).unwrap();
+    s.apply_changeset(c, None).unwrap();
+    assert_eq!(track(s.project(), TrackKind::Video, 0).clips.len(), 1);
+    assert_eq!(plays(&s, TrackKind::Video, 1).iter().map(|p| (p.0, p.1)).collect::<Vec<_>>(), [(0.0, 10.0), (10.0, 14.0), (14.0, 16.0)]);
 }

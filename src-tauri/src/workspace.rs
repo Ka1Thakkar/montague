@@ -13,7 +13,7 @@ use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
 use crate::export::{self, ExportError};
 use crate::preview::{Preview, decode};
-use crate::project::Project;
+use crate::project::{MediaId, Project};
 use crate::project::session::{Edit, Probe, Session, Snapshot};
 use crate::proxy::{self, Proxies};
 
@@ -91,17 +91,23 @@ impl Inner {
             app.state::<Preview>().set_project(project, None)?;
         }
         if project_changed {
-            let project = self.session.project();
-            if let Some(proxies) = app.try_state::<ProxyState>() {
-                for media in project.media.values().filter(|m| m.has_video && !m.still) {
-                    proxies.proxies.request(&media.path);
-                }
-            }
-            if let Some(speech) = app.try_state::<crate::speech::Speech>() {
-                speech.request_project(project);
-            }
+            self.prepare_files(app);
         }
         Ok(())
+    }
+
+    /// Has the project's files made ready in the background: proxies and
+    /// transcripts, for those without.
+    fn prepare_files(&self, app: &AppHandle) {
+        let project = self.session.project();
+        if let Some(proxies) = app.try_state::<ProxyState>() {
+            for media in project.media.values().filter(|m| m.has_video && !m.still) {
+                proxies.proxies.request(&media.path);
+            }
+        }
+        if let Some(speech) = app.try_state::<crate::speech::Speech>() {
+            speech.request_project(project);
+        }
     }
 }
 
@@ -175,7 +181,7 @@ pub fn setup(app: &AppHandle) -> Result<(), String> {
         std::thread::spawn(move || {
             // Give the render thread a moment to come up and size the surface.
             std::thread::sleep(std::time::Duration::from_millis(1500));
-            if let Err(e) = import(&app, vec![path.into()], None) {
+            if let Err(e) = import(&app, vec![path.into()], None, false) {
                 eprintln!("[workspace] {e}");
             }
         });
@@ -184,8 +190,8 @@ pub fn setup(app: &AppHandle) -> Result<(), String> {
 }
 
 /// Imports files to the end of the timeline, or with `over`, on top of what
-/// is there at that time.
-fn import(app: &AppHandle, paths: Vec<PathBuf>, over: Option<f64>) -> Result<(), String> {
+/// is there at that time, or `unplaced`, only into the project.
+fn import(app: &AppHandle, paths: Vec<PathBuf>, over: Option<f64>, unplaced: bool) -> Result<(), String> {
     let workspace = app.state::<Workspace>();
     // Probing can be slow, so it runs unlocked; the files go into the
     // project that asked for them or nowhere.
@@ -205,12 +211,50 @@ fn import(app: &AppHandle, paths: Vec<PathBuf>, over: Option<f64>) -> Result<(),
     if !probes.is_empty() {
         match over {
             Some(at) => inner.session.import_on_top(&probes, at),
+            None if unplaced => inner.session.import_unplaced(&probes),
             None => inner.session.import(&probes),
         }
         .map_err(|e| e.to_string())?;
         inner.publish(app, true)?;
     }
     if failures.is_empty() { Ok(()) } else { Err(format!("could not import {}", failures.join("; "))) }
+}
+
+/// The project's files that aren't where they were.
+#[tauri::command]
+pub async fn media_missing(workspace: State<'_, Workspace>) -> Result<Vec<MediaId>, String> {
+    let files: Vec<_> = workspace.lock().session.project().media.values().map(|m| (m.id, m.path.clone())).collect();
+    Ok(files.into_iter().filter(|(_, path)| !path.exists()).map(|(id, _)| id).collect())
+}
+
+/// Missing files are back: gets them ready again.
+#[tauri::command]
+pub fn media_found(app: AppHandle, workspace: State<'_, Workspace>) {
+    workspace.lock().prepare_files(&app);
+}
+
+/// Reads `media` from the file at `path` instead. Other missing files found
+/// in the same folder are picked up too. Returns how many changed.
+#[tauri::command]
+pub async fn media_relink(app: AppHandle, workspace: State<'_, Workspace>, media: MediaId, path: PathBuf) -> Result<usize, String> {
+    let (session, others) = {
+        let inner = workspace.lock();
+        let others: Vec<_> = inner.session.project().media.values().filter(|m| m.id != media).map(|m| (m.id, m.path.clone())).collect();
+        (inner.session.id(), others)
+    };
+    let probe = decode::probe(&path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    let mut files = vec![(media, probe)];
+    for (id, old) in others.into_iter().filter(|(_, old)| !old.exists()) {
+        let Some(here) = old.file_name().map(|name| path.with_file_name(name)).filter(|p| p.exists()) else { continue };
+        files.extend(decode::probe(&here).ok().map(|probe| (id, probe)));
+    }
+    let mut inner = workspace.lock();
+    if inner.session.id() != session {
+        return Err("another project was opened meanwhile, so nothing changed".into());
+    }
+    let changed = inner.session.relink(&files).map_err(|e| e.to_string())?;
+    inner.publish(&app, true)?;
+    Ok(changed)
 }
 
 /// Every media file's proxy status, for the UI when it starts.
@@ -342,11 +386,11 @@ pub fn export_cancel(exports: State<'_, Exports>) {
 }
 
 #[tauri::command]
-pub async fn project_import(app: AppHandle, paths: Vec<PathBuf>, over: Option<f64>) -> Result<(), String> {
+pub async fn project_import(app: AppHandle, paths: Vec<PathBuf>, over: Option<f64>, unplaced: Option<bool>) -> Result<(), String> {
     if over.is_some_and(|t| !t.is_finite()) {
         return Err("the time must be a number".into());
     }
-    import(&app, paths, over)
+    import(&app, paths, over, unplaced.unwrap_or(false))
 }
 
 #[tauri::command]

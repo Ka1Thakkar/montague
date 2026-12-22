@@ -18,6 +18,8 @@ const PATHS = {
       <path d="M10 3v10" />
     </>
   ),
+  bin: <path d="M2 12.5v-9h4l1.5 1.5H14v7.5zM2 7h12" />,
+  trash: <path d="M3 4.5h10M6 4.5V3h4v1.5M4.5 4.5l.5 9h6l.5-9M7 7v4M9 7v4" />,
   import: <path d="M8 2.5v8M4.5 7 8 10.5 11.5 7M2.5 13.5h11" />,
   split: <path d="M8 2v12M4 5l-2 3 2 3M12 5l2 3-2 3" />,
   undo: <path d="M5.5 4 2.5 7l3 3M3 7h6.5a3.5 3.5 0 0 1 0 7H8" />,

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::changeset::{Changeset, Intent, Proposal, intent_ops};
 use super::edit;
-use super::model::{Clip, ClipId, Crop, EditError, History, Level, MediaId, Placement, Op, Project, ScriptDoc, ScriptId, Settings, Track, TrackId, TrackKind, Transaction};
+use super::model::{Clip, ClipId, Crop, EditError, History, Level, Media, MediaId, Placement, Op, Project, ScriptDoc, ScriptId, Settings, Track, TrackId, TrackKind, Transaction};
 use super::store::{self, StoreError};
 use super::speed::Speed;
 use super::time::{Rate, Time};
@@ -109,6 +109,22 @@ pub enum Edit {
         #[serde(default)]
         length: Option<f64>,
     },
+    /// Puts the whole of `media` on the timeline: at `at`, or after the last
+    /// clip. It goes on `track`, or else on the main track of its kind. There
+    /// it replaces what it lands on, or with `insert`, everything from there
+    /// on moves along. With neither a track nor `insert` it moves and
+    /// replaces nothing: pictures go on top, and sound where there is room.
+    PlaceMedia {
+        media: MediaId,
+        #[serde(default)]
+        at: Option<f64>,
+        #[serde(default)]
+        track: Option<TrackId>,
+        #[serde(default)]
+        insert: bool,
+    },
+    /// Takes files no clip uses out of the project, with their markers.
+    RemoveMedia { media: Vec<MediaId> },
     /// Adds a title over what is on the timeline at `at`, on a track chosen
     /// as for `Overlay`: `style`, then changed by `title` and `change`.
     AddTitle {
@@ -315,6 +331,16 @@ pub struct Preview {
     pub with_earlier: bool,
 }
 
+/// Where imported files go.
+enum Destination {
+    /// After the last clip.
+    End,
+    /// Over what is on the timeline from then on, in seconds.
+    Over(f64),
+    /// Only into the project.
+    Project,
+}
+
 /// Ops built up against a scratch copy, so later steps of one edit see the
 /// earlier ones. The ops are then applied to the real project in one go.
 struct Draft {
@@ -343,10 +369,10 @@ impl Draft {
         Ok(id)
     }
 
-    /// The first unlocked track of `kind`, added (video at the top, audio at the
+    /// The main track of `kind`, added (video at the top, audio at the
     /// bottom) when there is none.
     fn first_track(&mut self, kind: TrackKind) -> Result<TrackId, EditError> {
-        if let Some(t) = self.project.tracks.iter().find(|t| t.kind == kind && !t.locked) {
+        if let Some(t) = edit::main_track(&self.project, kind) {
             return Ok(t.id);
         }
         let index = if kind == TrackKind::Video { 0 } else { self.project.tracks.len() };
@@ -598,26 +624,81 @@ impl Session {
     }
 
     /// Adds the files to the end of the timeline: video (with its sound) on
-    /// the first video track, sound-only files on the first audio track. A
+    /// the lowest video track, sound-only files on the first audio track. A
     /// file already in the project is reused. The first video into an empty
     /// timeline sets the project's size and frame rate; a still leaves them.
     pub fn import(&mut self, files: &[Probe]) -> Result<(), SessionError> {
-        self.import_files(files, None)
+        self.import_files(files, Destination::End)
     }
 
     /// Adds the files with their pictures laid over what is on the timeline,
     /// one after another from `at` seconds on. Files with only sound go
     /// where [`Session::import`] puts them.
     pub fn import_on_top(&mut self, files: &[Probe], at: f64) -> Result<(), SessionError> {
-        self.import_files(files, Some(at))
+        self.import_files(files, Destination::Over(at))
     }
 
-    fn import_files(&mut self, files: &[Probe], mut over: Option<f64>) -> Result<(), SessionError> {
+    /// Adds the files to the project, without putting them on the timeline.
+    pub fn import_unplaced(&mut self, files: &[Probe]) -> Result<(), SessionError> {
+        self.import_files(files, Destination::Project)
+    }
+
+    /// Reads media from other files, such as where they have moved to. The
+    /// first must have all its clips use; others that don't are left alone.
+    /// Returns how many changed.
+    pub fn relink(&mut self, files: &[(MediaId, Probe)]) -> Result<usize, SessionError> {
+        let mut draft = Draft::new(&self.project);
+        for (i, (id, file)) in files.iter().enumerate() {
+            let old = self.project.media.get(id).ok_or(EditError::UnknownMedia(*id))?;
+            let clips = || self.project.tracks.iter().flat_map(|t| t.clips.iter().map(move |c| (t.kind, c))).filter(|(_, c)| c.media == *id);
+            let why = if file.still != old.still {
+                Some("one is a still image and the other isn't")
+            } else if !file.has_video && clips().any(|(kind, _)| kind == TrackKind::Video) {
+                Some("that file has no picture, and clips show one")
+            } else if !file.has_audio && clips().any(|(kind, c)| kind == TrackKind::Audio || (c.sound && self.project.has_sound(c))) {
+                Some("that file has no sound, and clips play some")
+            } else if !file.still && clips().any(|(_, c)| c.source_out() > file.duration) {
+                Some("that file is too short for the clips made from it")
+            } else if self.project.markers.iter().any(|m| m.media == *id && m.at > file.duration) {
+                Some("that file is too short for the markers in it")
+            } else if file.duration <= Time::ZERO || !(file.has_video || file.has_audio) {
+                Some("there is nothing to play in that file")
+            } else {
+                None
+            };
+            match why {
+                Some(why) if i == 0 => return Err(SessionError::Nothing(why)),
+                Some(_) => continue,
+                None => {}
+            }
+            let media = Media {
+                id: *id,
+                path: file.path.clone(),
+                duration: file.duration,
+                has_video: file.has_video,
+                has_audio: file.has_audio,
+                still: file.still,
+                aspect: Some(file.aspect).filter(|a| a.is_finite() && *a > 0.0),
+            };
+            if media != *old {
+                draft.apply([Op::SetMedia { media }])?;
+            }
+        }
+        let changed = draft.ops.len();
+        if changed > 0 {
+            self.commit("Find Media", draft.ops)?;
+        }
+        Ok(changed)
+    }
+
+    fn import_files(&mut self, files: &[Probe], mut into: Destination) -> Result<(), SessionError> {
         if files.is_empty() {
             return Ok(());
         }
         let mut draft = Draft::new(&self.project);
-        let empty = draft.project.tracks.iter().all(|t| t.clips.is_empty());
+        // The first video sets the format, until something depends on it.
+        let empty = draft.project.tracks.iter().all(|t| t.clips.is_empty())
+            && !(matches!(into, Destination::Project) && draft.project.media.values().any(|m| m.has_video && !m.still));
         if empty && let Some(first) = files.iter().find(|f| f.has_video && !f.still) {
             let settings = Settings {
                 width: first.width.max(1),
@@ -646,16 +727,24 @@ impl Session {
                     id
                 }
             };
-            if let Some(at) = over.as_mut().filter(|_| file.has_video) {
-                let ops = overlay(&draft.project, media, *at, None, None)?;
-                draft.apply(ops)?;
-                *at += file.duration.as_secs_f64();
-                continue;
+            match &mut into {
+                Destination::Project => continue,
+                Destination::Over(at) if file.has_video => {
+                    let ops = overlay(&draft.project, media, *at, None, None)?;
+                    draft.apply(ops)?;
+                    *at += file.duration.as_secs_f64();
+                    continue;
+                }
+                _ => {}
             }
             let kind = if file.has_video { TrackKind::Video } else { TrackKind::Audio };
             let track = draft.first_track(kind)?;
             let clip = edit::append(&draft.project, track, media)?;
             draft.apply([clip])?;
+        }
+        if draft.ops.is_empty() {
+            // All there already.
+            return Ok(());
         }
         self.commit("Import", draft.ops)
     }
@@ -863,6 +952,8 @@ pub(super) fn edit_ops(project: &Project, edit: &Edit) -> Result<(&'static str, 
         Edit::SetLevel { clips, gain, fade_in, fade_out } => ("Volume", set_level(project, clips, *gain, *fade_in, *fade_out)?),
         Edit::Place { clips, change, reset } => ("Change Picture", place(project, clips, change, *reset)?),
         Edit::Overlay { media, at, from, length } => ("Add on Top", overlay(project, *media, *at, *from, *length)?),
+        Edit::PlaceMedia { media, at, track, insert } => ("Add Clip", place_media(project, *media, *at, *track, *insert)?),
+        Edit::RemoveMedia { media } => ("Remove Media", remove_media(project, media)?),
         Edit::AddTitle { at, length, style, title, change } => ("Add Title", add_title(project, *at, *length, *style, title, change)?),
         Edit::SetTitle { clips, change } => (TITLE_LABEL, set_title(project, clips, change)?),
         Edit::SetTransition { clips, edge, transition } => {
@@ -974,6 +1065,65 @@ fn overlay(project: &Project, media: MediaId, at: f64, from: Option<f64>, length
         speed: Default::default(),
     };
     lay_on_top(project, clip)
+}
+
+fn place_media(project: &Project, media: MediaId, at: Option<f64>, track: Option<TrackId>, insert: bool) -> Result<Vec<Op>, SessionError> {
+    let m = project.media.get(&media).ok_or(EditError::UnknownMedia(media))?;
+    if at.is_some_and(|t| !t.is_finite() || t > 1e6) {
+        return Err(SessionError::Nothing("times must be seconds on a timeline"));
+    }
+    let kind = match track {
+        Some(id) => project.track(id).ok_or(EditError::UnknownTrack(id))?.kind,
+        None if m.has_video => TrackKind::Video,
+        None => TrackKind::Audio,
+    };
+    if kind == TrackKind::Video && !m.has_video {
+        return Err(SessionError::Nothing("a file with only sound goes on an audio track"));
+    }
+    if kind == TrackKind::Audio && !m.has_audio {
+        return Err(SessionError::Nothing("that file has no sound for an audio track"));
+    }
+    let Some(at) = at else {
+        let mut draft = Draft::new(project);
+        let track = track.map_or_else(|| draft.first_track(kind), Ok)?;
+        let clip = edit::append(&draft.project, track, media)?;
+        draft.apply([clip])?;
+        return Ok(draft.ops);
+    };
+    if track.is_none() && !insert && kind == TrackKind::Video {
+        return overlay(project, media, at, None, None);
+    }
+    let start = snap(at, project.settings.rate);
+    let end = start + m.duration;
+    let mut draft = Draft::new(project);
+    if insert {
+        let ops = edit::make_room(&draft.project, start, m.duration);
+        draft.apply(ops)?;
+    }
+    let track = match track {
+        Some(track) => track,
+        None if insert => draft.first_track(kind)?,
+        None => {
+            let free = |t: &&Track| t.kind == kind && !t.locked && t.clips.iter().all(|c| c.end() <= start || c.start >= end);
+            match project.tracks.iter().find(free) {
+                Some(t) => t.id,
+                None => draft.add_track(kind, next_track_name(project, kind), project.tracks.len())?,
+            }
+        }
+    };
+    let Op::AddClip { clip, .. } = edit::append(&draft.project, track, media)? else { unreachable!("append builds AddClip") };
+    let ops = edit::overwrite(&draft.project, track, Clip { start, ..clip })?;
+    draft.apply(ops)?;
+    Ok(draft.ops)
+}
+
+fn remove_media(project: &Project, media: &[MediaId]) -> Result<Vec<Op>, SessionError> {
+    if project.tracks.iter().flat_map(|t| &t.clips).any(|c| media.contains(&c.media)) {
+        return Err(SessionError::Nothing("clips still use that file; delete them first"));
+    }
+    let markers = project.markers.iter().filter(|m| media.contains(&m.media)).map(|m| Op::RemoveMarker { id: m.id });
+    let files = project.media.keys().filter(|id| media.contains(id)).map(|&id| Op::RemoveMedia { id });
+    Ok(markers.chain(files).collect())
 }
 
 /// Adds `clip` on the lowest video track above everything there then with

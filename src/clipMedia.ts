@@ -92,6 +92,13 @@ export function refreshPictures(path: string) {
   changed("picture", path);
 }
 
+/// Gives a file that couldn't be read another try.
+export function retryMedia(path: string) {
+  if (!waveforms.get(path)) waveforms.delete(path);
+  changed("waveform", path);
+  refreshPictures(path);
+}
+
 function fetchNext() {
   for (const { path, times } of wanted.values()) {
     const round = rounds.get(path) ?? 0;

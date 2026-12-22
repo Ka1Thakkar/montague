@@ -27,8 +27,8 @@ pub enum Intent {
     /// A timeline edit, as the UI makes them.
     Edit { edit: Edit },
     /// Puts these stretches of `media`'s own time (seconds) one after
-    /// another at the end of the cut: picture on the first video track,
-    /// sound alone on the first audio track. A stretch carrying straight on
+    /// another at the end of the cut: picture on the lowest video
+    /// track, sound alone on the first audio track. A stretch carrying straight on
     /// from the clip before it lengthens that clip instead of adding one.
     /// `marks` are markers to add in the same media, such as the script's
     /// cues in the take.
@@ -176,7 +176,7 @@ fn named_clips(edit: &Edit) -> Vec<ClipId> {
         Edit::Trim { clip, .. } => vec![*clip],
         Edit::SetLevel { clips, .. } | Edit::Place { clips, .. } | Edit::SetTitle { clips, .. } | Edit::SetTransition { clips, .. } | Edit::SetSpeed { clips, .. } => clips.clone(),
         Edit::Freeze { clip, .. } => clip.iter().copied().collect(),
-        Edit::Restore { .. } | Edit::Paste { .. } | Edit::Overlay { .. } | Edit::AddTitle { .. } | Edit::AddTrack { .. } | Edit::RemoveTrack { .. } | Edit::SetTrack { .. } => Vec::new(),
+        Edit::Restore { .. } | Edit::Paste { .. } | Edit::Overlay { .. } | Edit::PlaceMedia { .. } | Edit::RemoveMedia { .. } | Edit::AddTitle { .. } | Edit::AddTrack { .. } | Edit::RemoveTrack { .. } | Edit::SetTrack { .. } => Vec::new(),
     }
 }
 
@@ -233,14 +233,14 @@ fn fill(project: &Project, marker: MarkerId, media: MediaId, from: f64) -> Resul
 fn place(project: &Project, media: MediaId, ranges: &[(f64, f64)], marks: &[Mark]) -> Result<Vec<Op>, SessionError> {
     let m = project.media.get(&media).ok_or(EditError::UnknownMedia(media))?;
     let rate = project.settings.rate;
-    let first = |kind| project.tracks.iter().find(|t| t.kind == kind);
+    let main = |kind| edit::main_track(project, kind);
     let kind = if m.has_video { TrackKind::Video } else { TrackKind::Audio };
-    let track = first(kind)
+    let track = main(kind)
         .ok_or(SessionError::Nothing(if m.has_video { "there's no video track to put it on" } else { "there's no audio track to put it on" }))?
         .id;
     // The cut's end: picture and sound alone carry on from the same place,
     // so the lines stay in script order whichever track they're on.
-    let mut at = [TrackKind::Video, TrackKind::Audio].into_iter().filter_map(first).map(|t| t.end()).max().unwrap_or(Time::ZERO);
+    let mut at = [TrackKind::Video, TrackKind::Audio].into_iter().filter_map(main).map(|t| t.end()).max().unwrap_or(Time::ZERO);
     let mut scratch = project.clone();
     let mut ops = Vec::new();
     for &(a, b) in ranges {

@@ -25,6 +25,10 @@ type Drag =
   | { kind: "move"; ids: Set<number>; by: number; track: number | null; snap: number | null }
   | { kind: "trim"; id: number; edge: "start" | "end"; to: number; snap: number | null };
 
+/// Where a file dragged from the project's media would land: on `track`, or
+/// where there is room when null.
+export type Drop = { track: number | null; at: number };
+
 type Props = {
   project: Project;
   duration: number;
@@ -50,6 +54,11 @@ type Props = {
   /// `project` is how the timeline would be: it plays, but nothing on it
   /// can be moved.
   picture: boolean;
+  /// Set to what says where a file held at a point on the page would land;
+  /// null when it can't.
+  dropAt: React.RefObject<((x: number, y: number, media: Media) => Drop | null) | null>;
+  /// The file being dragged here, and where it would land.
+  dropping: (Drop & { media: Media }) | null;
 };
 
 function rulerLabel(t: number, step: number) {
@@ -193,7 +202,7 @@ const TrackHead = memo(function TrackHead({ track, onEdit }: { track: Track; onE
   );
 });
 
-export function Timeline({ project, duration, fps, time, playing, selection, onSelect, onSeek, onEdit, onTransition, marks, fitKey, cuts, changes, picture }: Props) {
+export function Timeline({ project, duration, fps, time, playing, selection, onSelect, onSeek, onEdit, onTransition, marks, fitKey, cuts, changes, picture, dropAt, dropping }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const [pps, setPps] = useState(50);
@@ -310,6 +319,28 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
     const rect = contentRef.current!.getBoundingClientRect();
     const t = (clientX - rect.left - HEAD) / pps;
     return Math.min(Math.max(0, Math.round(t * fps) / fps), duration);
+  };
+
+  dropAt.current = (x, y, media) => {
+    const el = scrollRef.current;
+    const box = el?.getBoundingClientRect();
+    if (!el || !box || picture || x < box.left + HEAD || x > box.right || y < box.top || y > box.bottom) return null;
+    const row = document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-track]");
+    const track = project.tracks.find((t) => t.id === Number(row?.dataset.track));
+    if (track && (track.locked || !(track.kind === "video" ? media.hasVideo : media.hasAudio))) return null;
+    const at = Math.max(0, (x - contentRef.current!.getBoundingClientRect().left - HEAD) / pps);
+    // Either end snaps to the playhead and the clips, as a clip's do.
+    const points = [0, playhead.current, ...project.tracks.flatMap((t) => t.clips.flatMap((c) => [secs(c.start), secs(c.start + c.duration)]))];
+    const length = secs(media.duration);
+    let by = Math.round(at * fps) / fps - at;
+    let near = SNAP_PX / pps;
+    for (const p of points)
+      for (const edge of [at, at + length])
+        if (Math.abs(p - edge) <= near && at + p - edge >= 0) {
+          near = Math.abs(p - edge);
+          by = p - edge;
+        }
+    return { track: track?.id ?? null, at: at + by };
   };
 
   // Press on the ruler or an empty part of a track: move the playhead there
@@ -579,6 +610,11 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
                 />
               );
             })}
+            {dropping?.track === track.id && (
+              <div className={`tl-drop ${track.kind}`} style={{ left: dropping.at * pps, width: Math.max(2, secs(dropping.media.duration) * pps - 1) }}>
+                {baseName(dropping.media.path)}
+              </div>
+            )}
             {!drag &&
               passages(track).map(({ clip, edge, transition, from, to, across }) => {
                 const what = `${transition.kind[0].toUpperCase()}${transition.kind.slice(1)}, ${secs(to - from).toFixed(2)} s`;
@@ -629,7 +665,7 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
       );
     });
     // startScrub reads pps, fps, duration, onSeek and onSelect.
-  }, [project, pps, selection, width, grab, drag, fps, duration, onSeek, onSelect, onEdit, onTransition, cuts, changes, picture, near, far]);
+  }, [project, pps, selection, width, grab, drag, fps, duration, onSeek, onSelect, onEdit, onTransition, cuts, changes, picture, near, far, dropping]);
 
   return (
     <div
@@ -675,6 +711,7 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
         )}
         {lanes}
         <div className="tl-playhead" style={{ left: HEAD + time * pps }} />
+        {dropping?.track === null && <div className="tl-snap" style={{ left: HEAD + dropping.at * pps }} />}
         {drag?.snap != null && <div className="tl-snap" style={{ left: HEAD + drag.snap * pps }} />}
       </div>
     </div>

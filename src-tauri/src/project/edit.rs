@@ -31,6 +31,13 @@ pub fn append(project: &Project, track: TrackId, media: MediaId) -> Result<Op, E
     Ok(Op::AddClip { track, clip: Clip { id, media, start, source_in: Time::ZERO, duration, sound: true, level: Default::default(), placement: Default::default(), title: None, enter: None, exit: None, speed: Default::default() } })
 }
 
+/// The track new footage or sound goes on: the lowest unlocked video track,
+/// with the others laid over it, or the first unlocked audio track.
+pub(super) fn main_track(project: &Project, kind: TrackKind) -> Option<&Track> {
+    let mut open = project.tracks.iter().filter(|t| t.kind == kind && !t.locked);
+    if kind == TrackKind::Video { open.next_back() } else { open.next() }
+}
+
 /// `c` as two clips meeting at `at`, which is inside it. The first keeps its
 /// id and how it comes on, and the second how it goes off.
 fn halves(project: &Project, c: &Clip, at: Time) -> (Clip, Clip) {

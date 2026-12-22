@@ -233,7 +233,8 @@ impl TimelineVideo {
             }
             // A proxy has the shape of the file it stands for.
             shapes = previous.shapes;
-            shapes.retain(|id, _| project.media.contains_key(id));
+            let path = |p: &Project, id: &MediaId| p.media.get(id).map(|m| m.path.clone());
+            shapes.retain(|id, _| path(&project, id).is_some_and(|now| path(&previous.project, id) == Some(now)));
         }
         Self {
             project,

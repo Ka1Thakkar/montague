@@ -5,14 +5,14 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ask, open, save } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
-import { duration as projectDuration, FLICKS_PER_SECOND, fps as rateFps, projectName, secs, Snapshot, type Copied, type Edit, type Project, type ScriptDoc, type TitleStyle } from "./project";
-import { Timeline } from "./Timeline";
+import { duration as projectDuration, FLICKS_PER_SECOND, fps as rateFps, baseName, projectName, secs, Snapshot, type Copied, type Edit, type Media, type Project, type ScriptDoc, type TitleStyle } from "./project";
+import { Timeline, type Drop } from "./Timeline";
 import { ReviewBar } from "./ReviewBar";
 import { SHOW_PROPOSAL, sameMoment, useReview, type Focus } from "./review";
 import { AgentPanel } from "./AgentPanel";
 import { SpeechStatus, useSpeech } from "./Speech";
 import { Settings, type Section } from "./Settings";
-import { SPEEDS, useProxiesPref, useSafeAreas, useSpeed } from "./prefs";
+import { SPEEDS, useBin, useProxiesPref, useSafeAreas, useSpeed } from "./prefs";
 import { nextShuttleRate } from "./shuttle";
 import { Guides, GuidesMenu } from "./Guides";
 import { useView } from "./view";
@@ -22,7 +22,8 @@ import { SoundMenu } from "./SoundMenu";
 import { PictureMenu } from "./PictureMenu";
 import { Placer } from "./Placer";
 import { TitleMenu } from "./TitleMenu";
-import { refreshPictures } from "./clipMedia";
+import { refreshPictures, retryMedia } from "./clipMedia";
+import { MediaBin } from "./MediaBin";
 import { SpeedMenu } from "./SpeedMenu";
 import { TransitionMenu, type ClipEdge } from "./TransitionMenu";
 import { shapeOf, sizeIn, usePlacing, useTitleSize } from "./placement";
@@ -161,6 +162,7 @@ function App() {
   const [proxies, setProxies] = useState<Record<string, ProxyStatus>>({});
   const [useProxies, setUseProxies] = useProxiesPref();
   const [speed, setSpeed] = useSpeed();
+  const [binShown, setBinShown] = useBin();
   /// The open Settings section, or null when Settings is closed.
   const [settings, setSettings] = useState<Section | null>(null);
   const [docks, setDocks] = useState<Docks>(loadDocks);
@@ -418,9 +420,15 @@ function App() {
   }, [saveAs, fail]);
 
   const importPaths = useCallback(
-    (paths: string[], over?: number) => invoke("project_import", { paths, over: over ?? null }).catch(fail),
+    (paths: string[], over?: number, unplaced = false) => invoke("project_import", { paths, over: over ?? null, unplaced }).catch(fail),
     [fail],
   );
+
+  /// Adds files to the project without putting them on the timeline.
+  const importUnplaced = async () => {
+    const paths = await pickMedia("Add to the Project");
+    if (paths && paths.length) await importPaths(paths, undefined, true);
+  };
 
   const pickMedia = (title: string) =>
     open({ multiple: true, title, filters: [{ name: "Video, audio and images", extensions: MEDIA_EXTENSIONS }] });
@@ -437,6 +445,86 @@ function App() {
     const at = latest.current.position.time;
     const paths = await pickMedia("Add on Top");
     if (paths && paths.length) await importPaths(paths, at);
+  };
+
+  /// Puts one of the project's files on the timeline.
+  const placeMedia = (media: number, how: "end" | "insert" | "over") => {
+    // The playhead may be on the timeline as proposed.
+    if (showCurrent()) return;
+    edit({ kind: "placeMedia", media, at: how === "end" ? undefined : latest.current.position.time, insert: how === "insert" });
+  };
+
+  /// A file held over the timeline from the media list, until it's let go.
+  const [carried, setCarried] = useState<{ media: Media; x: number; y: number; drop: Drop | null } | null>(null);
+  const dropAt = useRef<((x: number, y: number, media: Media) => Drop | null) | null>(null);
+  const carry = (e: React.PointerEvent, media: Media) => {
+    if (e.button !== 0) return;
+    const [x0, y0, pointer] = [e.clientX, e.clientY, e.pointerId];
+    let drop: Drop | null | undefined;
+    const move = (m: PointerEvent) => {
+      if (m.pointerId !== pointer) return;
+      // Let go of where the page couldn't see it.
+      if (!(m.buttons & 1)) return finish(null);
+      if (drop === undefined && Math.hypot(m.clientX - x0, m.clientY - y0) < 4) return;
+      drop = dropAt.current?.(m.clientX, m.clientY, media) ?? null;
+      setCarried({ media, x: m.clientX, y: m.clientY, drop });
+    };
+    const finish = (to: Drop | null | undefined) => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", cancel);
+      window.removeEventListener("keydown", key, true);
+      setCarried(null);
+      if (to) edit({ kind: "placeMedia", media: media.id, at: to.at, track: to.track ?? undefined });
+    };
+    const up = (u: PointerEvent) => u.pointerId === pointer && finish(drop);
+    const cancel = (c: PointerEvent) => c.pointerId === pointer && finish(null);
+    const key = (k: KeyboardEvent) => {
+      if (k.key !== "Escape" || drop === undefined) return;
+      k.preventDefault();
+      k.stopPropagation();
+      finish(null);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", cancel);
+    window.addEventListener("keydown", key, true);
+  };
+
+  /// The project's files that aren't where they were. Looked for again when
+  /// the files change, and when the window comes back to the front.
+  const [missing, setMissing] = useState<Set<number>>(new Set());
+  const files = useMemo(
+    () => Object.values(snapshot?.project.media ?? {}).map((m) => `${m.id} ${m.path}`).sort().join("\n"),
+    [snapshot?.project.media],
+  );
+  const missingBefore = useRef(missing);
+  useEffect(() => {
+    let current = true;
+    const look = () =>
+      invoke<number[]>("media_missing")
+        .then((ids) => {
+          if (!current) return;
+          const now = new Set(ids);
+          const media = latest.current.snapshot?.project.media ?? {};
+          const back = [...missingBefore.current].filter((id) => !now.has(id) && media[String(id)]);
+          for (const id of back) retryMedia(media[String(id)].path);
+          if (back.length) invoke("media_found").catch(() => {});
+          missingBefore.current = now;
+          setMissing(now);
+        })
+        .catch(() => {});
+    look();
+    window.addEventListener("focus", look);
+    return () => {
+      current = false;
+      window.removeEventListener("focus", look);
+    };
+  }, [files, snapshot?.session]);
+
+  const relink = async (media: Media) => {
+    const path = await open({ title: `Find ${baseName(media.path)}`, filters: [{ name: "Video, audio and images", extensions: MEDIA_EXTENSIONS }] });
+    if (typeof path === "string") await invoke("media_relink", { media: media.id, path }).catch(fail);
   };
 
   const exportVideo = useCallback(async () => {
@@ -668,7 +756,12 @@ function App() {
         const paths = e.payload.paths;
         const project = paths.find((p) => /\.montague\/?$/.test(p));
         if (project) latest.current.openProjectAt(project);
-        else if (paths.length) latest.current.importPaths(paths);
+        else if (paths.length) {
+          // Onto the project's files, they only join those.
+          const at = e.payload.position.toLogical(window.devicePixelRatio);
+          const unplaced = document.elementFromPoint(at.x, at.y)?.closest(".bin") != null;
+          latest.current.importPaths(paths, undefined, unplaced);
+        }
       }),
       getCurrentWindow().onCloseRequested(async (e) => {
         if (latest.current.exporting !== null) {
@@ -944,6 +1037,19 @@ function App() {
             <>
               <div className="viewer">
                 <div className="viewer-picture">
+                {binShown && project && (
+                  <MediaBin
+                    key={session}
+                    project={project}
+                    missing={missing}
+                    onImport={importUnplaced}
+                    onEdit={edit}
+                    onPlace={placeMedia}
+                    onRelink={relink}
+                    onCarry={carry}
+                    onClose={() => setBinShown(false)}
+                  />
+                )}
                 {/* Transparent: the wgpu view below the webview shows through here. */}
                 <div className={`preview-hole${view.zoom > 1 ? " zoomed" : ""}`} ref={holeRef}>
                   {playable && previewHost === "main" && project && (
@@ -979,6 +1085,9 @@ function App() {
                 <Meters />
                 </div>
                 <div className="transport">
+                  <button className="ghost icon" aria-pressed={binShown} onClick={() => setBinShown(!binShown)} aria-label="Media" title="The project's files">
+                    <Icon name="bin" />
+                  </button>
                   <button className="ghost icon" onClick={() => step(-1)} disabled={!playable} aria-label="Back one frame" title="Back one frame (←)">
                     <Icon name="back" />
                   </button>
@@ -1186,6 +1295,8 @@ function App() {
                     cuts={snapshot.cuts}
                     changes={changes}
                     picture={proposedShown}
+                    dropAt={dropAt}
+                    dropping={carried?.drop ? { ...carried.drop, media: carried.media } : null}
                   />
                 )}
               </section>
@@ -1246,6 +1357,18 @@ function App() {
           </span>
         )}
         <span className="spacer" />
+        {missing.size > 0 && (
+          <button
+            className="ghost warn"
+            onClick={() => {
+              setPage("edit");
+              setBinShown(true);
+            }}
+            title="Show the project's files, to find the ones that have moved"
+          >
+            ⚠ {missing.size} missing file{missing.size > 1 ? "s" : ""}
+          </button>
+        )}
         {proxyFailures.length > 0 && (
           <button className="ghost warn" onClick={() => setSettings("Playback")} title={`Could not make proxies for ${proxyFailures.join("; ")}`}>
             ⚠ {proxyFailures.length} without proxies
@@ -1253,6 +1376,11 @@ function App() {
         )}
       </footer>
 
+      {carried && !carried.drop?.track && (
+        <div className={`carried${carried.drop ? "" : " nowhere"}`} style={{ left: carried.x, top: carried.y }}>
+          {baseName(carried.media.path)}
+        </div>
+      )}
       {settings && (
         <Settings
           section={settings}

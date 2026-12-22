@@ -454,6 +454,8 @@ impl Default for Project {
 pub enum Op {
     AddMedia { media: Media },
     RemoveMedia { id: MediaId },
+    /// Replaces a source file, such as with where it is now.
+    SetMedia { media: Media },
     /// Inserts a whole track (with any clips) at `index`.
     AddTrack { index: usize, track: Track },
     RemoveTrack { id: TrackId },
@@ -494,6 +496,7 @@ impl Op {
         match self {
             Op::AddMedia { media } => Op::AddMedia { media: Media { id: MediaId(f(media.id.0)), ..media } },
             Op::RemoveMedia { id } => Op::RemoveMedia { id: MediaId(f(id.0)) },
+            Op::SetMedia { media } => Op::SetMedia { media: Media { id: MediaId(f(media.id.0)), ..media } },
             Op::AddTrack { index, track } => Op::AddTrack {
                 index,
                 track: Track { id: TrackId(f(track.id.0)), clips: track.clips.into_iter().map(clip).collect(), ..track },
@@ -756,6 +759,25 @@ impl Project {
                 }
                 let media = self.media.remove(&id).ok_or(EditError::UnknownMedia(id))?;
                 Ok(Op::AddMedia { media })
+            }
+            Op::SetMedia { media } => {
+                check_media(&media)?;
+                let id = media.id;
+                let old = self.media.insert(id, media).ok_or(EditError::UnknownMedia(id));
+                let clips = self.tracks.iter().flat_map(|t| t.clips.iter().filter(|c| c.media == id).map(move |c| (t, c)));
+                let fits = old.as_ref().map_err(Clone::clone).and_then(|_| clips.into_iter().try_for_each(|(t, c)| self.check_clip(c, t.kind, t.id)))
+                    .and_then(|()| self.markers.iter().filter(|m| m.media == id).try_for_each(|m| self.check_marker(m)));
+                match (old, fits) {
+                    (Ok(old), Ok(())) => Ok(Op::SetMedia { media: old }),
+                    (old, fits) => {
+                        // Back as it was.
+                        match old {
+                            Ok(old) => self.media.insert(id, old),
+                            Err(_) => self.media.remove(&id),
+                        };
+                        Err(fits.expect_err("one of them failed"))
+                    }
+                }
             }
             Op::AddTrack { index, track } => {
                 if index > self.tracks.len() {

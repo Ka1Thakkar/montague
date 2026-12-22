@@ -58,6 +58,8 @@ export const usePaceFromTakes = () => usePref("montague.script.paceFromTakes", o
 export const useSafeAreas = () => usePref("montague.guides.safe", onOff(false), showOnOff);
 const cropGuide = (raw: string | null) => (raw && /^\d+:\d+$/.test(raw) ? raw : null);
 export const useCropGuide = () => usePref("montague.guides.crop", cropGuide, (c) => c ?? "");
+/// Whether the project's files show beside the preview.
+export const useBin = () => usePref("montague.bin", onOff(true), showOnOff);
 /// How fast Play plays, for reviewing long cuts.
 export const SPEEDS = [1, 1.5, 2];
 const speed = (raw: string | null) => (SPEEDS.includes(Number(raw)) ? Number(raw) : 1);

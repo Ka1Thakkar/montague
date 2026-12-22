@@ -166,6 +166,9 @@ export type Edit =
   | { kind: "setTitle"; clips: number[]; change: TitleChange }
   /// Null is a plain cut. `length` is in seconds.
   | { kind: "setTransition"; clips: number[]; edge: "start" | "end"; transition: Partial<Omit<Transition, "kind">> & Pick<Transition, "kind"> | null }
+  /// The whole file, after the last clip or at `at`. See session.rs.
+  | { kind: "placeMedia"; media: number; at?: number; track?: number; insert?: boolean }
+  | { kind: "removeMedia"; media: number[] }
   /// Times normal speed; what is left out stays as it is.
   | { kind: "setSpeed"; clips: number[]; speed?: number; reverse?: boolean; ripple: boolean }
   | { kind: "freeze"; at: number; clip: number | null }
