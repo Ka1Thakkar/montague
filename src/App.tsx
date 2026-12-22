@@ -22,14 +22,6 @@ import "./App.css";
 /// fast, negative backwards (J/K/L).
 type Position = { time: number; playing: boolean; rate: number };
 type Exported = { path: string; frames: number; width: number; height: number; encoder: string };
-type Stats = { fps: number; uploadMs: number; backend: string };
-type SeekTiming = {
-  target: number;
-  ms: number;
-  decodedFrames: number;
-  exact: boolean;
-  cached: boolean;
-};
 const MEDIA_EXTENSIONS = [
   "mp4", "mov", "m4v", "mkv", "webm", "avi", "mxf",
   "mp3", "wav", "m4a", "aac", "flac", "ogg", "opus", "aif", "aiff",
@@ -140,8 +132,6 @@ function App() {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [selection, setSelection] = useState<Set<number>>(new Set());
   const [position, setPosition] = useState<Position>({ time: 0, playing: false, rate: 1 });
-  const [stats, setStats] = useState<Stats | null>(null);
-  const [seek, setSeek] = useState<SeekTiming | null>(null);
   const [error, setError] = useState<string | null>(null);
   /// Fraction done of the export running in the background, if any.
   const [exporting, setExporting] = useState<number | null>(null);
@@ -491,8 +481,6 @@ function App() {
     const unlisten = [
       changes,
       listen<Position>("preview://position", (e) => setPosition(e.payload)),
-      listen<Stats>("preview://stats", (e) => setStats(e.payload)),
-      listen<SeekTiming>("preview://seek", (e) => setSeek(e.payload)),
       listen<string>("preview://error", (e) => setError(e.payload)),
       listen<string>("menu", (e) => {
         if (latest.current.page === "script" && TIMELINE_ACTIONS.has(e.payload)) return;
@@ -642,6 +630,8 @@ function App() {
 
   /// Steps from the exact frame start, as the arrow keys do.
   const step = (frames: number) => seekTo(Math.round(position.time * fps) / fps + frames / fps);
+  /// Proxies only matter once there is footage to preview.
+  const hasVideo = Object.values(project?.media ?? {}).some((m) => m.hasVideo);
   const resolution = project && hasClips ? `${project.settings.width}×${project.settings.height} · ${Number(fps.toFixed(3))} fps · ${formatTime(duration, fps)}` : null;
   const finder = navigator.userAgent.includes("Mac") ? "Show in Finder" : "Show in Folder";
 
@@ -884,26 +874,22 @@ function App() {
           </span>
         )}
         <span className="spacer" />
-        {stats && (
-          <span className="mono" title="The preview's renderer">
-            {stats.backend} · {stats.fps} fps
-            {seek && ` · seek ${seek.ms.toFixed(0)} ms`}
-          </span>
+        {hasVideo && (
+          <button
+            className="ghost"
+            onClick={() => setUseProxies((p) => !p)}
+            aria-pressed={useProxies}
+            title={
+              (useProxies
+                ? "Previewing from small copies of the footage where they are ready. Export always uses the originals."
+                : "Previewing from the original footage.") +
+              (proxyFailures.length ? `\nCould not make proxies for ${proxyFailures.join("; ")}` : "")
+            }
+          >
+            Proxies {useProxies ? "on" : "off"}
+            {proxyFailures.length ? " ⚠" : ""}
+          </button>
         )}
-        <button
-          className="ghost"
-          onClick={() => setUseProxies((p) => !p)}
-          aria-pressed={useProxies}
-          title={
-            (useProxies
-              ? "Previewing from small copies of the footage where they are ready. Export always uses the originals."
-              : "Previewing from the original footage.") +
-            (proxyFailures.length ? `\nCould not make proxies for ${proxyFailures.join("; ")}` : "")
-          }
-        >
-          Proxies {useProxies ? "on" : "off"}
-          {proxyFailures.length ? " ⚠" : ""}
-        </button>
         <ThemePicker />
       </footer>
 

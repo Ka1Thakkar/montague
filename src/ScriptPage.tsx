@@ -2,16 +2,19 @@
 // with spoken lengths, and its cue sheet. Scripts live in the project, so
 // they're saved, undone and read by agents with everything else.
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { ask, open, save } from "@tauri-apps/plugin-dialog";
 import { ScriptEditor, revealInScript } from "./ScriptEditor";
+import { ScriptRead, revealInRead } from "./ScriptRead";
 import type { Parsed, ScriptDoc } from "./project";
 import { Icon } from "./Icon";
 
 const WPM_KEY = "montague.script.wpm";
 const VIM_KEY = "montague.script.vim";
 const SCRIPT_KEY = "montague.script.current";
+const VIEW_KEY = "montague.script.view";
+type View = "read" | "markdown";
 
 function loadNumber(key: string, fallback: number) {
   const n = Number(localStorage.getItem(key));
@@ -41,6 +44,16 @@ export function ScriptPage({
   const [vimMode, setVimMode] = useState(() => localStorage.getItem(VIM_KEY) === "1");
   const [wpm, setWpm] = useState(() => loadNumber(WPM_KEY, 150));
   const [renaming, setRenaming] = useState<number | null>(null);
+  const [view, setView] = useState<View>(() => (localStorage.getItem(VIEW_KEY) === "read" ? "read" : "markdown"));
+  useEffect(() => localStorage.setItem(VIEW_KEY, view), [view]);
+  const readRef = useRef<HTMLDivElement>(null);
+  /// Shows a place in the script, in whichever view is open.
+  const show = (from: number, to: number) => (view === "read" ? revealInRead(readRef.current, from) : revealInScript(from, to));
+  /// From the Read view to the same place in the Markdown, to change it.
+  const edit = (from: number, to: number) => {
+    setView("markdown");
+    requestAnimationFrame(() => revealInScript(from, to));
+  };
 
   useEffect(() => localStorage.setItem(VIM_KEY, vimMode ? "1" : "0"), [vimMode]);
   useEffect(() => localStorage.setItem(WPM_KEY, String(wpm)), [wpm]);
@@ -177,7 +190,7 @@ export function ScriptPage({
         <div className="head">Outline</div>
         <div className="outline">
           {outline.map((s, i) => (
-            <button key={i} className="outline-item" onClick={() => revealInScript(s.span.from, s.span.from)}>
+            <button key={i} className="outline-item" onClick={() => show(s.span.from, s.span.from)}>
               <span className="name">{s.name}</span>
               <span className="mono faint">{clock(s.seconds)}</span>
               <span className="cov" aria-hidden>
@@ -202,11 +215,24 @@ export function ScriptPage({
 
       <section className="script-main">
         <div className="modebar">
+          <div className="seg" role="tablist" aria-label="View">
+            {(["read", "markdown"] as const).map((v) => (
+              <button
+                key={v}
+                role="tab"
+                aria-selected={view === v}
+                onClick={() => setView(v)}
+                title={v === "read" ? "The script as it reads; click a cue to edit it" : "The Markdown as written"}
+              >
+                {v === "read" ? "Read" : "Markdown"}
+              </button>
+            ))}
+          </div>
           <span className="doc-name">{script.name}</span>
-          <span className="faint">Markdown · saved with the project</span>
           <span className="spacer" />
           <button
             className="ghost"
+            hidden={view === "read"}
             aria-pressed={vimMode}
             onClick={() => setVimMode((v) => !v)}
             title="Vim motions: normal, insert and visual modes, operators, text objects, registers, macros and :w to save"
@@ -217,15 +243,23 @@ export function ScriptPage({
             Export…
           </button>
         </div>
-        <ScriptEditor
-          key={`${session}-${script.id}`}
-          scriptId={script.id}
-          source={script.source}
-          vimMode={vimMode}
-          onParsed={setParsed}
-          onSave={onSave}
-          onError={onError}
-        />
+        {view === "read" && (
+          <div className="scroll read-scroll" ref={readRef}>
+            {parsed ? <ScriptRead source={script.source} parsed={parsed} onPick={edit} /> : null}
+          </div>
+        )}
+        {/* Kept while reading, so its place, undo history and vim state carry on. */}
+        <div className="editor-slot" hidden={view === "read"}>
+          <ScriptEditor
+            key={`${session}-${script.id}`}
+            scriptId={script.id}
+            source={script.source}
+            vimMode={vimMode}
+            onParsed={setParsed}
+            onSave={onSave}
+            onError={onError}
+          />
+        </div>
       </section>
 
       <aside className="cue-sheet">
@@ -253,7 +287,7 @@ export function ScriptPage({
           {!!parsed?.warnings.length && (
             <div className="warnings">
               {parsed.warnings.map((w, i) => (
-                <button key={i} className="warning-row" onClick={() => revealInScript(w.span.from, w.span.to)}>
+                <button key={i} className="warning-row" onClick={() => show(w.span.from, w.span.to)}>
                   {w.message}
                 </button>
               ))}
@@ -270,7 +304,7 @@ export function ScriptPage({
               </thead>
               <tbody>
                 {parsed.cues.map((c) => (
-                  <tr key={c.number} onClick={() => revealInScript(c.span.from, c.span.to)}>
+                  <tr key={c.number} onClick={() => show(c.span.from, c.span.to)}>
                     <td className="n">{c.number}</td>
                     <td className="cue-text">{c.text}</td>
                     <td className="dim">
@@ -280,7 +314,7 @@ export function ScriptPage({
                   </tr>
                 ))}
                 {parsed.notes.map((n, i) => (
-                  <tr key={`n${i}`} onClick={() => revealInScript(n.span.from, n.span.to)}>
+                  <tr key={`n${i}`} onClick={() => show(n.span.from, n.span.to)}>
                     <td className="n">✎</td>
                     <td className="st-note">{n.text}</td>
                     <td className="dim">
