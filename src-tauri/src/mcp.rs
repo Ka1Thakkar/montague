@@ -295,6 +295,8 @@ pub struct CueChoice {
     plan: String,
     /// For a pacing cue: the seconds of silence to keep there when assembling.
     hold: Option<f64>,
+    /// For a screen or asset cue: how many seconds the shot runs, from the cue. Default 4.
+    length: Option<f64>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -302,6 +304,24 @@ pub struct SetCues {
     /// The script's id, from list_scripts. Default the first script.
     script: Option<u64>,
     cues: Vec<CueChoice>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct FillShot {
+    /// The placeholder's marker id, from get_shot_list or get_timeline.
+    marker: u64,
+    /// The media file to fill it with, from get_timeline.
+    media: u64,
+    /// Where in the file the shot starts, seconds of its own time. Default 0.
+    from: Option<f64>,
+    /// A few words for the user, e.g. "the library recording, from the first scroll".
+    label: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ShotList {
+    /// The script's id, from list_scripts. Default the first script.
+    script: Option<u64>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -458,6 +478,39 @@ fn kind_name(kind: CueKind) -> &'static str {
     }
 }
 
+/// A script's screen and asset cues: what to record, and their
+/// placeholders on the timeline.
+fn shot_list(project: &Project, doc: &crate::project::ScriptDoc) -> Vec<serde_json::Value> {
+    let parsed = crate::script::parse(&doc.source);
+    (0..parsed.cues.len())
+        .filter_map(|i| {
+            let cue = &parsed.cues[i];
+            let class = project.cue_class(&cue_key(doc.id, &parsed, i))?;
+            if !matches!(class.kind, CueKind::Screen | CueKind::Asset) {
+                return None;
+            }
+            let slots: Vec<_> = project
+                .markers
+                .iter()
+                .filter(|m| m.length.is_some() && m.cue == Some(CueRef { script: doc.id, number: cue.number }))
+                .map(|m| json!({
+                    "marker": m.id.0,
+                    "timeline": project.marker_times(m).first().map(|t| secs(*t)),
+                    "filled": project.filled(m),
+                }))
+                .collect();
+            Some(json!({
+                "cue": cue.number,
+                "text": cue.text,
+                "type": kind_name(class.kind),
+                "plan": class.plan,
+                "length": class.length,
+                "placeholders": slots,
+            }))
+        })
+        .collect()
+}
+
 /// The caller's open changeset, if any.
 fn open_changeset(session: &Session, caller: &Caller) -> Option<u64> {
     session.changesets().iter().rev().find(|c| c.author == caller.name).map(|c| c.id)
@@ -545,6 +598,7 @@ fn describe(project: &Project) -> serde_json::Value {
             "media": m.media.0,
             "at": secs(m.at),
             "timeline": project.marker_times(m).into_iter().map(secs).collect::<Vec<_>>(),
+            "placeholder": m.length.map(|l| json!({ "length": secs(l), "filled": project.filled(m) })),
         })).collect::<Vec<_>>(),
         "tracks": project.tracks.iter().map(|t| json!({
             "id": t.id.0,
@@ -997,11 +1051,57 @@ impl Tools {
                 (_, Some(_)) => return refuse(format!("cue {}: only pacing cues hold", c.number)),
                 (_, None) => None,
             };
-            entries.push(CueEntry { key: cue_key(doc.id, &parsed, i), class: CueClass { kind, plan: c.plan.trim().to_string(), hold } });
+            let shot = matches!(kind, CueKind::Screen | CueKind::Asset);
+            let length = match (shot, c.length) {
+                (_, Some(l)) if !(l.is_finite() && l > 0.0 && l <= 600.0) => {
+                    return refuse(format!("cue {}: length is the shot's seconds, more than 0 and at most 600", c.number));
+                }
+                (true, l) => Some(l.unwrap_or(4.0)),
+                (false, Some(_)) => return refuse(format!("cue {}: only screen and asset cues have a length", c.number)),
+                (false, None) => None,
+            };
+            entries.push(CueEntry {
+                key: cue_key(doc.id, &parsed, i),
+                class: CueClass { kind, plan: c.plan.trim().to_string(), hold, length },
+            });
         }
         let n = entries.len();
         let label = if n == 1 { format!("Cue {}: {}", p.cues[0].number, kind_name(entries[0].class.kind)) } else { format!("Classify {n} cues") };
         self.propose(&caller, label, Intent::SetCues { cues: entries })
+    }
+
+    #[tool(description = "The shots the user must supply for a script: its screen and asset cues, as you've classified them, with how long each runs and its placeholders on the timeline (marker id, timeline start, filled or not). Use it to tell the user what to record, and to fill placeholders with fill_shot when files arrive. Reading only.")]
+    fn get_shot_list(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<ShotList>) -> Result<CallToolResult, ErrorData> {
+        let caller = caller(&context);
+        let mut result = None;
+        self.desk.with_session(&mut |session| {
+            let project = seen(session, &caller);
+            let doc = match p.script {
+                Some(id) => project.scripts.iter().find(|d| d.id.0 == id),
+                None => project.scripts.first(),
+            };
+            result = Some(match doc {
+                Some(doc) => ok(json!({ "script": doc.id.0, "shots": shot_list(project, doc) })),
+                None if project.scripts.is_empty() => refuse("this project has no scripts yet"),
+                None => refuse(format!("no script {}; list_scripts lists them", p.script.unwrap_or_default())),
+            });
+            Changed::Nothing
+        });
+        result.expect("with_session runs its closure")
+    }
+
+    #[tool(description = "Propose filling a placeholder (from get_shot_list) with a file the user supplied: its picture from `from` seconds, for the placeholder's length, on the video track above the footage, so the talking footage's sound plays on underneath. Look at the file with get_frames first to pick where the shot starts. Goes into your changeset for the user to review.")]
+    fn fill_shot(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<FillShot>) -> Result<CallToolResult, ErrorData> {
+        let from = p.from.unwrap_or(0.0);
+        if !(from.is_finite() && from >= 0.0) {
+            return refuse("from is seconds into the file, 0 or more");
+        }
+        let label = p.label.unwrap_or_else(|| "Fill a placeholder".into());
+        self.propose(
+            &caller(&context),
+            label,
+            Intent::Fill { marker: crate::project::MarkerId(p.marker), media: MediaId(p.media), from },
+        )
     }
 
     #[tool(description = "Propose a first cut from chosen takes: each sentence's take, trimmed to its words with silences longer than `pause` closed up, put one after another at the end of the timeline in script order (picture on V1, sound alone on A1). A take that carries straight on from the one before joins it without a cut. Each sentence is its own proposal, labelled with your reason, so the user can leave lines out. Takes come from align_script; check doubtful ones with get_frames first. Goes into your changeset for the user to review.")]
@@ -1072,9 +1172,11 @@ impl Tools {
                 .script
                 .cues
                 .iter()
-                .filter_map(|c| {
+                .enumerate()
+                .filter_map(|(i, c)| {
                     let at = crate::align::cue_time(take, range, c.after_word, c.before_word)?;
-                    Some(Mark { at, label: c.text.clone(), cue: Some(CueRef { script: a.doc.id, number: c.number }) })
+                    let length = classes.iter().find(|e| e.key == cue_key(a.doc.id, &a.script, i)).and_then(|e| e.class.length);
+                    Some(Mark { at, label: c.text.clone(), cue: Some(CueRef { script: a.doc.id, number: c.number }), length })
                 })
                 .collect();
             placed.push((label, Intent::Place { media: MediaId(take.media), ranges, marks }));
@@ -1224,6 +1326,7 @@ impl ServerHandler for Tools {
                  check search_descriptions before looking again. \
                  For a cut from the user's script: read_script, say what each cue is with set_cues, then align_script to find every take of each sentence, \
                  choose one per sentence (check doubtful ones with get_frames), and assemble them. \
+                 Screen and asset cues leave placeholders: get_shot_list says what the user must supply, and fill_shot places the files they bring. \
                  Changes you ask for are proposals: they go into your changeset, which the user reviews and applies in \
                  Montague. Prefer cut_media_ranges for removing material, since media time stays right as the timeline changes.",
             )

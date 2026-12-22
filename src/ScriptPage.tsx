@@ -8,7 +8,7 @@ import { ask, open, save } from "@tauri-apps/plugin-dialog";
 import { ScriptEditor, revealInScript } from "./ScriptEditor";
 import { ScriptRead, revealInRead } from "./ScriptRead";
 import { useScriptView, useVim, useWpm } from "./prefs";
-import type { CueEntry, CueKind, Parsed, ScriptDoc } from "./project";
+import { filled, type CueEntry, type CueKind, type Parsed, type Project, type ScriptDoc } from "./project";
 import { Icon } from "./Icon";
 
 const SCRIPT_KEY = "montague.script.current";
@@ -40,6 +40,7 @@ const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${String(Math.ro
 
 export function ScriptPage({
   scripts,
+  project,
   cues,
   proposed,
   session,
@@ -47,6 +48,8 @@ export function ScriptPage({
   onError,
 }: {
   scripts: ScriptDoc[];
+  /// For where cues' shots stand on the timeline.
+  project: Project | null;
   /// What the project's cues have been classified as.
   cues: CueEntry[];
   /// Classifications agents have proposed, not yet applied.
@@ -127,6 +130,26 @@ export function ScriptPage({
     const pending = proposed.find(match);
     const applied = cues.find(match);
     return pending ? { entry: pending, pending: true } : { entry: applied ?? null, pending: false };
+  };
+  /// Where cue `number`'s shot stands: no placeholder yet (null), waiting,
+  /// or placed.
+  const shotOf = (number: number): "waiting" | "placed" | null => {
+    if (!project || !script) return null;
+    const slots = project.markers.filter((m) => m.length != null && m.cue?.script === script.id && m.cue.number === number);
+    if (!slots.length) return null;
+    return slots.every((m) => filled(project, m)) ? "placed" : "waiting";
+  };
+  const [tab, setTab] = useState<"cues" | "shots">("cues");
+  const shots = (parsed?.cues ?? [])
+    .map((c, i) => ({ cue: c, ...classOf(i) }))
+    .filter(({ entry }) => entry && (entry.kind === "screen" || entry.kind === "asset"));
+  const copyShots = () => {
+    const lines = shots.map(({ cue, entry }) => {
+      const done = shotOf(cue.number) === "placed" ? "x" : " ";
+      const length = entry!.length ? ` (${entry!.length} s)` : "";
+      return `- [${done}] ${cue.number}. ${cue.text}${entry!.plan ? ` — ${entry!.plan}` : ""}${length}`;
+    });
+    navigator.clipboard.writeText(`Shots for ${script?.name ?? "the script"}\n\n${lines.join("\n")}\n`).catch(onError);
   };
   const sectionName = (i: number) => outline[i]?.name ?? "";
   /// The few spoken words before a word index, to say where a cue sits.
@@ -292,7 +315,64 @@ export function ScriptPage({
       </section>
 
       <aside className="cue-sheet">
-        <div className="head">Cue sheet</div>
+        <div className="head tabs" role="tablist" aria-label="Cues">
+          <button role="tab" aria-selected={tab === "cues"} onClick={() => setTab("cues")}>
+            Cue sheet
+          </button>
+          <button role="tab" aria-selected={tab === "shots"} onClick={() => setTab("shots")}>
+            Shots{shots.length ? ` · ${shots.length}` : ""}
+          </button>
+          <span className="spacer" />
+          {tab === "shots" && shots.length > 0 && (
+            <button className="ghost" onClick={copyShots} title="Copy the shot list as a Markdown checklist">
+              Copy list
+            </button>
+          )}
+        </div>
+        {tab === "shots" ? (
+          <div className="scroll">
+            {shots.length ? (
+              <table className="sheet shots">
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    <th>Shot</th>
+                    <th>Length</th>
+                    <th>Status</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {shots.map(({ cue, entry, pending }) => {
+                    const where = shotOf(cue.number);
+                    const [stClass, stText] =
+                      where === "placed" ? ["st-ok", "Placed"] : where === "waiting" ? ["st-need", "Needs footage"] : ["faint", "Not in the cut yet"];
+                    return (
+                      <tr key={cue.number} onClick={() => show(cue.span.from, cue.span.to)}>
+                        <td className="n">{cue.number}</td>
+                        <td>
+                          <span className="cue-text">{cue.text}</span>
+                          {entry!.plan && <div className="dim plan">{entry!.plan}</div>}
+                          <div className="faint">{sectionName(cue.section)}</div>
+                        </td>
+                        <td className="dim">{entry!.length ? `${entry!.length} s` : "—"}</td>
+                        <td className={stClass}>
+                          {stText}
+                          {pending && <div className="faint cue-proposed">proposed</div>}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            ) : (
+              <p className="faint hint">
+                Screen recordings, screenshots and photos you need to supply show up here once the agent has said what
+                each cue is. The first cut leaves a place on the timeline for each.
+              </p>
+            )}
+          </div>
+        ) : (
+          <>
         <div className="sum">
           <span>
             <b>{words}</b>
@@ -335,7 +415,8 @@ export function ScriptPage({
               <tbody>
                 {parsed.cues.map((c, i) => {
                   const { entry, pending } = classOf(i);
-                  const [stClass, stText] = entry ? STATUS[entry.kind] : ["faint", "Not classified"];
+                  const placed = shotOf(c.number) === "placed";
+                  const [stClass, stText] = placed ? ["st-ok", "Placed"] : entry ? STATUS[entry.kind] : ["faint", "Not classified"];
                   return (
                     <tr key={c.number} onClick={() => show(c.span.from, c.span.to)}>
                       <td className="n">{c.number}</td>
@@ -376,6 +457,8 @@ export function ScriptPage({
             </p>
           )}
         </div>
+          </>
+        )}
       </aside>
     </div>
   );

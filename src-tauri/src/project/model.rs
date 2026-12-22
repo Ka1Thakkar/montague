@@ -68,6 +68,12 @@ pub struct Marker {
     /// The script cue it stands for, if any.
     #[serde(default)]
     pub cue: Option<CueRef>,
+    /// For a placeholder: how long the shot it holds a place for runs, in
+    /// timeline time from the marker. Placeholders sit on the video track
+    /// above the footage and never render; the picture below shows until
+    /// a clip fills them.
+    #[serde(default)]
+    pub length: Option<Time>,
 }
 
 /// What a script's cue asks of the edit (see the plan's script pipeline).
@@ -112,6 +118,9 @@ pub struct CueClass {
     /// For a pacing cue, the silence to keep there, in seconds.
     #[serde(default)]
     pub hold: Option<f64>,
+    /// For a screen or asset cue, how long the shot runs, in seconds.
+    #[serde(default)]
+    pub length: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -464,9 +473,37 @@ impl Project {
         times
     }
 
+    /// Whether something fills placeholder `marker` wherever it shows:
+    /// another file's picture covers the whole of its length there.
+    pub fn filled(&self, marker: &Marker) -> bool {
+        let Some(length) = marker.length else { return false };
+        let times = self.marker_times(marker);
+        !times.is_empty()
+            && times.iter().all(|&start| {
+                let end = start + length;
+                let mut covered = start;
+                let mut spans: Vec<(Time, Time)> = self
+                    .tracks
+                    .iter()
+                    .filter(|t| t.kind == TrackKind::Video)
+                    .flat_map(|t| &t.clips)
+                    .filter(|c| c.media != marker.media && c.end() > start && c.start < end)
+                    .map(|c| (c.start, c.end()))
+                    .collect();
+                spans.sort();
+                for (s, e) in spans {
+                    if s > covered {
+                        break;
+                    }
+                    covered = covered.max(e);
+                }
+                covered >= end
+            })
+    }
+
     fn check_marker(&self, marker: &Marker) -> Result<(), EditError> {
         let media = self.media.get(&marker.media).ok_or(EditError::UnknownMedia(marker.media))?;
-        if marker.at < Time::ZERO || marker.at > media.duration {
+        if marker.at < Time::ZERO || marker.at > media.duration || marker.length.is_some_and(|l| l <= Time::ZERO) {
             return Err(EditError::BadMarker(marker.id));
         }
         Ok(())

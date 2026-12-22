@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { baseName, Clip, type Edit, markerTimes, Project, secs, Track } from "./project";
+import { baseName, Clip, type Edit, filled, markerTimes, Project, secs, Track } from "./project";
 
 /// Width of the track name column, px.
 const HEAD = 64;
@@ -392,6 +392,13 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
   const lanes = useMemo(() => {
     // Where each clip is drawn: in place, or where the drag would put it.
     const moving = drag?.kind === "move" ? drag : null;
+    // Placeholders still waiting for a shot, on the video track above the
+    // footage.
+    const video = project.tracks.filter((t) => t.kind === "video");
+    const slotTrack = video.length > 1 ? video[0].id : null;
+    const slots = project.markers
+      .filter((m) => m.length != null && !filled(project, m))
+      .flatMap((m) => markerTimes(project, m).map((t, i) => ({ key: `${m.id}-${i}`, start: secs(t), length: secs(m.length!), marker: m })));
     return project.tracks.map((track) => {
       const shown: { clip: Clip; from: number }[] = [];
       for (const t of project.tracks)
@@ -407,6 +414,17 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
             {track.name}
           </div>
           <div className="tl-lane" style={{ width }} onPointerDown={(e) => startScrub(e, true)}>
+            {track.id === slotTrack &&
+              slots.map(({ key, start, length, marker }) => (
+                <div
+                  key={key}
+                  className="tl-slot"
+                  style={{ left: start * pps, width: Math.max(2, length * pps) }}
+                  title={`Needs a shot: ${marker.label}`}
+                >
+                  <span>{marker.cue ? `${marker.cue.number} · ` : ""}{marker.label}</span>
+                </div>
+              ))}
             {shown.map(({ clip, from }) => {
               const media = project.media[String(clip.media)];
               let start = secs(clip.start);

@@ -32,6 +32,8 @@ export type Marker = {
   at: number;
   label: string;
   cue: { script: number; number: number } | null;
+  /// For a placeholder: how long the shot runs, flicks of timeline time.
+  length: number | null;
 };
 export type CueKind = "performance" | "text" | "card" | "illustration" | "screen" | "pacing" | "asset";
 /// What an agent decided a script's cue is, found by the cue's text and
@@ -43,6 +45,8 @@ export type CueEntry = {
   kind: CueKind;
   plan: string;
   hold: number | null;
+  /// For a screen or asset cue: the shot's seconds.
+  length: number | null;
 };
 export type Project = {
   version: number;
@@ -145,4 +149,30 @@ export function markerTimes(project: Project, marker: Marker): number[] {
     .filter((c) => (c.sound || !heard) && marker.at >= c.sourceIn && marker.at < c.sourceIn + c.duration)
     .map((c) => c.start + (marker.at - c.sourceIn));
   return [...new Set(times)].sort((a, b) => a - b);
+}
+
+/// Whether another file's picture covers placeholder `marker` wherever it
+/// shows. Mirrors `Project::filled`.
+export function filled(project: Project, marker: Marker): boolean {
+  if (marker.length == null) return false;
+  const times = markerTimes(project, marker);
+  const length = marker.length;
+  return (
+    times.length > 0 &&
+    times.every((start) => {
+      const end = start + length;
+      const spans = project.tracks
+        .filter((t) => t.kind === "video")
+        .flatMap((t) => t.clips)
+        .filter((c) => c.media !== marker.media && c.start + c.duration > start && c.start < end)
+        .map((c) => [c.start, c.start + c.duration] as const)
+        .sort((a, b) => a[0] - b[0]);
+      let covered = start;
+      for (const [s, e] of spans) {
+        if (s > covered) break;
+        covered = Math.max(covered, e);
+      }
+      return covered >= end;
+    })
+  );
 }

@@ -409,6 +409,27 @@ async fn an_agent_lines_the_script_up_with_its_takes() {
     // Nothing is applied until the user says so.
     assert!(desk.session.lock().unwrap().project().cues.is_empty());
 
+    // Called a screen recording, the cue wants a shot: assembling the line
+    // again leaves a placeholder for it, on a new track above the footage.
+    let screen = json!({ "cues": [{ "number": 1, "type": "screen", "plan": "Needs a recording from you", "length": 1.0 }] });
+    call(addr, "secret", "set_cues", screen).await.unwrap();
+    let list = call(addr, "secret", "get_shot_list", json!({})).await.unwrap();
+    assert_eq!(list["shots"][0]["placeholders"], json!([]), "{list}");
+    call(addr, "secret", "assemble", json!({ "picks": [{ "sentence": 0, "take": takes[1]["take"] }] })).await.unwrap();
+    let list = call(addr, "secret", "get_shot_list", json!({})).await.unwrap();
+    let shot = &list["shots"][0];
+    assert_eq!((shot["cue"].clone(), shot["type"].clone(), shot["length"].clone()), (json!(1), json!("screen"), json!(1.0)), "{list}");
+    let slots = shot["placeholders"].as_array().unwrap();
+    assert_eq!(slots.len(), 1, "{list}");
+    assert_eq!(slots[0]["filled"], false);
+    let timeline = call(addr, "secret", "get_timeline", json!({})).await.unwrap();
+    assert_eq!(timeline["tracks"][0]["name"], "V2", "{timeline}");
+    // The talking footage can't fill its own placeholder.
+    let own = json!({ "marker": slots[0]["marker"], "media": timeline["media"][0]["id"] });
+    call(addr, "secret", "fill_shot", own).await.unwrap();
+    let list = call(addr, "secret", "get_shot_list", json!({})).await.unwrap();
+    assert_eq!(list["shots"][0]["placeholders"][0]["filled"], false);
+
     server.stop();
     transcripts.stop();
     let _ = std::fs::remove_dir_all(&cache);

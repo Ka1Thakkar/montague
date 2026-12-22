@@ -677,6 +677,7 @@ function App() {
           {page === "script" ? (
             <ScriptPage
               scripts={project?.scripts ?? []}
+              project={project ?? null}
               cues={project?.cues ?? []}
               proposed={proposedCues}
               session={snapshot?.session ?? null} onSave={saveProject} onError={fail} />
@@ -810,7 +811,7 @@ function App() {
                 </div>
                 {project && (
                   <Timeline
-                    project={project}
+                    project={project ?? null}
                     duration={duration}
                     fps={fps}
                     time={position.time}

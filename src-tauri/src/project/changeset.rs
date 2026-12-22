@@ -40,6 +40,9 @@ pub enum Intent {
     },
     /// Classifies script cues.
     SetCues { cues: Vec<CueEntry> },
+    /// Fills placeholder `marker` with `media`'s picture from `from`
+    /// seconds of its own time, on the video track above the footage.
+    Fill { marker: MarkerId, media: MediaId, from: f64 },
 }
 
 /// A marker to add, in its media's own seconds.
@@ -49,6 +52,9 @@ pub struct Mark {
     pub at: f64,
     pub label: String,
     pub cue: Option<CueRef>,
+    /// Seconds, for a placeholder.
+    #[serde(default)]
+    pub length: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -157,6 +163,7 @@ pub(super) fn intent_ops(project: &Project, intent: &Intent, made: &[u64]) -> Re
         Intent::CutSource { media, ranges } => cut_source(project, *media, ranges)?,
         Intent::Place { media, ranges, marks } => place(project, *media, ranges, marks)?,
         Intent::SetCues { cues } => set_cues(project, cues)?,
+        Intent::Fill { marker, media, from } => fill(project, *marker, *media, *from)?,
     };
     Ok(keep_ids(ops, made))
 }
@@ -199,6 +206,25 @@ fn set_cues(project: &Project, cues: &[CueEntry]) -> Result<Vec<Op>, SessionErro
         return Err(SessionError::Nothing("those cues are already classified that way"));
     }
     Ok(ops)
+}
+
+fn fill(project: &Project, marker: MarkerId, media: MediaId, from: f64) -> Result<Vec<Op>, SessionError> {
+    let slot = project.markers.iter().find(|k| k.id == marker).ok_or(EditError::UnknownMarker(marker))?;
+    let length = slot.length.ok_or(SessionError::Nothing("that marker isn't a placeholder"))?;
+    let at = *project.marker_times(slot).first().ok_or(SessionError::Nothing("that placeholder isn't on the timeline"))?;
+    let m = project.media.get(&media).ok_or(EditError::UnknownMedia(media))?;
+    let video: Vec<_> = project.tracks.iter().filter(|t| t.kind == TrackKind::Video).collect();
+    if video.len() < 2 {
+        return Err(SessionError::Nothing("there's no video track above the footage to put it on"));
+    }
+    let rate = project.settings.rate;
+    let source_in = snap(from, rate);
+    let duration = length.min(m.duration - source_in);
+    if duration <= Time::ZERO {
+        return Err(SessionError::Nothing("the file ends before then"));
+    }
+    let clip = Clip { id: ClipId(project.new_id()), media, start: at, source_in, duration, sound: false };
+    Ok(vec![Op::AddClip { track: video[0].id, clip }])
 }
 
 fn place(project: &Project, media: MediaId, ranges: &[(f64, f64)], marks: &[Mark]) -> Result<Vec<Op>, SessionError> {
@@ -244,14 +270,21 @@ fn place(project: &Project, media: MediaId, ranges: &[(f64, f64)], marks: &[Mark
         scratch.apply(op.clone())?;
         ops.push(op);
     }
+    // Placeholders go on a video track above the footage.
+    if marks.iter().any(|k| k.length.is_some()) && scratch.tracks.iter().filter(|t| t.kind == TrackKind::Video).count() < 2 {
+        let op = edit::add_track(&scratch, TrackKind::Video, "V2", 0);
+        scratch.apply(op.clone())?;
+        ops.push(op);
+    }
     for mark in marks {
         let at = Time::from_secs_f64(mark.at.max(0.0)).min(m.duration);
+        let length = mark.length.map(|l| snap(l, rate)).filter(|&l| l > Time::ZERO);
         // Placing the same take again doesn't mark it twice.
         let near = |t: Time| (t - at).0.abs() < rate.frame().0;
-        if scratch.markers.iter().any(|k| k.media == media && k.cue == mark.cue && k.label == mark.label && near(k.at)) {
+        if scratch.markers.iter().any(|k| k.media == media && k.cue == mark.cue && k.label == mark.label && k.length == length && near(k.at)) {
             continue;
         }
-        let op = Op::AddMarker { marker: Marker { id: MarkerId(scratch.new_id()), media, at, label: mark.label.clone(), cue: mark.cue } };
+        let op = Op::AddMarker { marker: Marker { id: MarkerId(scratch.new_id()), media, at, label: mark.label.clone(), cue: mark.cue, length } };
         scratch.apply(op.clone())?;
         ops.push(op);
     }

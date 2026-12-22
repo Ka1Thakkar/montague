@@ -690,7 +690,7 @@ fn cue_classes_find_their_cue_by_its_words_and_conflict_when_it_goes() {
     let mut s = Session::default();
     let script = s.add_script("Launch", "Hi. _{beat}_ Then. _{beat}_ Done. _{end card}_").unwrap();
     let key = |text: &str, occurrence| CueKey { script, text: text.into(), occurrence };
-    let class = |kind, hold| CueClass { kind, plan: "Hold".into(), hold };
+    let class = |kind, hold| CueClass { kind, plan: "Hold".into(), hold, length: None };
     let c = s.open_changeset("Cues", "claude");
     s.propose(c, "Classify", Intent::SetCues { cues: vec![
         CueEntry { key: key("beat", 1), class: class(CueKind::Pacing, Some(0.8)) },
@@ -719,4 +719,37 @@ fn cue_classes_find_their_cue_by_its_words_and_conflict_when_it_goes() {
     while s.project().cue_class(&key("end card", 0)).is_some() {
         s.undo().expect("something to undo");
     }
+}
+
+#[test]
+fn a_placeholder_waits_above_the_footage_until_a_shot_fills_it() {
+    use montague_lib::project::changeset::{Intent, Mark};
+    let mut s = Session::default();
+    s.import(&[video("talk", 30.0), video("library", 12.0), music("song", 20.0)]).unwrap();
+    let (talk, library, song) = (media_id(s.project(), "talk"), media_id(s.project(), "library"), media_id(s.project(), "song"));
+    let all: Vec<ClipId> = s.project().tracks.iter().flat_map(|t| t.clips.iter().map(|c| c.id)).collect();
+    s.edit(&Edit::Delete { clips: all, ripple: false }).unwrap();
+    assert_eq!(s.project().tracks.iter().filter(|t| t.kind == TrackKind::Video).count(), 1);
+
+    // A line from 10 s of the talk, with a shot wanted 1 s in, for 3 s.
+    let c = s.open_changeset("First cut", "claude");
+    let mark = Mark { at: 11.0, label: "screen recording: library".into(), cue: None, length: Some(3.0) };
+    s.propose(c, "Line", Intent::Place { media: talk, ranges: vec![(10.0, 18.0)], marks: vec![mark] }).unwrap();
+    s.apply_changeset(c, None).unwrap();
+    let video: Vec<_> = s.project().tracks.iter().filter(|t| t.kind == TrackKind::Video).collect();
+    assert_eq!(video.len(), 2, "a track above the footage for the shot");
+    assert!(video[0].clips.is_empty() && video[0].name == "V2");
+    let slot = s.project().markers[0].clone();
+    assert_eq!(s.project().marker_times(&slot), vec![secs(1.0)]);
+    assert!(!s.project().filled(&slot));
+
+    // Filling it puts the shot's picture there, for the placeholder's length.
+    let c = s.open_changeset("Shots", "claude");
+    let none = s.propose(c, "Song", Intent::Fill { marker: slot.id, media: song, from: 0.0 });
+    assert!(none.is_err(), "sound alone can't fill a picture's place");
+    s.propose(c, "Library", Intent::Fill { marker: slot.id, media: library, from: 2.0 }).unwrap();
+    s.apply_changeset(c, None).unwrap();
+    let shot = &s.project().tracks[0].clips[0];
+    assert_eq!((shot.start, shot.source_in, shot.duration, shot.sound), (secs(1.0), secs(2.0), secs(3.0), false));
+    assert!(s.project().filled(&slot));
 }
