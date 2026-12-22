@@ -8,6 +8,8 @@ import { ACCENTS, THEMES, loadAccent, loadTheme, saveAccent, saveTheme, type Mod
 import { usePaceFromTakes, useProxiesPref, useScriptView, useVim, useWpm } from "./prefs";
 import { SpeechSettings, type Speech } from "./Speech";
 import { WpmInput } from "./ScriptPage";
+import { CliMark } from "./CliMark";
+import { CLIS, DEFAULT_MODEL, connectionName, useAgentConnections, type Cli, type Connection as Account } from "./agentConnections";
 
 export const SECTIONS = ["Appearance", "Script editor", "Playback", "Speech", "Agents"] as const;
 export type Section = (typeof SECTIONS)[number];
@@ -258,6 +260,7 @@ function Agents() {
       <p className="dim">
         The agent panel runs the agent apps already installed and signed in on this computer. Montague has no AI of its own.
       </p>
+      <Accounts />
       <h3>Connect another app</h3>
       <p className="dim">
         Agent apps that speak MCP can edit in Montague while it's open. Their changes arrive as proposals in the agent panel,
@@ -273,6 +276,106 @@ function Agents() {
       )}
     </>
   );
+}
+
+/// The accounts the agent panel can answer with: one for each installed CLI,
+/// and more for other subscriptions, each signed in under its own folder.
+function Accounts() {
+  const [failed, setFailed] = useState<string | null>(null);
+  const [listing] = useAgentConnections(setFailed);
+  const [adding, setAdding] = useState<Cli | null>(null);
+  const [label, setLabel] = useState("");
+  const [folder, setFolder] = useState("");
+  const save = (c: Omit<Account, "models">) =>
+    invoke("agent_connection_save", { connection: { ...c, models: [] } }).catch((e) => setFailed(String(e)));
+  const remove = (id: string) => invoke("agent_connection_remove", { id }).catch((e) => setFailed(String(e)));
+  const cli = CLIS.find((c) => c.cli === adding);
+  return (
+    <>
+      <h3>Accounts</h3>
+      {failed && <div className="warnbox">{failed}</div>}
+      <ul className="accounts">
+        {listing?.connections.map((c) => (
+          <li key={c.id}>
+            <CliMark cli={c.cli} />
+            <span className="account-name">
+              <input
+                type="text"
+                aria-label={`Name of ${connectionName(c)}`}
+                defaultValue={c.label}
+                onBlur={(e) => e.currentTarget.value.trim() !== c.label && save({ ...c, label: e.currentTarget.value })}
+                onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
+              />
+              <span className="meta mono">{c.folder ?? c.defaultFolder}</span>
+            </span>
+            {listing.selected === c.id && <span className="tag">Answering</span>}
+            {!c.installed && (
+              <span className="tag warn" title={`Install ${c.cliName} to use this account`}>
+                Not installed
+              </span>
+            )}
+            <button className="ghost" onClick={() => remove(c.id)} aria-label={`Remove ${connectionName(c)}`}>
+              Remove
+            </button>
+          </li>
+        ))}
+        {listing && listing.connections.length === 0 && (
+          <li className="meta">None of Claude Code, Codex or Antigravity is installed.</li>
+        )}
+      </ul>
+      {adding && cli ? (
+        <form
+          className="account-add"
+          onSubmit={(e) => {
+            e.preventDefault();
+            save({ id: "", cli: cli.cli, label: label || cli.name, folder: folder.trim() || null, model: DEFAULT_MODEL, effort: null }).then(() => {
+              setAdding(null);
+              setLabel("");
+              setFolder("");
+            });
+          }}
+        >
+          <label>
+            Name
+            <input type="text" autoFocus value={label} placeholder={`Work, Personal…`} onChange={(e) => setLabel(e.currentTarget.value)} />
+          </label>
+          <label>
+            Account folder
+            <input type="text" className="mono" value={folder} placeholder={cli.folder} onChange={(e) => setFolder(e.currentTarget.value)} />
+          </label>
+          <p className="help">
+            Where {cli.name} keeps this account. Sign in there first: {signIn(cli.cli)}
+          </p>
+          <div className="account-add-actions">
+            <button type="button" onClick={() => setAdding(null)}>
+              Cancel
+            </button>
+            <button className="primary" type="submit">
+              Add {cli.name} account
+            </button>
+          </div>
+        </form>
+      ) : (
+        <div className="account-new">
+          {CLIS.map((c) => (
+            <button key={c.cli} onClick={() => setAdding(c.cli)}>
+              <CliMark cli={c.cli} /> Add {c.name}
+            </button>
+          ))}
+        </div>
+      )}
+      <p className="help">The model and effort are chosen beside the agent panel's Send button.</p>
+    </>
+  );
+}
+
+function signIn(cli: Cli) {
+  const command = {
+    claude: "CLAUDE_CONFIG_DIR=<folder> claude",
+    codex: "CODEX_HOME=<folder> codex login",
+    antigravity: "agy --gemini-dir <folder>",
+  }[cli];
+  return <code className="mono">{command}</code>;
 }
 
 function Copyable({ label, text }: { label: string; text: string }) {

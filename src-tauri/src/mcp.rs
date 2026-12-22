@@ -511,6 +511,11 @@ fn shot_list(project: &Project, doc: &crate::project::ScriptDoc) -> Vec<serde_js
         .collect()
 }
 
+/// The names of Montague's tools, as agents see them.
+pub fn tool_names() -> Vec<String> {
+    Tools::tool_router().list_all().into_iter().map(|t| t.name.to_string()).collect()
+}
+
 /// The caller's open changeset, if any.
 fn open_changeset(session: &Session, caller: &Caller) -> Option<u64> {
     session.changesets().iter().rev().find(|c| c.author == caller.name).map(|c| c.id)

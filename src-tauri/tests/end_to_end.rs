@@ -26,6 +26,7 @@ use std::time::Instant;
 
 use common::{TestDesk, call, ffmpeg_available};
 use montague_lib::adapter::{self, AgentEvent};
+use montague_lib::connections::{Cli, Connection, DEFAULT_MODEL};
 use montague_lib::export::export;
 use montague_lib::index::loudness;
 use montague_lib::mcp::{self, Callers};
@@ -390,7 +391,16 @@ async fn claude_code_cuts_the_silences() {
         let url = format!("http://{addr}/mcp");
         std::fs::write(&config, adapter::mcp_config(&url, token).to_string()).unwrap();
         let events = tokio::task::spawn_blocking(move || {
-            let mut child = adapter::claude_command(&cli, "Cut the silences.", &config, None, &work).spawn().expect("start claude");
+            let connection = Connection {
+                id: "e2e".into(),
+                cli: Cli::Claude,
+                label: "Claude Code".into(),
+                folder: None,
+                model: DEFAULT_MODEL.into(),
+                effort: None,
+                models: Vec::new(),
+            };
+            let mut child = adapter::claude_command(&cli, &connection, "Cut the silences.", &config, None, &work).spawn().expect("start claude");
             let stdout = std::io::BufReader::new(child.stdout.take().unwrap());
             let mut events = Vec::new();
             for line in stdout.lines() {

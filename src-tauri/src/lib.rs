@@ -1,6 +1,8 @@
+pub mod acp;
 pub mod adapter;
 pub mod align;
 mod agents;
+pub mod connections;
 mod conversations;
 pub mod export;
 pub mod index;
@@ -63,6 +65,7 @@ pub fn run() {
             speech::setup(app.handle())?;
             workspace::setup(app.handle())?;
             recovery::setup(app.handle())?;
+            connections::setup(app.handle())?;
             agents::setup(app.handle())?;
             windows::setup(app.handle())?;
             Ok(())
@@ -104,6 +107,10 @@ pub fn run() {
             scripts::script_import,
             scripts::script_export,
             agents::agent_connection,
+            connections::agent_connections,
+            connections::agent_connection_save,
+            connections::agent_connection_remove,
+            connections::agent_choose,
             agents::changeset_apply,
             agents::changeset_reject,
             agents::agent_start,

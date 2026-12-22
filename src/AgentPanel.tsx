@@ -3,6 +3,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { Changeset } from "./project";
 import { Icon } from "./Icon";
+import { AgentPicker } from "./AgentPicker";
+import { useAgentConnections } from "./agentConnections";
 
 /// What an agent run reports (see `AgentEvent` in adapter.rs).
 type AgentEvent =
@@ -81,6 +83,7 @@ export function AgentPanel({
   onError,
   onDetach,
   onFold,
+  onSettings,
 }: {
   changesets: Changeset[];
   /// The open project's session; ticks belong to it.
@@ -92,7 +95,11 @@ export function AgentPanel({
   onDetach?: () => void;
   /// Folds the panel to the rail beside it; absent in a window of its own.
   onFold?: () => void;
+  /// Opens Settings › Agents; absent in a window of its own.
+  onSettings?: () => void;
 }) {
+  const [agents] = useAgentConnections((e) => onError(e));
+  const agent = agents?.connections.find((c) => c.id === agents.selected && c.installed);
   const [entries, setEntries] = useState<Entry[]>([]);
   const [conversations, setConversations] = useState<Conversation[]>([]);
   /// The conversation shown; the newest when none is chosen.
@@ -232,7 +239,7 @@ export function AgentPanel({
       <div className="agent-log" ref={logRef}>
         {entries.length === 0 && (
           <p className="meta agent-empty">
-            Ask Claude Code for an edit, like “cut the silences”. Its changes arrive below as a proposal you apply or
+            Ask {agent?.cliName ?? "an agent"} for an edit, like “cut the silences”. Its changes arrive below as a proposal you apply or
             reject.
           </p>
         )}
@@ -301,13 +308,16 @@ export function AgentPanel({
             }
           }}
         />
-        {running !== null ? (
-          <button onClick={() => invoke("agent_stop", { conversation: selected }).catch(onError)}>Stop</button>
-        ) : (
-          <button className="primary" onClick={send} disabled={!prompt.trim()}>
-            Send
-          </button>
-        )}
+        <div className="agent-input-bar">
+          <AgentPicker listing={agents} disabled={running !== null} onError={onError} onSettings={onSettings} />
+          {running !== null ? (
+            <button onClick={() => invoke("agent_stop", { conversation: selected }).catch(onError)}>Stop</button>
+          ) : (
+            <button className="primary" onClick={send} disabled={!prompt.trim() || !agent}>
+              Send
+            </button>
+          )}
+        </div>
       </div>
     </aside>
   );

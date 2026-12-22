@@ -13,7 +13,7 @@ const LOG_LIMIT: usize = 5000;
 const MAX_CONVERSATIONS: usize = 20;
 
 /// The author name the first conversation's changesets go under.
-pub const AGENT_NAME: &str = "Claude Code";
+pub const AGENT_NAME: &str = "Agent";
 
 /// An event from run `run` of a conversation, as the UI receives it.
 #[derive(Clone, Debug, Serialize)]
@@ -61,6 +61,8 @@ struct Conversation {
     author: String,
     /// The CLI's session id, to continue the conversation.
     resume: Option<String>,
+    /// The agent connection that session belongs to.
+    connection: Option<String>,
     events: Vec<RunEvent>,
     state: State,
     running: Option<u64>,
@@ -121,7 +123,7 @@ impl Conversations {
         let id = self.next_id;
         self.next_id += 1;
         let author = if id == 1 { AGENT_NAME.to_string() } else { format!("{AGENT_NAME} {id}") };
-        self.list.push(Conversation { id, title: String::new(), author, resume: None, events: Vec::new(), state: State::New, running: None });
+        self.list.push(Conversation { id, title: String::new(), author, resume: None, connection: None, events: Vec::new(), state: State::New, running: None });
         // Forget the oldest conversations that aren't working.
         while self.list.len() > MAX_CONVERSATIONS {
             match self.list.iter().position(|c| c.running.is_none() && c.id != id) {
@@ -157,8 +159,9 @@ impl Conversations {
     }
 
     /// Begins a run in conversation `id`: returns the run's id, the author
-    /// its proposals go under, and the session to continue.
-    pub fn begin(&mut self, id: u64, prompt: &str) -> Result<(u64, String, Option<String>), Refused> {
+    /// its proposals go under, and the session to continue: none when the
+    /// conversation moves to another connection, whose CLI can't open it.
+    pub fn begin(&mut self, id: u64, prompt: &str, connection: &str) -> Result<(u64, String, Option<String>), Refused> {
         let run = self.next_run;
         let c = self.get_mut(id)?;
         if c.running.is_some() {
@@ -166,6 +169,10 @@ impl Conversations {
         }
         if c.title.is_empty() {
             c.title = title_from(prompt, 48);
+        }
+        if c.connection.as_deref() != Some(connection) {
+            c.connection = Some(connection.to_string());
+            c.resume = None;
         }
         c.running = Some(run);
         c.state = State::Working;
@@ -233,14 +240,14 @@ mod tests {
         assert_eq!(c.summaries()[0].state, State::New);
         let second = c.create();
 
-        let (run_a, author_a, resume_a) = c.begin(first, "Cut the silences").unwrap();
-        let (run_b, author_b, _) = c.begin(second, "Add a title card at the start").unwrap();
+        let (run_a, author_a, resume_a) = c.begin(first, "Cut the silences", "c1").unwrap();
+        let (run_b, author_b, _) = c.begin(second, "Add a title card at the start", "c1").unwrap();
         assert_ne!(run_a, run_b);
         assert_eq!(author_a, AGENT_NAME);
         assert_ne!(author_a, author_b, "each conversation proposes into its own changeset");
         assert_eq!(resume_a, None);
         // One run at a time in each.
-        assert_eq!(c.begin(first, "again"), Err(Refused::StillWorking));
+        assert_eq!(c.begin(first, "again", "c1"), Err(Refused::StillWorking));
 
         c.record(first, run_a, AgentEvent::Started { session: "s-1".into(), model: None }).unwrap();
         let a = c.record(first, run_a, text("cutting")).unwrap();
@@ -257,18 +264,24 @@ mod tests {
 
         // The next run continues the first conversation's session, and its
         // title stays the first thing asked.
-        let (_, _, resume) = c.begin(first, "Now tighten the pauses").unwrap();
+        let (_, _, resume) = c.begin(first, "Now tighten the pauses", "c1").unwrap();
         assert_eq!(resume.as_deref(), Some("s-1"));
         assert_eq!(c.title(first), "Cut the silences");
+
+        // Another connection's CLI can't open that session: start afresh.
+        let running = c.summaries()[0].running.unwrap();
+        c.end(first, running, State::Done);
+        let (_, _, resume) = c.begin(first, "Try it with Codex", "c2").unwrap();
+        assert_eq!(resume, None);
     }
 
     #[test]
     fn a_late_end_or_event_from_an_old_run_changes_nothing() {
         let mut c = Conversations::default();
         let id = c.summaries()[0].id;
-        let (old, _, _) = c.begin(id, "one").unwrap();
+        let (old, _, _) = c.begin(id, "one", "c1").unwrap();
         c.end(id, old, State::Stopped);
-        let (new, _, _) = c.begin(id, "two").unwrap();
+        let (new, _, _) = c.begin(id, "two", "c1").unwrap();
         c.end(id, old, State::Done);
         assert_eq!(c.summaries()[0].running, Some(new), "the old run's end doesn't end the new one");
         assert_eq!(c.summaries()[0].state, State::Working);
@@ -278,7 +291,7 @@ mod tests {
     fn closing_keeps_working_conversations_and_always_leaves_one() {
         let mut c = Conversations::default();
         let id = c.summaries()[0].id;
-        let (run, _, _) = c.begin(id, "busy").unwrap();
+        let (run, _, _) = c.begin(id, "busy", "c1").unwrap();
         assert_eq!(c.close(id), Err(Refused::StillWorking));
         c.end(id, run, State::Done);
         c.close(id).unwrap();
@@ -293,7 +306,7 @@ mod tests {
     fn only_idle_conversations_are_forgotten_past_the_limit() {
         let mut c = Conversations::default();
         let busy = c.summaries()[0].id;
-        c.begin(busy, "keep me").unwrap();
+        c.begin(busy, "keep me", "c1").unwrap();
         for _ in 0..MAX_CONVERSATIONS + 5 {
             c.create();
         }

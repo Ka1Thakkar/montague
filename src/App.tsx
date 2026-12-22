@@ -849,6 +849,7 @@ function App() {
             onError={fail}
             onDetach={detachAgent}
             onFold={() => setAgentShown(false)}
+            onSettings={() => setSettings("Agents")}
           />
         </aside>
       </div>
