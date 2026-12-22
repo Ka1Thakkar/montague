@@ -82,6 +82,7 @@ pub fn run() {
             agents::agent_detached,
             preview::preview_play,
             preview::preview_shuttle,
+            preview::preview_set_speed,
             preview::preview_pause,
             preview::preview_seek,
             preview::preview_set_loop,

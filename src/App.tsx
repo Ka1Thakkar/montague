@@ -12,9 +12,10 @@ import { SHOW_PROPOSAL, sameMoment, useReview, type Focus } from "./review";
 import { AgentPanel } from "./AgentPanel";
 import { SpeechStatus, useSpeech } from "./Speech";
 import { Settings, type Section } from "./Settings";
-import { useProxiesPref } from "./prefs";
+import { SPEEDS, useProxiesPref, useSpeed } from "./prefs";
 import { nextShuttleRate } from "./shuttle";
 import { SafeAreas } from "./SafeAreas";
+import { Meters } from "./Meters";
 import { ScriptPage } from "./ScriptPage";
 import { editorUndo } from "./ScriptEditor";
 import { Icon } from "./Icon";
@@ -146,6 +147,7 @@ function App() {
   /// Proxy status by media file path, and whether the preview uses them.
   const [proxies, setProxies] = useState<Record<string, ProxyStatus>>({});
   const [useProxies, setUseProxies] = useProxiesPref();
+  const [speed, setSpeed] = useSpeed();
   /// The open Settings section, or null when Settings is closed.
   const [settings, setSettings] = useState<Section | null>(null);
   const [docks, setDocks] = useState<Docks>(loadDocks);
@@ -282,6 +284,10 @@ function App() {
   useEffect(() => {
     invoke("proxy_set_enabled", { enabled: useProxies }).catch(fail);
   }, [useProxies, fail]);
+
+  useEffect(() => {
+    invoke("preview_set_speed", { speed }).catch(fail);
+  }, [speed, fail]);
 
   // The backend only knows one number: mute is volume 0.
   useEffect(() => {
@@ -789,6 +795,7 @@ function App() {
           ) : (
             <>
               <div className="viewer">
+                <div className="viewer-picture">
                 {/* Transparent: the wgpu view below the webview shows through here. */}
                 <div className="preview-hole" ref={holeRef}>
                   {guides && playable && previewHost === "main" && project && (
@@ -809,6 +816,8 @@ function App() {
                       </p>
                     </div>
                   )}
+                </div>
+                <Meters />
                 </div>
                 <div className="transport">
                   <button className="ghost icon" onClick={() => step(-1)} disabled={!playable} aria-label="Back one frame" title="Back one frame (←)">
@@ -846,7 +855,16 @@ function App() {
                     />
                   )}
                   <span className="faint mono">/ {formatTime(shownDuration, fps)}</span>
-                  {position.playing && position.rate !== 1 && (
+                  <button
+                    className="ghost mono"
+                    onClick={() => setSpeed(SPEEDS[(SPEEDS.indexOf(speed) + 1) % SPEEDS.length])}
+                    aria-pressed={speed !== 1}
+                    aria-label={`Playback speed ${speed}×`}
+                    title="Playback speed: 1×, 1.5× or 2×, with voices at their own pitch. It doesn't change the export."
+                  >
+                    {speed}×
+                  </button>
+                  {position.playing && position.rate !== speed && (
                     <span className="mono speed" title="J and L change the speed; K stops">
                       {position.rate < 0 ? "◀" : "▶"} {Math.abs(position.rate)}×
                     </span>

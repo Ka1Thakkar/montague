@@ -19,15 +19,16 @@ use super::{FrameSlot, RenderMsg, VideoFrame};
 use crate::project::Project;
 
 pub enum PlayerCmd {
-    /// Plays this version of the project from now on, keeping the playhead
-    /// where it is (within the new length) and playing on if it was.
-    /// The project to play, from timeline time `at` when given; otherwise
+    /// The project to play from now on, playing on if it was: from timeline time `at` when given; otherwise
     /// from where the playhead is.
     SetProject { project: Arc<Project>, at: Option<f64> },
     Play,
     /// Plays at this speed: 2 is twice as fast, -1 backwards. Sound plays
-    /// only at normal speed. 1 is the same as [`PlayerCmd::Play`].
+    /// forwards up to [`MAX_SOUND_RATE`]. 1 is the same as
+    /// [`PlayerCmd::Play`].
     Shuttle(f64),
+    /// How fast [`PlayerCmd::Play`] plays.
+    SetSpeed(f64),
     Pause,
     Seek(f64),
     /// Loops playback over `[start, end)` timeline seconds, or stops looping.
@@ -48,6 +49,12 @@ struct Position {
 
 /// The fastest shuttle speed, either way.
 pub const MAX_RATE: f64 = 8.0;
+
+/// The fastest speed with sound: past this, speech can't be followed.
+pub const MAX_SOUND_RATE: f64 = 2.0;
+
+/// The meters hear about the sound's level this often while it plays.
+const LEVELS_INTERVAL: Duration = Duration::from_millis(33);
 
 #[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -82,6 +89,9 @@ struct Player<R: tauri::Runtime> {
     playing: bool,
     /// Playback speed while playing: 1 normally, negative backwards.
     rate: f64,
+    /// The speed Play plays at.
+    speed: f64,
+    last_levels_event: Instant,
     /// Wall-clock instant and media time that playback is anchored to, when
     /// there is no audio clock.
     anchor: (Instant, f64),
@@ -118,6 +128,12 @@ impl<R: tauri::Runtime> Player<R> {
         if report || self.last_position_event.elapsed() >= POSITION_INTERVAL {
             self.report_position();
         }
+        if self.playing && self.last_levels_event.elapsed() >= LEVELS_INTERVAL {
+            self.last_levels_event = Instant::now();
+            if let Some(peaks) = self.audio.take_peaks() {
+                let _ = self.app.emit("preview://levels", peaks);
+            }
+        }
     }
 
     fn report_position(&mut self) {
@@ -148,9 +164,41 @@ impl<R: tauri::Runtime> Player<R> {
 
     /// Stops playing, back at normal speed, and says so.
     fn stop(&mut self) {
+        let silent = !self.audible();
         self.playing = false;
         self.rate = 1.0;
         self.audio.set_playing(false);
+        if silent {
+            // The sound stayed where it was; bring it to the picture.
+            self.audio.seek(self.at());
+        }
+        self.report_position();
+    }
+
+    /// Whether sound plays at the current speed.
+    fn audible(&self) -> bool {
+        self.rate > 0.0 && self.rate <= MAX_SOUND_RATE
+    }
+
+    /// Plays from here at `rate`, whether or not it was playing.
+    fn play_at(&mut self, rate: f64) {
+        // The decoder carries on from the frame on screen, so a frame
+        // decoded ahead is only no use when the direction changes.
+        if rate < 0.0 || self.rate < 0.0 {
+            self.pending = None;
+        }
+        let t = self.at();
+        if self.playing {
+            self.audio.set_playing(false);
+            self.audio.seek(t);
+        }
+        self.playing = true;
+        self.rate = rate;
+        self.originals = None;
+        self.anchor = (Instant::now(), t);
+        if self.audible() {
+            self.audio.play_from(t, rate);
+        }
         self.report_position();
     }
 
@@ -186,46 +234,27 @@ impl<R: tauri::Runtime> Player<R> {
         match cmd {
             PlayerCmd::SetProject { project, at } => self.set_project(project, at),
             PlayerCmd::Shuttle(rate) if rate != 1.0 => {
-                let rate = rate.clamp(-MAX_RATE, MAX_RATE);
                 if self.video.is_some() && rate != 0.0 {
-                    // The decoder carries on from the frame on screen, so
-                    // only a frame decoded ahead for going forwards is
-                    // dropped when going backwards.
-                    if rate < 0.0 {
-                        self.pending = None;
-                    }
-                    self.playing = true;
-                    self.rate = rate;
-                    self.originals = None;
-                    self.audio.set_playing(false);
-                    self.anchor = (Instant::now(), self.at());
-                    self.report_position();
+                    self.play_at(rate.clamp(-MAX_RATE, MAX_RATE));
                 }
             }
             PlayerCmd::Play | PlayerCmd::Shuttle(_) => {
-                if self.playing && self.rate != 1.0 {
-                    // Back to normal speed, with the sound from here.
-                    if self.rate < 0.0 {
-                        self.pending = None;
-                    }
-                    self.rate = 1.0;
-                    let t = self.at();
-                    self.anchor = (Instant::now(), t);
-                    self.audio.seek(t);
-                    self.audio.play_from(t);
-                    self.report_position();
-                } else if self.video.is_some() && !self.playing {
-                    // Looping from outside the range starts at its start.
-                    if let Some((start, end)) = self.looping
-                        && self.shown.is_none_or(|t| t < start - 1e-6 || t >= end - 1e-6)
-                    {
-                        self.seek_to(start, false);
-                    }
-                    self.playing = true;
-                    self.originals = None;
-                    self.anchor = (Instant::now(), self.at());
-                    self.audio.play_from(self.at());
-                    self.report_position();
+                if self.video.is_none() || (self.playing && self.rate == self.speed) {
+                    return;
+                }
+                // Looping from outside the range starts at its start.
+                if !self.playing
+                    && let Some((start, end)) = self.looping
+                    && self.shown.is_none_or(|t| t < start - 1e-6 || t >= end - 1e-6)
+                {
+                    self.seek_to(start, false);
+                }
+                self.play_at(self.speed);
+            }
+            PlayerCmd::SetSpeed(speed) => {
+                let was = std::mem::replace(&mut self.speed, speed.clamp(0.25, MAX_SOUND_RATE));
+                if self.playing && self.rate == was && self.speed != was {
+                    self.play_at(self.speed);
                 }
             }
             PlayerCmd::Pause => {
@@ -283,8 +312,8 @@ impl<R: tauri::Runtime> Player<R> {
             self.seek_to(start, false);
             if let Some(shown) = self.shown {
                 self.anchor = (Instant::now(), shown);
-                if self.rate == 1.0 {
-                    self.audio.play_from(shown);
+                if self.audible() {
+                    self.audio.play_from(shown, self.rate);
                 }
             }
         }
@@ -304,8 +333,8 @@ impl<R: tauri::Runtime> Player<R> {
         if self.playing {
             let shown = self.shown.unwrap_or(t);
             self.anchor = (Instant::now(), shown);
-            if self.rate == 1.0 {
-                self.audio.play_from(shown);
+            if self.audible() {
+                self.audio.play_from(shown, self.rate);
             }
         }
     }
@@ -533,6 +562,8 @@ pub fn run(
         audio: Audio::start(volume),
         playing: false,
         rate: 1.0,
+        speed: 1.0,
+        last_levels_event: Instant::now(),
         anchor: (Instant::now(), 0.0),
         pending: None,
         shown: None,
@@ -565,6 +596,8 @@ mod tests {
             audio: Audio::disabled(),
             playing: false,
             rate: 1.0,
+            speed: 1.0,
+            last_levels_event: Instant::now(),
             anchor: (Instant::now(), 0.0),
             pending: None,
             shown: None,
@@ -872,6 +905,25 @@ mod tests {
         assert!(seen.windows(2).all(|w| w[1].0 >= w[0].0), "only forwards: {seen:?}");
         let &(end, playing, rate) = seen.last().unwrap();
         assert!(!playing && rate == 1.0 && end > 0.9, "stopped at the end: {seen:?}");
+    }
+
+    #[test]
+    fn play_uses_the_review_speed_and_follows_changes_to_it() {
+        let Some((mut player, seen)) = shuttle_player("speed") else { return };
+        let (_tx, rx) = mpsc::channel();
+        player.handle(PlayerCmd::SetSpeed(2.0), &rx);
+        assert!(!player.playing, "setting it doesn't start playback");
+        player.handle(PlayerCmd::Play, &rx);
+        assert_eq!((player.playing, player.rate), (true, 2.0));
+        player.handle(PlayerCmd::SetSpeed(1.5), &rx);
+        assert_eq!(player.rate, 1.5);
+        // A shuttle underway is left alone, and Play ends it.
+        player.handle(PlayerCmd::Shuttle(4.0), &rx);
+        player.handle(PlayerCmd::SetSpeed(1.0), &rx);
+        assert_eq!(player.rate, 4.0);
+        player.handle(PlayerCmd::Play, &rx);
+        assert_eq!(player.rate, 1.0);
+        assert!(seen.lock().unwrap().iter().all(|&(t, _, _)| t == 0.0));
     }
 
     #[test]

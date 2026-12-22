@@ -54,4 +54,8 @@ export const useWpm = () => usePref("montague.script.wpm", wpm, String);
 export const useScriptView = () => usePref("montague.script.view", view, (v) => v);
 /// Outline lengths from how fast the user speaks in their takes, once known.
 export const usePaceFromTakes = () => usePref("montague.script.paceFromTakes", onOff(true), showOnOff);
+/// How fast Play plays, for reviewing long cuts.
+export const SPEEDS = [1, 1.5, 2];
+const speed = (raw: string | null) => (SPEEDS.includes(Number(raw)) ? Number(raw) : 1);
+export const useSpeed = () => usePref("montague.speed", speed, String);
 export const useProxiesPref = () => usePref("montague.proxies", onOff(true), showOnOff);

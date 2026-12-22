@@ -2848,3 +2848,75 @@ table.sheet {
   justify-content: flex-end;
   gap: 6px;
 }
+
+/* Sound level meters beside the picture (see Meters.tsx) */
+.viewer-picture {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+
+.meters {
+  position: relative;
+  flex: none;
+  display: flex;
+  gap: 2px;
+  width: 42px;
+  padding: 8px 20px 8px 6px;
+  background: var(--panel);
+  border-left: 1px solid var(--line);
+}
+
+.meter {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.meter-clip {
+  height: 4px;
+  background: color-mix(in srgb, var(--text-dim) 22%, transparent);
+}
+
+.meter.clipped .meter-clip {
+  background: #e5484d;
+}
+
+.meter-track {
+  position: relative;
+  flex: 1;
+  background: color-mix(in srgb, var(--text-dim) 14%, transparent);
+}
+
+/* Green to -12 dB, amber to -6, red above. */
+.meter-bar {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(to top, #3f9e6b 80%, #d9a441 80% 90%, #e5484d 90%);
+  clip-path: inset(100% 0 0 0);
+}
+
+.meter-peak {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: var(--text);
+}
+
+.meter-scale {
+  position: absolute;
+  top: 14px;
+  bottom: 8px;
+  right: 2px;
+  width: 16px;
+  font: 8.5px var(--mono);
+  color: var(--text-dim);
+}
+
+.meter-scale span {
+  position: absolute;
+  right: 0;
+  transform: translateY(50%);
+}

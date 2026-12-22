@@ -21,6 +21,7 @@ use ffmpeg::software::resampling;
 use ffmpeg::{ChannelLayout, format::Sample, format::sample::Type};
 
 use super::decode::Error;
+use super::stretch::Stretch;
 
 /// Decoded audio kept queued ahead of the device.
 const QUEUE_SECS: f64 = 0.5;
@@ -343,6 +344,11 @@ pub struct Shared {
     /// The last frame written during playback carried signal, so running
     /// dry now is a cut that needs a release.
     sounding: bool,
+    /// Media seconds per second played: what is queued was sped up by this.
+    speed: f64,
+    /// The loudest sample played in each channel since last asked, before
+    /// the volume.
+    peaks: Vec<f32>,
     rate: f64,
     channels: usize,
 }
@@ -365,14 +371,17 @@ impl Shared {
             release_left: 0,
             release_len: ((RELEASE_SECS * f64::from(rate)) as usize).max(1),
             sounding: false,
+            speed: 1.0,
+            peaks: vec![0.0; channels],
             rate: f64::from(rate),
             channels,
         }
     }
 
-    /// Restarts at `t` with an empty queue.
-    fn reset(&mut self, t: f64, ended: bool) -> u64 {
+    /// Restarts at `t` with an empty queue, for sound at `speed`.
+    fn reset(&mut self, t: f64, speed: f64, ended: bool) -> u64 {
         self.release();
+        self.speed = speed;
         self.queue.clear();
         self.front = t;
         self.ended = ended;
@@ -391,7 +400,7 @@ impl Shared {
 
     /// Restarts at `t` and plays a short snippet from there while paused.
     fn scrub(&mut self, t: f64) -> u64 {
-        let generation = self.reset(t, false);
+        let generation = self.reset(t, 1.0, false);
         self.scrub_len = (SCRUB_SECS * self.rate) as usize;
         self.scrub_left = self.scrub_len;
         generation
@@ -437,8 +446,9 @@ impl Shared {
         for frame in out.chunks_exact_mut(ch) {
             if self.queue.len() >= ch {
                 self.gain = ramp(self.gain, volume, step);
-                for (o, s) in frame.iter_mut().zip(self.queue.drain(..ch)) {
+                for ((o, s), peak) in frame.iter_mut().zip(self.queue.drain(..ch)).zip(&mut self.peaks) {
                     *o = s * self.gain;
+                    *peak = peak.max(s.abs());
                 }
                 taken += 1;
                 self.sounding = true;
@@ -458,7 +468,7 @@ impl Shared {
         // the end of the track, where silence counts as playing on.
         let advanced = if self.ended { frames } else { taken };
         let time = self.front;
-        self.front += advanced as f64 / self.rate;
+        self.front += advanced as f64 / self.rate * self.speed;
         self.heard = Some(Heard { at: heard_at, time, until: self.front });
     }
 
@@ -494,8 +504,8 @@ impl Shared {
     pub fn clock(&self, now: Instant) -> f64 {
         match self.heard {
             None => self.front,
-            Some(h) if now >= h.at => (h.time + (now - h.at).as_secs_f64()).min(h.until),
-            Some(h) => h.time - (h.at - now).as_secs_f64(),
+            Some(h) if now >= h.at => (h.time + (now - h.at).as_secs_f64() * self.speed).min(h.until),
+            Some(h) => h.time - (h.at - now).as_secs_f64() * self.speed,
         }
     }
 
@@ -526,7 +536,8 @@ fn ramp(from: f32, to: f32, step: f32) -> f32 {
 
 enum FeedCmd {
     Load(Option<Box<dyn AudioSource>>, u64),
-    Seek(f64, u64),
+    /// Media time, speed and generation.
+    Seek(f64, f64, u64),
 }
 
 /// The player's handle on audio output. Inert when there is no device.
@@ -541,12 +552,14 @@ pub struct Audio {
     /// The queue was moved by a scrub since playback last stopped, so it no
     /// longer starts at the frame on screen.
     scrubbed: bool,
+    /// The speed sound is queued at.
+    speed: f64,
 }
 
 impl Audio {
     /// No device: video runs on the wall clock.
     pub fn disabled() -> Self {
-        Self { shared: None, feed: None, format: None, active: false, failed: Arc::default(), scrubbed: false }
+        Self { shared: None, feed: None, format: None, active: false, failed: Arc::default(), scrubbed: false, speed: 1.0 }
     }
 
     /// Opens the default output device and starts the feeder thread. Falls
@@ -571,6 +584,7 @@ impl Audio {
                 active: false,
                 failed,
                 scrubbed: false,
+                speed: 1.0,
             },
             Ok(Err(e)) => {
                 eprintln!("[audio] no output, playing silently: {e}");
@@ -598,7 +612,7 @@ impl Audio {
 
     fn reset(&self, t: f64, ended: bool) -> Option<u64> {
         let shared = self.shared.as_ref()?;
-        Some(shared.lock().unwrap().reset(t, ended))
+        Some(shared.lock().unwrap().reset(t, self.speed, ended))
     }
 
     /// Switches to new audio (or none), positioned at `t`.
@@ -607,7 +621,7 @@ impl Audio {
         if let (Some(generation), Some(feed)) = (self.reset(t, !self.active), &self.feed) {
             let _ = feed.send(FeedCmd::Load(decoder, generation));
             if self.active {
-                let _ = feed.send(FeedCmd::Seek(t, generation));
+                let _ = feed.send(FeedCmd::Seek(t, self.speed, generation));
             }
         }
     }
@@ -618,7 +632,7 @@ impl Audio {
         }
         self.scrubbed = false;
         if let (Some(generation), Some(feed)) = (self.reset(t, false), &self.feed) {
-            let _ = feed.send(FeedCmd::Seek(t, generation));
+            let _ = feed.send(FeedCmd::Seek(t, self.speed, generation));
         }
     }
 
@@ -630,15 +644,19 @@ impl Audio {
         let Some(shared) = &self.shared else { return };
         let generation = shared.lock().unwrap().scrub(t);
         self.scrubbed = true;
+        self.speed = 1.0;
         if let Some(feed) = &self.feed {
-            let _ = feed.send(FeedCmd::Seek(t, generation));
+            let _ = feed.send(FeedCmd::Seek(t, self.speed, generation));
         }
     }
 
-    /// Starts playing from the frame at `t` on screen.
-    pub fn play_from(&mut self, t: f64) {
-        // A scrub snippet consumed audio past `t`: start again from `t`.
-        if self.scrubbed {
+    /// Starts playing from the frame at `t` on screen, at `speed` with the
+    /// pitch kept.
+    pub fn play_from(&mut self, t: f64, speed: f64) {
+        // A scrub snippet consumed audio past `t`, and sound queued at
+        // another speed is no use: start again from `t`.
+        if self.scrubbed || self.speed != speed {
+            self.speed = speed;
             self.seek(t);
         }
         self.set_playing(true);
@@ -648,6 +666,19 @@ impl Audio {
         if let Some(shared) = &self.shared {
             shared.lock().unwrap().set_playing(playing);
         }
+    }
+
+    /// The loudest left and right samples played since last asked, 1 being
+    /// full scale; `None` when no sound can play.
+    pub fn take_peaks(&self) -> Option<[f32; 2]> {
+        if !self.active {
+            return None;
+        }
+        let mut shared = self.shared.as_ref()?.lock().unwrap();
+        let left = shared.peaks[0];
+        let right = shared.peaks.get(1).copied().unwrap_or(left);
+        shared.peaks.fill(0.0);
+        Some([left, right])
     }
 
     /// The playback clock while audio is playing, else `None`.
@@ -693,10 +724,10 @@ fn feeder(ready: mpsc::SyncSender<Ready>, rx: Receiver<FeedCmd>, failed: Arc<Ato
         stream.play().map_err(|e| e.to_string())?;
         Ok::<_, String>((stream, shared, config.sample_rate, config.channels))
     })();
-    let (stream, shared) = match opened {
+    let (stream, shared, rate, channels) = match opened {
         Ok((stream, shared, rate, channels)) => {
             let _ = ready.send(Ok((shared.clone(), rate, channels)));
-            (stream, shared)
+            (stream, shared, rate, channels)
         }
         Err(e) => {
             let _ = ready.send(Err(e));
@@ -707,6 +738,9 @@ fn feeder(ready: mpsc::SyncSender<Ready>, rx: Receiver<FeedCmd>, failed: Arc<Ato
     let mut decoder: Option<Box<dyn AudioSource>> = None;
     let mut generation = 0;
     let mut chunk = Vec::new();
+    // Away from normal speed: what changes it, and what it made.
+    let mut stretch: Option<Stretch> = None;
+    let mut stretched = Vec::new();
     loop {
         let wanted = {
             let s = shared.lock().unwrap();
@@ -727,8 +761,9 @@ fn feeder(ready: mpsc::SyncSender<Ready>, rx: Receiver<FeedCmd>, failed: Arc<Ato
                 generation = g;
                 continue;
             }
-            Some(FeedCmd::Seek(t, g)) => {
+            Some(FeedCmd::Seek(t, speed, g)) => {
                 generation = g;
+                stretch = (speed != 1.0).then(|| Stretch::new(speed, rate, channels));
                 if let Some(d) = decoder.as_mut()
                     && let Err(e) = d.seek(t)
                 {
@@ -746,6 +781,14 @@ fn feeder(ready: mpsc::SyncSender<Ready>, rx: Receiver<FeedCmd>, failed: Arc<Ato
             eprintln!("[audio] decode failed: {e}");
             false
         });
+        if let Some(stretch) = stretch.as_mut() {
+            stretched.clear();
+            stretch.push(&chunk, &mut stretched);
+            if !more {
+                stretch.finish(&mut stretched);
+            }
+            std::mem::swap(&mut chunk, &mut stretched);
+        }
         let mut s = shared.lock().unwrap();
         if s.generation == generation {
             s.push(&chunk);
@@ -770,7 +813,7 @@ mod tests {
 
     fn shared() -> Shared {
         let mut s = Shared::new(1000, 2);
-        s.reset(5.0, false);
+        s.reset(5.0, 1.0, false);
         s.set_playing(true);
         s
     }
@@ -787,6 +830,29 @@ mod tests {
         assert!((s.clock(t0 + Duration::from_millis(50)) - 5.05).abs() < 1e-9);
         // Never ahead of what has been delivered.
         assert!((s.clock(t0 + Duration::from_secs(1)) - 5.1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn at_twice_the_speed_the_clock_covers_twice_the_time() {
+        let mut s = Shared::new(1000, 2);
+        s.reset(5.0, 2.0, false);
+        s.set_playing(true);
+        s.push(&[0.5; 2 * 300]);
+        let t0 = Instant::now();
+        s.fill(&mut [0.0; 2 * 100], t0, 1.0);
+        assert!((s.clock(t0 + Duration::from_millis(50)) - 5.1).abs() < 1e-9);
+        assert!((s.clock(t0 + Duration::from_secs(1)) - 5.2).abs() < 1e-9);
+        // A scrub is always heard at normal speed.
+        s.scrub(1.0);
+        assert_eq!(s.speed, 1.0);
+    }
+
+    #[test]
+    fn peaks_are_of_the_sound_before_the_volume() {
+        let mut s = shared();
+        s.push(&[0.25, -0.75].repeat(100));
+        s.fill(&mut [0.0; 2 * 100], Instant::now(), 0.0);
+        assert_eq!(s.peaks, [0.25, 0.75]);
     }
 
     #[test]
@@ -907,7 +973,7 @@ mod tests {
         let mut s = shared();
         s.push(&[0.5; 20]);
         let g = s.generation;
-        assert_eq!(s.reset(1.0, false), g + 1);
+        assert_eq!(s.reset(1.0, 1.0, false), g + 1);
         assert!(s.queue.is_empty());
         assert!((s.clock(Instant::now()) - 1.0).abs() < 1e-9);
     }

@@ -17,6 +17,7 @@ pub mod timeline_audio;
 pub mod timeline_video;
 mod player;
 pub mod renderer;
+mod stretch;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
@@ -379,6 +380,15 @@ pub fn preview_set_rect(
 #[tauri::command]
 pub fn preview_play(preview: State<'_, Preview>) -> Result<(), String> {
     preview.player(PlayerCmd::Play)
+}
+
+/// How fast Play plays from now on: 1 normally, 1.5 or 2 for reviewing.
+#[tauri::command]
+pub fn preview_set_speed(preview: State<'_, Preview>, speed: f64) -> Result<(), String> {
+    if !speed.is_finite() || speed <= 0.0 {
+        return Err("the speed must be a number above 0".into());
+    }
+    preview.send(PlayerCmd::SetSpeed(speed))
 }
 
 /// Plays at `rate` times normal speed, negative backwards (J/K/L).
