@@ -4,6 +4,7 @@
 //! Independent of Tauri and FFmpeg (imports arrive already probed), so it is
 //! tested headless.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -12,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::changeset::{Changeset, Intent, Proposal, intent_ops};
 use super::edit;
-use super::model::{Clip, ClipId, EditError, History, MediaId, Op, Project, ScriptDoc, ScriptId, Settings, TrackId, TrackKind, Transaction};
+use super::model::{Clip, ClipId, EditError, History, Level, MediaId, Op, Project, ScriptDoc, ScriptId, Settings, Track, TrackId, TrackKind, Transaction};
 use super::store::{self, StoreError};
 use super::time::{Rate, Time};
 
@@ -34,7 +35,7 @@ pub struct Probe {
 
 /// An edit from the UI. Times are timeline seconds and snap to frames.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Edit {
     /// Splits `clips` at `at`, or when none are given, every clip on every
     /// track under `at`, so the tracks stay cut together.
@@ -60,6 +61,46 @@ pub enum Edit {
         #[serde(default)]
         at: Option<f64>,
     },
+    /// Sets how loud clips are: decibels, and fades in seconds. What is left
+    /// out stays as it is.
+    SetLevel {
+        clips: Vec<ClipId>,
+        #[serde(default)]
+        gain: Option<f64>,
+        #[serde(default)]
+        fade_in: Option<f64>,
+        #[serde(default)]
+        fade_out: Option<f64>,
+    },
+    /// Puts copies of clips at timeline time `at`, spaced as they were. They
+    /// replace what is there, or with `insert`, everything from there on
+    /// moves along to make room.
+    Paste { clips: Vec<Copied>, at: f64, insert: bool },
+    /// Adds an empty track: video above the others, audio below.
+    AddTrack { track: TrackKind },
+    /// Removes a track and what is on it.
+    RemoveTrack { track: TrackId },
+    /// Renames a track, or turns its switches on or off.
+    SetTrack {
+        track: TrackId,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        muted: Option<bool>,
+        #[serde(default)]
+        hidden: Option<bool>,
+        #[serde(default)]
+        locked: Option<bool>,
+    },
+}
+
+/// A clip as copied, and the track it was on. It is pasted there, or on the
+/// first track of the same kind when that one is gone.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Copied {
+    pub track: TrackId,
+    pub kind: TrackKind,
+    pub clip: Clip,
 }
 
 #[derive(Debug)]
@@ -69,6 +110,8 @@ pub enum SessionError {
     /// The edit makes sense but has nothing to act on.
     Nothing(&'static str),
     UnknownChangeset(u64),
+    /// It would change something on this track, which is locked.
+    Locked(String),
     /// A proposal no longer fits the project, so nothing was applied.
     Conflict { label: String, error: Box<SessionError> },
 }
@@ -79,6 +122,7 @@ impl std::fmt::Display for SessionError {
             SessionError::Edit(e) => e.fmt(f),
             SessionError::Store(e) => e.fmt(f),
             SessionError::Nothing(why) => f.write_str(why),
+            SessionError::Locked(track) => write!(f, "{track} is locked"),
             SessionError::UnknownChangeset(id) => write!(f, "no changeset {id}"),
             SessionError::Conflict { label, error } => write!(f, "\"{label}\" no longer fits the project: {error}"),
         }
@@ -154,10 +198,10 @@ impl Draft {
         Ok(id)
     }
 
-    /// The first track of `kind`, added (video at the top, audio at the
+    /// The first unlocked track of `kind`, added (video at the top, audio at the
     /// bottom) when there is none.
     fn first_track(&mut self, kind: TrackKind) -> Result<TrackId, EditError> {
-        if let Some(t) = self.project.tracks.iter().find(|t| t.kind == kind) {
+        if let Some(t) = self.project.tracks.iter().find(|t| t.kind == kind && !t.locked) {
             return Ok(t.id);
         }
         let index = if kind == TrackKind::Video { 0 } else { self.project.tracks.len() };
@@ -585,9 +629,27 @@ impl Session {
     }
 }
 
+/// Refuses `ops` when they would change what is on a locked track.
+pub(super) fn respect_locks(project: &Project, ops: Vec<Op>) -> Result<Vec<Op>, SessionError> {
+    let locked = |t: &Track| t.locked.then(|| t.name.clone());
+    let on = |id: &TrackId| project.track(*id).and_then(locked);
+    let holding = |id: &ClipId| project.clip(*id).and_then(|(t, _)| locked(t));
+    let stopped = ops.iter().find_map(|op| match op {
+        Op::AddClip { track, .. } => on(track),
+        Op::SetClip { track, clip } => on(track).or_else(|| holding(&clip.id)),
+        Op::RemoveClip { id } => holding(id),
+        Op::RemoveTrack { id } => on(id),
+        _ => None,
+    });
+    match stopped {
+        Some(track) => Err(SessionError::Locked(track)),
+        None => Ok(ops),
+    }
+}
+
 /// The ops for `edit` on `project`, and its undo label.
 pub(super) fn edit_ops(project: &Project, edit: &Edit) -> Result<(&'static str, Vec<Op>), SessionError> {
-    Ok(match edit {
+    let (label, ops) = match edit {
         Edit::Split { at, clips } => ("Split", split(project, *at, clips)?),
         Edit::Delete { clips, ripple: false } => ("Delete", delete(project, clips)?),
         Edit::Delete { clips, ripple: true } => ("Ripple Delete", ripple_delete(project, clips)?),
@@ -595,14 +657,111 @@ pub(super) fn edit_ops(project: &Project, edit: &Edit) -> Result<(&'static str, 
         Edit::Trim { clip, edge, to } => ("Trim", trim(project, *clip, *edge, *to)?),
         Edit::Move { clips, by, track } => ("Move", move_clips(project, clips, *by, *track)?),
         Edit::Restore { media, from, to, at } => ("Restore Cut", restore(project, *media, *from, *to, *at)?),
-    })
+        Edit::SetLevel { clips, gain, fade_in, fade_out } => ("Volume", set_level(project, clips, *gain, *fade_in, *fade_out)?),
+        Edit::Paste { clips, at, insert } => (if *insert { "Insert" } else { "Paste" }, paste(project, clips, *at, *insert)?),
+        Edit::AddTrack { track } => {
+            let index = if *track == TrackKind::Video { 0 } else { project.tracks.len() };
+            ("Add Track", vec![edit::add_track(project, *track, next_track_name(project, *track), index)])
+        }
+        Edit::RemoveTrack { track } => ("Delete Track", remove_track(project, *track)?),
+        Edit::SetTrack { track, name, muted, hidden, locked } => {
+            let t = project.track(*track).ok_or(EditError::UnknownTrack(*track))?;
+            let name = name.as_deref().map(str::trim).filter(|n| !n.is_empty()).unwrap_or(&t.name).to_string();
+            let (muted, hidden, locked) = (muted.unwrap_or(t.muted), hidden.unwrap_or(t.hidden), locked.unwrap_or(t.locked));
+            let same = (&name, muted, hidden, locked) == (&t.name, t.muted, t.hidden, t.locked);
+            let op = Op::SetTrack { id: t.id, name, muted, hidden, locked };
+            ("Change Track", if same { Vec::new() } else { vec![op] })
+        }
+    };
+    Ok((label, respect_locks(project, ops)?))
+}
+
+fn set_level(project: &Project, clips: &[ClipId], gain: Option<f64>, fade_in: Option<f64>, fade_out: Option<f64>) -> Result<Vec<Op>, SessionError> {
+    if [gain, fade_in, fade_out].iter().flatten().any(|v| !v.is_finite()) {
+        return Err(SessionError::Nothing("volume and fades must be numbers"));
+    }
+    let mut ops: Vec<Op> = Vec::new();
+    let mut heard = false;
+    let mut ids = clips.to_vec();
+    ids.sort();
+    ids.dedup();
+    for id in ids {
+        let Some((track, c)) = project.clip(id) else { continue };
+        let has_audio = project.media.get(&c.media).is_some_and(|m| m.has_audio);
+        if !c.sound || !has_audio {
+            continue;
+        }
+        let fade = |secs: Option<f64>, now: Time| secs.map_or(now, |s| Time::from_secs_f64(s.max(0.0)).min(c.duration));
+        let level = Level {
+            gain: gain.map_or(c.level.gain, |g| g.clamp(Level::SILENT, Level::LOUDEST)),
+            fade_in: fade(fade_in, c.level.fade_in),
+            fade_out: fade(fade_out, c.level.fade_out),
+        };
+        heard = true;
+        if level != c.level {
+            ops.push(Op::SetClip { track: track.id, clip: Clip { level, ..c.clone() } });
+        }
+    }
+    if !heard {
+        return Err(SessionError::Nothing("no selected clip has sound"));
+    }
+    Ok(ops)
+}
+
+fn paste(project: &Project, clips: &[Copied], at: f64, insert: bool) -> Result<Vec<Op>, SessionError> {
+    let Some(first) = clips.iter().map(|c| c.clip.start).min() else { return Err(SessionError::Nothing("nothing copied to paste")) };
+    let last = clips.iter().map(|c| c.clip.end()).max().unwrap_or(first);
+    let at = snap(at, project.settings.rate);
+    let mut draft = Draft::new(project);
+    if insert {
+        let ops = edit::make_room(&draft.project, at, last - first);
+        draft.apply(ops)?;
+    }
+    // Where each track's clips go: two tracks never land on one, where the
+    // second would replace the first.
+    let mut onto: HashMap<TrackId, TrackId> = HashMap::new();
+    for c in clips {
+        if draft.project.track(c.track).is_some_and(|t| t.kind == c.kind) {
+            onto.insert(c.track, c.track);
+        }
+    }
+    for copied in clips {
+        let track = match onto.get(&copied.track) {
+            Some(&t) => t,
+            None => {
+                let free = draft.project.tracks.iter().find(|t| t.kind == copied.kind && !t.locked && !onto.values().any(|&o| o == t.id));
+                let t = match free {
+                    Some(t) => t.id,
+                    None => {
+                        let index = if copied.kind == TrackKind::Video { 0 } else { draft.project.tracks.len() };
+                        let name = next_track_name(&draft.project, copied.kind);
+                        draft.add_track(copied.kind, name, index)?
+                    }
+                };
+                onto.insert(copied.track, t);
+                t
+            }
+        };
+        let clip = Clip { id: ClipId(draft.project.new_id()), start: at + (copied.clip.start - first), ..copied.clip.clone() };
+        let ops = edit::overwrite(&draft.project, track, clip)?;
+        draft.apply(ops)?;
+    }
+    Ok(draft.ops)
+}
+
+fn remove_track(project: &Project, track: TrackId) -> Result<Vec<Op>, SessionError> {
+    let kind = project.track(track).ok_or(EditError::UnknownTrack(track))?.kind;
+    if project.tracks.iter().filter(|t| t.kind == kind).count() < 2 {
+        return Err(SessionError::Nothing("that's the only track of its kind"));
+    }
+    Ok(vec![Op::RemoveTrack { id: track }])
 }
 
 fn split(project: &Project, at: f64, clips: &[ClipId]) -> Result<Vec<Op>, SessionError> {
     let at = snap(at, project.settings.rate);
     let inside = |c: &Clip| c.start < at && at < c.end();
     let mut targets: Vec<ClipId> = if clips.is_empty() {
-        project.tracks.iter().flat_map(|t| t.clips.iter().filter(|c| inside(c)).map(|c| c.id)).collect()
+        project.tracks.iter().filter(|t| !t.locked).flat_map(|t| t.clips.iter().filter(|c| inside(c)).map(|c| c.id)).collect()
     } else {
         clips.iter().copied().filter(|&id| project.clip(id).is_some_and(|(_, c)| inside(c))).collect()
     };
@@ -673,6 +832,10 @@ fn delete(project: &Project, clips: &[ClipId]) -> Result<Vec<Op>, SessionError> 
 }
 
 fn ripple_delete(project: &Project, clips: &[ClipId]) -> Result<Vec<Op>, SessionError> {
+    // The tracks that aren't locked would close up around it otherwise.
+    if let Some((track, _)) = clips.iter().filter_map(|&id| project.clip(id)).find(|(t, _)| t.locked) {
+        return Err(SessionError::Locked(track.name.clone()));
+    }
     let mut ranges: Vec<(Time, Time)> =
         clips.iter().filter_map(|&id| project.clip(id)).map(|(_, c)| (c.start, c.end())).collect();
     if ranges.is_empty() {
@@ -706,7 +869,7 @@ fn detach_sound(project: &Project, clips: &[ClipId]) -> Result<Vec<Op>, SessionE
         }
         let (start, end) = (clip.start, clip.end());
         let free = draft.project.tracks.iter().find(|t| {
-            t.kind == TrackKind::Audio && t.clips.iter().all(|c| c.end() <= start || c.start >= end)
+            t.kind == TrackKind::Audio && !t.locked && t.clips.iter().all(|c| c.end() <= start || c.start >= end)
         });
         let target = match free {
             Some(t) => t.id,

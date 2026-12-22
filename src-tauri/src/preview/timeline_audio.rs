@@ -57,7 +57,8 @@ impl TimelineAudio {
     /// starts at output sample `block`.
     fn mix_clip(&mut self, clip: &Clip, from: i64, to: i64, block: i64, mix: &mut [f32]) -> Result<(), Error> {
         let ch = usize::from(self.channels);
-        let clip_start = self.samples(clip.start);
+        let (clip_start, clip_end) = (self.samples(clip.start), self.samples(clip.end()));
+        let (fade_in, fade_out) = (self.samples(clip.level.fade_in), self.samples(clip.level.fade_out));
         let need = self.samples(clip.source_in) + (from - clip_start);
         if !self.voices.contains_key(&clip.id) {
             // A clip continuing the same media where another just left off
@@ -113,8 +114,16 @@ impl TimelineAudio {
         }
         let available = (voice.buffer.len() / ch).min(frames);
         let offset = (from - block) as usize * ch;
-        for (m, s) in mix[offset..offset + available * ch].iter_mut().zip(voice.buffer.drain(..available * ch)) {
-            *m += s;
+        let played = mix[offset..offset + available * ch].chunks_exact_mut(ch);
+        let (gain, length) = (clip.level.factor(), clip_end - clip_start);
+        for (i, frame) in played.enumerate() {
+            // How far into its fades the clip is, counting from either end.
+            let at = from - clip_start + i as i64;
+            let fade = ramp(at, fade_in).min(ramp(length - at, fade_out));
+            let k = (gain * fade) as f32;
+            for (m, s) in frame.iter_mut().zip(voice.buffer.drain(..ch)) {
+                *m += s * k;
+            }
         }
         voice.next += frames as i64;
         // Past the end of the media's audio: the rest is silence.
@@ -122,6 +131,11 @@ impl TimelineAudio {
         voice.buffer.drain(..extra.min(voice.buffer.len()));
         Ok(())
     }
+}
+
+/// How loud a fade `len` samples long is `at` samples into it.
+fn ramp(at: i64, len: i64) -> f64 {
+    if at >= len { 1.0 } else { at as f64 / len as f64 }
 }
 
 impl AudioSource for TimelineAudio {
@@ -146,7 +160,7 @@ impl AudioSource for TimelineAudio {
         let mut mix = vec![0.0; (block_end - block) as usize * ch];
 
         let project = self.project.clone();
-        for track in &project.tracks {
+        for track in project.tracks.iter().filter(|t| !t.muted) {
             let first = track.clips.partition_point(|c| self.samples(c.end()) <= block);
             for clip in &track.clips[first..] {
                 let (cs, ce) = (self.samples(clip.start), self.samples(clip.end()));

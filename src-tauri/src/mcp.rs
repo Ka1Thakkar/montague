@@ -444,6 +444,31 @@ pub struct MoveClips {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SetVolume {
+    clips: Vec<u64>,
+    /// Decibels: 0 is as recorded, -60 is silent, 24 is the loudest. Left as
+    /// it is when not given.
+    volume: Option<f64>,
+    /// Seconds to fade in over at the clip's start; 0 for none.
+    fade_in: Option<f64>,
+    /// Seconds to fade out over at the clip's end; 0 for none.
+    fade_out: Option<f64>,
+    label: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SetTrack {
+    track: u64,
+    name: Option<String>,
+    /// Silences the track.
+    muted: Option<bool>,
+    /// Hides a video track's picture.
+    hidden: Option<bool>,
+    label: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct NameChangeset {
     /// What the changes are for, e.g. "Tighten the intro".
     title: String,
@@ -631,6 +656,9 @@ fn describe(project: &Project) -> serde_json::Value {
             "id": t.id.0,
             "kind": match t.kind { TrackKind::Video => "video", TrackKind::Audio => "audio" },
             "name": t.name,
+            "muted": t.muted,
+            "hidden": t.hidden,
+            "locked": t.locked,
             "clips": t.clips.iter().map(|c| json!({
                 "id": c.id.0,
                 "media": c.media.0,
@@ -638,6 +666,10 @@ fn describe(project: &Project) -> serde_json::Value {
                 "end": secs(c.end()),
                 "sourceIn": secs(c.source_in),
                 "sourceOut": secs(c.source_in + c.duration),
+                "sound": c.sound,
+                "volume": c.level.gain,
+                "fadeIn": secs(c.level.fade_in),
+                "fadeOut": secs(c.level.fade_out),
             })).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
     })
@@ -1333,6 +1365,18 @@ impl Tools {
     fn move_clips(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<MoveClips>) -> Result<CallToolResult, ErrorData> {
         let clips = p.clips.into_iter().map(ClipId).collect();
         self.propose_edit(&context, p.label, "Move", Edit::Move { clips, by: p.by, track: p.track.map(TrackId) })
+    }
+
+    #[tool(description = "Propose changing how loud clips are: their volume in decibels, and fades at their ends, such as music brought down under speech or faded out at the end.")]
+    fn set_volume(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<SetVolume>) -> Result<CallToolResult, ErrorData> {
+        let clips = p.clips.into_iter().map(ClipId).collect();
+        self.propose_edit(&context, p.label, "Change volume", Edit::SetLevel { clips, gain: p.volume, fade_in: p.fade_in, fade_out: p.fade_out })
+    }
+
+    #[tool(description = "Propose renaming a track, muting its sound or hiding its picture. Only the user locks and unlocks tracks; what is on a locked track can't be changed.")]
+    fn set_track(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<SetTrack>) -> Result<CallToolResult, ErrorData> {
+        let edit = Edit::SetTrack { track: TrackId(p.track), name: p.name, muted: p.muted, hidden: p.hidden, locked: None };
+        self.propose_edit(&context, p.label, "Change a track", edit)
     }
 
     #[tool(description = "Give your open changeset a title the user will see, e.g. \"Cut the silences\".")]

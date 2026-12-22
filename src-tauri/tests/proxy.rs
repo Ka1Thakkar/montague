@@ -174,6 +174,7 @@ fn the_timeline_shows_the_proxy_with_the_original_timing() {
         source_in: Time::from_secs_f64(1.0),
         duration: Time::from_secs_f64(0.5),
         sound: false,
+        level: Default::default(),
     };
     p.apply(Op::AddClip { track, clip }).unwrap();
     let project = Arc::new(p);

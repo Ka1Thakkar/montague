@@ -13,7 +13,7 @@ use super::edit;
 use std::collections::HashMap;
 
 use super::model::{Clip, ClipId, CueEntry, CueRef, EditError, Marker, MarkerId, MediaId, Op, Project, TrackKind};
-use super::session::{Edit, SessionError, edit_ops, snap};
+use super::session::{Edit, SessionError, edit_ops, respect_locks, snap};
 use super::time::Time;
 
 /// What a proposal does.
@@ -165,7 +165,7 @@ pub(super) fn intent_ops(project: &Project, intent: &Intent, made: &[u64]) -> Re
         Intent::SetCues { cues } => set_cues(project, cues)?,
         Intent::Fill { marker, media, from } => fill(project, *marker, *media, *from)?,
     };
-    Ok(keep_ids(ops, made))
+    Ok(keep_ids(respect_locks(project, ops)?, made))
 }
 
 fn named_clips(edit: &Edit) -> Vec<ClipId> {
@@ -174,7 +174,8 @@ fn named_clips(edit: &Edit) -> Vec<ClipId> {
             clips.clone()
         }
         Edit::Trim { clip, .. } => vec![*clip],
-        Edit::Restore { .. } => Vec::new(),
+        Edit::SetLevel { clips, .. } => clips.clone(),
+        Edit::Restore { .. } | Edit::Paste { .. } | Edit::AddTrack { .. } | Edit::RemoveTrack { .. } | Edit::SetTrack { .. } => Vec::new(),
     }
 }
 
@@ -224,7 +225,7 @@ fn fill(project: &Project, marker: MarkerId, media: MediaId, from: f64) -> Resul
     if duration <= Time::ZERO {
         return Err(SessionError::Nothing("the file ends before then"));
     }
-    let clip = Clip { id: ClipId(project.new_id()), media, start: at, source_in, duration, sound: false };
+    let clip = Clip { id: ClipId(project.new_id()), media, start: at, source_in, duration, sound: false, level: Default::default() };
     Ok(vec![Op::AddClip { track: video[0].id, clip }])
 }
 
@@ -263,7 +264,7 @@ fn place(project: &Project, media: MediaId, ranges: &[(f64, f64)], marks: &[Mark
                 Op::SetClip { track, clip: Clip { duration: to - c.source_in, ..c } }
             }
             _ => {
-                let clip = Clip { id: ClipId(scratch.new_id()), media, start: at, source_in: from, duration: to - from, sound: true };
+                let clip = Clip { id: ClipId(scratch.new_id()), media, start: at, source_in: from, duration: to - from, sound: true, level: Default::default() };
                 at += to - from;
                 Op::AddClip { track, clip }
             }

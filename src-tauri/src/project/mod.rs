@@ -11,5 +11,5 @@ pub mod session;
 pub mod store;
 pub mod time;
 
-pub use model::{Clip, ClipId, CueClass, CueEntry, CueKey, CueKind, CueRef, EditError, History, Marker, MarkerId, Media, MediaId, Op, Project, ScriptDoc, ScriptId, Settings, Track, TrackId, TrackKind, Transaction};
+pub use model::{Clip, ClipId, CueClass, CueEntry, CueKey, CueKind, CueRef, EditError, History, Level, Marker, MarkerId, Media, MediaId, Op, Project, ScriptDoc, ScriptId, Settings, Track, TrackId, TrackKind, Transaction};
 pub use time::{Rate, Time};

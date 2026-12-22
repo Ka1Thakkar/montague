@@ -690,12 +690,72 @@ input.timecode {
   align-items: center;
   gap: 7px;
   flex: none;
-  width: 64px;
-  padding: 0 8px;
+  width: 116px;
+  padding: 0 4px 0 8px;
   background: var(--panel);
   border-right: 1px solid var(--line);
   font: 11px var(--mono);
   color: var(--text-dim);
+}
+
+.tl-head {
+  gap: 1px;
+}
+
+.tl-head-name {
+  flex: 1;
+  min-width: 0;
+  margin-left: 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tl-head input {
+  flex: 1;
+  min-width: 0;
+  width: 0;
+  height: 20px;
+  margin-left: 3px;
+  padding: 0 3px;
+}
+
+.tl-head button {
+  flex: none;
+  justify-content: center;
+  width: 19px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-faint);
+}
+
+.tl-head button:hover {
+  color: var(--text);
+}
+
+.tl-head button[aria-pressed="true"] {
+  color: var(--accent);
+}
+
+.tl-head .i {
+  width: 13px;
+  height: 13px;
+}
+
+.tl-row.off .tl-clip {
+  opacity: 0.4;
+}
+
+/* Nothing on a locked track can be picked up; a press scrubs instead. */
+.tl-row.locked .tl-clip,
+.tl-row.locked .tl-cut {
+  pointer-events: none;
+}
+
+.tl-row.locked .tl-lane {
+  background: repeating-linear-gradient(135deg, transparent 0 7px, color-mix(in srgb, var(--text-faint) 12%, transparent) 7px 8px);
 }
 
 .tl-head .sw {
@@ -2953,7 +3013,6 @@ table.sheet {
 .menu {
   position: absolute;
   bottom: calc(100% + 6px);
-  right: 0;
   z-index: 40;
   display: flex;
   flex-direction: column;
@@ -2964,6 +3023,14 @@ table.sheet {
   background: var(--panel);
   color: var(--text);
   box-shadow: 0 12px 32px rgb(0 0 0 / 0.35);
+}
+
+.menu.left {
+  left: 0;
+}
+
+.menu.right {
+  right: 0;
 }
 
 .menu button {
@@ -3000,4 +3067,72 @@ table.sheet {
   margin: 4px 0;
   border: 0;
   border-top: 1px solid var(--line);
+}
+
+.menu button:disabled {
+  opacity: 0.45;
+}
+
+.sound-panel {
+  display: grid;
+  gap: 8px;
+  width: 250px;
+  padding: 8px;
+}
+
+.sound-panel label {
+  display: grid;
+  grid-template-columns: 58px minmax(0, 1fr) 62px;
+  align-items: center;
+  gap: 8px;
+}
+
+.sound-panel input[type="range"] {
+  width: 100%;
+  min-width: 0;
+}
+
+.sound-panel p {
+  margin: 0;
+}
+
+.sound-panel input[type="number"] {
+  width: 70px;
+}
+
+/* A clip's volume, when changed, and its fades as the wedge they take off. */
+.tl-clip.video .tl-clip-gain {
+  background: var(--video);
+}
+
+.tl-clip.audio .tl-clip-gain {
+  background: var(--audio);
+}
+
+.tl-clip-gain {
+  position: absolute;
+  right: 0;
+  top: 0;
+  z-index: 2;
+  padding: 4px 6px 2px;
+  border-radius: 0 0 0 3px;
+  font: 9.5px var(--mono);
+}
+
+.tl-fade {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: color-mix(in srgb, var(--sunken) 65%, transparent);
+  pointer-events: none;
+}
+
+.tl-fade.in {
+  left: 0;
+  clip-path: polygon(0 0, 100% 0, 0 100%);
+}
+
+.tl-fade.out {
+  right: 0;
+  clip-path: polygon(0 0, 100% 0, 100% 100%);
 }

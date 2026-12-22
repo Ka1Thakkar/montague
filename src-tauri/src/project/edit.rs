@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use super::model::{Clip, ClipId, EditError, Media, MediaId, Op, Project, Track, TrackId, TrackKind};
+use super::model::{Clip, ClipId, EditError, Level, Media, MediaId, Op, Project, Track, TrackId, TrackKind};
 use super::time::Time;
 
 /// Registers a source file.
@@ -17,7 +17,7 @@ pub fn add_media(project: &Project, path: PathBuf, duration: Time, has_video: bo
 
 pub fn add_track(project: &Project, kind: TrackKind, name: impl Into<String>, index: usize) -> Op {
     let id = TrackId(project.new_id());
-    Op::AddTrack { index, track: Track { id, kind, name: name.into(), clips: Vec::new() } }
+    Op::AddTrack { index, track: Track::new(id, kind, name) }
 }
 
 /// The whole of `media` placed at the end of `track`.
@@ -25,7 +25,22 @@ pub fn append(project: &Project, track: TrackId, media: MediaId) -> Result<Op, E
     let start = project.track(track).ok_or(EditError::UnknownTrack(track))?.end();
     let duration = project.media.get(&media).ok_or(EditError::UnknownMedia(media))?.duration;
     let id = ClipId(project.new_id());
-    Ok(Op::AddClip { track, clip: Clip { id, media, start, source_in: Time::ZERO, duration, sound: true } })
+    Ok(Op::AddClip { track, clip: Clip { id, media, start, source_in: Time::ZERO, duration, sound: true, level: Default::default() } })
+}
+
+/// `c` as two clips meeting at `at`, which is inside it. The first keeps its
+/// id and its fade in, and the second its fade out.
+fn halves(project: &Project, c: &Clip, at: Time) -> (Clip, Clip) {
+    let head = Clip { duration: at - c.start, level: Level { fade_out: Time::ZERO, ..c.level }, ..c.clone() };
+    let tail = Clip {
+        id: ClipId(project.new_id()),
+        start: at,
+        source_in: c.source_in + (at - c.start),
+        duration: c.end() - at,
+        level: Level { fade_in: Time::ZERO, ..c.level },
+        ..c.clone()
+    };
+    (head, tail)
 }
 
 /// Splits a clip in two at timeline time `at`.
@@ -35,69 +50,96 @@ pub fn split(project: &Project, clip: ClipId, at: Time) -> Result<Vec<Op>, EditE
         return Err(EditError::BadRange(clip));
     }
     let (track, c) = (track.id, c.clone());
-    let head = Clip { duration: at - c.start, ..c.clone() };
-    let tail = Clip {
-        id: ClipId(project.new_id()),
-        start: at,
-        source_in: c.source_in + (at - c.start),
-        duration: c.end() - at,
-        media: c.media,
-        sound: c.sound,
-    };
+    let (head, tail) = halves(project, &c, at);
     Ok(vec![Op::SetClip { track, clip: head }, Op::AddClip { track, clip: tail }])
 }
 
-/// Removes timeline time `[start, end)` from every track and closes the gap,
-/// keeping all tracks in sync. This is "cut the silences": everything after
-/// the range moves earlier by its length.
+/// What takes `[start, end)` out of `track`, leaving a gap. The clips that
+/// follow aren't touched.
+fn clear(project: &Project, track: &Track, start: Time, end: Time) -> Vec<Op> {
+    // Ordered so no step overlaps: clear the range, then trim into it.
+    let mut removes = Vec::new();
+    let mut trims = Vec::new();
+    let track_id = track.id;
+    let set = |clip: Clip| Op::SetClip { track: track_id, clip };
+    for c in track.clips.iter().filter(|c| c.end() > start && c.start < end) {
+        match (c.start < start, c.end() > end) {
+            (false, false) => removes.push(Op::RemoveClip { id: c.id }),
+            (true, false) => trims.push(set(halves(project, c, start).0)),
+            (false, true) => trims.push(set(Clip { id: c.id, ..halves(project, c, end).1 })),
+            (true, true) => {
+                trims.push(set(halves(project, c, start).0));
+                trims.push(Op::AddClip { track: track_id, clip: halves(project, c, end).1 });
+            }
+        }
+    }
+    removes.into_iter().chain(trims).collect()
+}
+
+/// Moves everything on `track` from `from` on by `by`, ordered so nothing
+/// lands on a clip that hasn't moved yet. `cleared` are the ops before it.
+fn shift(track: &Track, cleared: &[Op], from: Time, by: Time) -> Vec<Op> {
+    // The clips as those ops leave them.
+    let mut clips = track.clips.clone();
+    for op in cleared {
+        match op {
+            Op::RemoveClip { id } => clips.retain(|c| c.id != *id),
+            Op::SetClip { clip, .. } => {
+                clips.retain(|c| c.id != clip.id);
+                clips.push(clip.clone());
+            }
+            Op::AddClip { clip, .. } => clips.push(clip.clone()),
+            _ => {}
+        }
+    }
+    clips.retain(|c| c.start >= from);
+    clips.sort_by_key(|c| if by < Time::ZERO { c.start } else { -c.start });
+    clips.into_iter().map(|c| Op::SetClip { track: track.id, clip: Clip { start: c.start + by, ..c } }).collect()
+}
+
+/// Removes timeline time `[start, end)` from every unlocked track and closes
+/// the gap, keeping them in sync. This is "cut the silences": everything
+/// after the range moves earlier by its length.
 pub fn ripple_delete(project: &Project, start: Time, end: Time) -> Result<Vec<Op>, EditError> {
     if start < Time::ZERO || end <= start {
         return Ok(Vec::new());
     }
-    let len = end - start;
     let mut ops = Vec::new();
-    let tracks: Vec<(TrackId, Vec<Clip>)> = project.tracks.iter().map(|t| (t.id, t.clips.clone())).collect();
-    for (track, clips) in tracks {
-        // Ordered so no intermediate state overlaps: clear the range, then
-        // trim into it, then shift what follows (clips are already sorted).
-        let mut removes = Vec::new();
-        let mut trims = Vec::new();
-        let mut shifts = Vec::new();
-        for c in clips {
-            if c.end() <= start {
-                continue;
-            }
-            if c.start >= end {
-                shifts.push(Op::SetClip { track, clip: Clip { start: c.start - len, ..c } });
-            } else if c.start >= start && c.end() <= end {
-                removes.push(Op::RemoveClip { id: c.id });
-            } else if c.start < start && c.end() > end {
-                // Spans the range: keep the head, and the tail as a new clip
-                // butted up to it.
-                let tail = Clip {
-                    id: ClipId(project.new_id()),
-                    media: c.media,
-                    start,
-                    source_in: c.source_in + (end - c.start),
-                    duration: c.end() - end,
-                    sound: c.sound,
-                };
-                trims.push(Op::SetClip { track, clip: Clip { duration: start - c.start, ..c } });
-                trims.push(Op::AddClip { track, clip: tail });
-            } else if c.start < start {
-                trims.push(Op::SetClip { track, clip: Clip { duration: start - c.start, ..c } });
-            } else {
-                let cut = end - c.start;
-                trims.push(Op::SetClip {
-                    track,
-                    clip: Clip { start, source_in: c.source_in + cut, duration: c.duration - cut, ..c },
-                });
-            }
-        }
-        ops.extend(removes);
-        ops.extend(trims);
-        ops.extend(shifts);
+    for track in project.tracks.iter().filter(|t| !t.locked) {
+        let cleared = clear(project, track, start, end);
+        let moved = shift(track, &cleared, end, start - end);
+        ops.extend(cleared);
+        ops.extend(moved);
     }
+    Ok(ops)
+}
+
+/// Opens a gap of `len` at `at` on every unlocked track, splitting clips
+/// that lie across it.
+pub fn make_room(project: &Project, at: Time, len: Time) -> Vec<Op> {
+    let mut ops = Vec::new();
+    for track in project.tracks.iter().filter(|t| !t.locked) {
+        let split: Vec<Op> = track
+            .clips
+            .iter()
+            .filter(|c| c.start < at && c.end() > at)
+            .flat_map(|c| {
+                let (head, tail) = halves(project, c, at);
+                [Op::SetClip { track: track.id, clip: head }, Op::AddClip { track: track.id, clip: tail }]
+            })
+            .collect();
+        let moved = shift(track, &split, at, len);
+        ops.extend(split);
+        ops.extend(moved);
+    }
+    ops
+}
+
+/// Puts `clip` on `track` in place of whatever is there.
+pub fn overwrite(project: &Project, track: TrackId, clip: Clip) -> Result<Vec<Op>, EditError> {
+    let t = project.track(track).ok_or(EditError::UnknownTrack(track))?;
+    let mut ops = clear(project, t, clip.start, clip.end());
+    ops.push(Op::AddClip { track, clip });
     Ok(ops)
 }
 
@@ -159,39 +201,34 @@ pub fn find_cut(project: &Project, media: MediaId, from: Time, to: Time, near: T
 /// space after it.
 pub fn restore(project: &Project, cut: &Cut, from: Time, to: Time) -> Vec<Op> {
     let (at, offset, len) = (cut.at, from - cut.from, to - from);
-    let here: Vec<Cut> = cuts(project).into_iter().filter(|c| c.at == at && c.to - c.from >= offset + len).collect();
+    let open = |id: TrackId| project.track(id).is_some_and(|t| !t.locked);
+    let here: Vec<Cut> = cuts(project).into_iter().filter(|c| open(c.track) && c.at == at && c.to - c.from >= offset + len).collect();
     let cut_on = |track: &Track| here.iter().find(|c| c.track == track.id);
     let ripple = project.tracks.iter().any(|t| cut_on(t).is_some() && t.clips.iter().any(|c| c.start == at));
 
     let mut removes = Vec::new();
     let mut shifts = Vec::new();
     let mut places = Vec::new();
-    for track in &project.tracks {
+    for track in project.tracks.iter().filter(|t| !t.locked) {
         // What this track gets back, if it was cut here too.
         let back = cut_on(track).map(|c| (c.media, c.from + offset, c.from + offset + len));
         let beside = |edge: &dyn Fn(&Clip) -> Time| back.and_then(|(m, _, _)| track.clips.iter().find(|c| c.media == m && edge(c) == at));
         let (before, after) = (beside(&Clip::end), beside(&|c| c.start));
         let sound = before.or(after).is_none_or(|c| c.sound);
+        // As loud as the clip it was cut from; that clip's fades stay at its
+        // ends.
+        let gain = before.or(after).map_or(0.0, |c| c.level.gain);
         // It joins the clips either side when it reaches them.
         let join_before = before.filter(|b| back.is_some_and(|(_, from, _)| b.source_in + b.duration == from));
-        let join_after = after.filter(|a| a.sound == sound && back.is_some_and(|(_, _, to)| a.source_in == to));
+        let join_after = after.filter(|a| a.sound == sound && a.level.gain == gain && back.is_some_and(|(_, _, to)| a.source_in == to));
         for c in track.clips.iter().filter(|_| ripple) {
             if c.start >= at && Some(c.id) != join_after.map(|a| a.id) {
                 shifts.push((c.start, Op::SetClip { track: track.id, clip: Clip { start: c.start + len, ..c.clone() } }));
             } else if c.start < at && c.end() > at {
                 // Lies across the cut: what follows it moves with the rest.
-                let head = at - c.start;
-                places.push(Op::SetClip { track: track.id, clip: Clip { duration: head, ..c.clone() } });
-                places.push(Op::AddClip {
-                    track: track.id,
-                    clip: Clip {
-                        id: ClipId(project.new_id()),
-                        start: at + len,
-                        source_in: c.source_in + head,
-                        duration: c.duration - head,
-                        ..c.clone()
-                    },
-                });
+                let (head, tail) = halves(project, c, at);
+                places.push(Op::SetClip { track: track.id, clip: head });
+                places.push(Op::AddClip { track: track.id, clip: Clip { start: at + len, ..tail } });
             }
         }
         let Some((media, from, _)) = back else { continue };
@@ -200,11 +237,15 @@ pub fn restore(project: &Project, cut: &Cut, from: Time, to: Time) -> Vec<Op> {
         }
         let duration = len + join_after.map_or(Time::ZERO, |a| a.duration);
         places.push(match join_before {
-            Some(b) => Op::SetClip { track: track.id, clip: Clip { duration: b.duration + duration, ..b.clone() } },
-            None => Op::AddClip {
-                track: track.id,
-                clip: Clip { id: ClipId(project.new_id()), media, start: at, source_in: from, duration, sound },
-            },
+            Some(b) => {
+                let level = Level { fade_out: join_after.map_or(b.level.fade_out, |a| a.level.fade_out), ..b.level };
+                Op::SetClip { track: track.id, clip: Clip { duration: b.duration + duration, level, ..b.clone() } }
+            }
+            None => {
+                let level = Level { gain, fade_in: Time::ZERO, fade_out: join_after.map_or(Time::ZERO, |a| a.level.fade_out) };
+                let clip = Clip { id: ClipId(project.new_id()), media, start: at, source_in: from, duration, sound, level };
+                Op::AddClip { track: track.id, clip }
+            }
         });
     }
     // Latest first, so nothing lands on a clip that hasn't moved yet.

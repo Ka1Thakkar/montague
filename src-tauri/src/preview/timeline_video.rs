@@ -174,7 +174,7 @@ impl TimelineVideo {
         self.project
             .tracks
             .iter()
-            .filter(|tr| tr.kind == TrackKind::Video)
+            .filter(|tr| tr.kind == TrackKind::Video && !tr.hidden)
             .find_map(|tr| tr.clip_at(t))
             .cloned()
     }

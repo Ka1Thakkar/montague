@@ -90,6 +90,7 @@ impl Fixture {
             source_in: secs(source_in),
             duration: secs(duration),
             sound,
+            level: Default::default(),
         };
         self.project.apply(Op::AddClip { track: self.tracks[track], clip }).unwrap();
         id
@@ -334,4 +335,47 @@ fn splitting_a_clip_leaves_the_sound_sample_identical() {
     assert_eq!(a.len(), b.len());
     let first_diff = a.iter().zip(&b).position(|(x, y)| x != y);
     assert_eq!(first_diff, None, "mix differs at sample {:?}", first_diff.map(|i| i / 2));
+}
+
+#[test]
+fn volume_fades_and_switched_off_tracks_are_heard_and_seen() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let mut f = fixture(&make_clip(), &[TrackKind::Video, TrackKind::Video]);
+    // Two seconds of tone, on the lower track under silence without sound.
+    let id = f.clip(1, 0.0, 2.0, 2.0, true);
+    f.clip(0, 0.0, 0.0, 1.0, false);
+    let mix = |p: &Project| read_all(&mut TimelineAudio::new(Arc::new(p.clone()), RATE, 2));
+    let full = peak(&mix(&f.project), 0.9, 1.1);
+    let mut clip = f.project.clip(id).unwrap().1.clone();
+    clip.level = montague_lib::project::Level { gain: -20.0, fade_in: secs(1.0), fade_out: secs(0.5) };
+    f.project.apply(Op::SetClip { track: f.tracks[1], clip: clip.clone() }).unwrap();
+    let faded = mix(&f.project);
+    let at = |t: f64| peak(&faded, t - 0.01, t + 0.01) / full;
+    assert!((at(1.2) - 0.1).abs() < 0.01, "20 dB down is a tenth: {}", at(1.2));
+    assert!((at(0.5) - 0.05).abs() < 0.01, "half way in: {}", at(0.5));
+    assert!((at(1.75) - 0.05).abs() < 0.01, "half way out: {}", at(1.75));
+    assert!(peak(&faded, 0.0, 0.005) / full < 0.002);
+    clip.level.gain = montague_lib::project::Level::SILENT;
+    f.project.apply(Op::SetClip { track: f.tracks[1], clip: clip.clone() }).unwrap();
+    assert_eq!(peak(&mix(&f.project), 0.0, 2.0), 0.0);
+    clip.level = Default::default();
+    f.project.apply(Op::SetClip { track: f.tracks[1], clip }).unwrap();
+
+    let switch = |p: &mut Project, id, muted, hidden| {
+        p.apply(Op::SetTrack { id, name: "T".into(), muted, hidden, locked: false }).unwrap();
+    };
+    // Hiding the top track shows the one below, and leaves the sound.
+    switch(&mut f.project, f.tracks[0], false, true);
+    let mut video = TimelineVideo::new(Arc::new(f.project.clone()));
+    let below = video.seek(0.5, &|| false).unwrap().unwrap();
+    assert!((below.frame.pts - 2.5).abs() < FRAME, "the lower clip's frame, not {}", below.frame.pts);
+    assert!(peak(&mix(&f.project), 0.9, 1.1) > 0.3);
+    // Muting leaves the picture.
+    switch(&mut f.project, f.tracks[1], true, false);
+    assert_eq!(peak(&mix(&f.project), 0.0, 2.0), 0.0);
+    let mut video = TimelineVideo::new(Arc::new(f.project));
+    assert!(!is_black(&video.seek(0.5, &|| false).unwrap().unwrap().frame));
 }

@@ -19,9 +19,14 @@ export type Clip = {
   sourceIn: number;
   duration: number;
   sound: boolean;
+  level: Level;
 };
+/// How loud a clip is: decibels (-60 is silent), and fades in flicks.
+export type Level = { gain: number; fadeIn: number; fadeOut: number };
 export type TrackKind = "video" | "audio";
-export type Track = { id: number; kind: TrackKind; name: string; clips: Clip[] };
+export type Track = { id: number; kind: TrackKind; name: string; muted: boolean; hidden: boolean; locked: boolean; clips: Clip[] };
+/// A clip on the clipboard, and the track it came from.
+export type Copied = { track: number; kind: TrackKind; clip: Clip };
 /// A script, as the Markdown it was written in.
 export type ScriptDoc = { id: number; name: string; source: string };
 /// A moment in a media file, such as where a script's cue falls. In the
@@ -105,7 +110,13 @@ export type Edit =
   | { kind: "trim"; clip: number; edge: "start" | "end"; to: number }
   | { kind: "move"; clips: number[]; by: number; track: number | null }
   /// `from` and `to` are seconds of the media's own time.
-  | { kind: "restore"; media: number; from: number; to: number; at: number | null };
+  | { kind: "restore"; media: number; from: number; to: number; at: number | null }
+  /// Decibels, and fades in seconds; what is left out stays as it is.
+  | { kind: "setLevel"; clips: number[]; gain?: number; fadeIn?: number; fadeOut?: number }
+  | { kind: "paste"; clips: Copied[]; at: number; insert: boolean }
+  | { kind: "addTrack"; track: TrackKind }
+  | { kind: "removeTrack"; track: number }
+  | { kind: "setTrack"; track: number; name?: string; muted?: boolean; hidden?: boolean; locked?: boolean };
 
 export const secs = (flicks: number) => flicks / FLICKS_PER_SECOND;
 /// "1:05" for 65 seconds.

@@ -414,6 +414,8 @@ pub fn menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         .cut()
         .copy()
         .paste()
+        .item(&item("paste_insert", "Paste and Make Room", Some("CmdOrCtrl+Shift+V"))?)
+        .item(&item("duplicate", "Duplicate", Some("CmdOrCtrl+D"))?)
         .select_all()
         .separator()
         .item(&item("split", "Split at Playhead (S)", None)?)

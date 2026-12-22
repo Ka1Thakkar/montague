@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 
 use montague_lib::project::edit::Edge;
-use montague_lib::project::session::{Edit, Probe, Session, SessionError, project_dir};
+use montague_lib::project::session::{Copied, Edit, Probe, Session, SessionError, project_dir};
 use montague_lib::project::{ClipId, EditError, Project, Rate, Time, TrackKind};
 
 fn video(name: &str, secs: f64) -> Probe {
@@ -890,4 +890,145 @@ fn a_restored_cut_keeps_each_sides_sound() {
     s.project().validate().unwrap();
     let clips: Vec<(f64, bool)> = track(s.project(), TrackKind::Video, 0).clips.iter().map(|c| (c.duration.as_secs_f64(), c.sound)).collect();
     assert_eq!(clips, vec![(6.0, false), (4.0, true)]);
+}
+
+/// One clip of `name`, as an edit names it.
+fn spans(p: &Project, kind: TrackKind, n: usize) -> Vec<(f64, f64, f64)> {
+    let r = |t: Time| (t.as_secs_f64() * 1000.0).round() / 1000.0;
+    track(p, kind, n).clips.iter().map(|c| (r(c.start), r(c.end()), r(c.source_in))).collect()
+}
+
+#[test]
+fn volume_and_fades_stay_at_the_clips_ends_when_it_is_cut() {
+    let mut s = Session::default();
+    s.import(&[video("a", 10.0)]).unwrap();
+    let clip = clip_ids(s.project(), TrackKind::Video)[0];
+    s.edit(&Edit::SetLevel { clips: vec![clip], gain: Some(-6.0), fade_in: Some(1.0), fade_out: Some(2.0) }).unwrap();
+    s.edit(&Edit::Split { at: 4.0, clips: vec![] }).unwrap();
+    let levels = |s: &Session| -> Vec<(f64, f64, f64)> {
+        track(s.project(), TrackKind::Video, 0)
+            .clips
+            .iter()
+            .map(|c| (c.level.gain, c.level.fade_in.as_secs_f64(), c.level.fade_out.as_secs_f64()))
+            .collect()
+    };
+    assert_eq!(levels(&s), [(-6.0, 1.0, 0.0), (-6.0, 0.0, 2.0)]);
+    // One field at a time, held to what makes sense.
+    let tail = clip_ids(s.project(), TrackKind::Video)[1];
+    s.edit(&Edit::SetLevel { clips: vec![tail], gain: Some(900.0), fade_in: None, fade_out: Some(99.0) }).unwrap();
+    assert_eq!(levels(&s)[1], (24.0, 0.0, 6.0));
+    s.undo();
+    // Cut out of the middle and brought back, the clip is as it was.
+    s.edit(&Edit::Trim { clip: tail, edge: Edge::Start, to: 6.0 }).unwrap();
+    assert!(s.edit(&Edit::SetLevel { clips: vec![tail], gain: Some(f64::NAN), fade_in: None, fade_out: None }).is_err());
+    s.project().validate().unwrap();
+}
+
+#[test]
+fn restoring_a_cut_keeps_the_volume_and_fades() {
+    let mut s = Session::default();
+    s.import(&[video("a", 10.0)]).unwrap();
+    let clip = clip_ids(s.project(), TrackKind::Video)[0];
+    s.edit(&Edit::SetLevel { clips: vec![clip], gain: Some(-6.0), fade_in: Some(1.0), fade_out: Some(2.0) }).unwrap();
+    let before = track(s.project(), TrackKind::Video, 0).clips[0].clone();
+    s.edit(&Edit::Split { at: 4.0, clips: vec![] }).unwrap();
+    s.edit(&Edit::Split { at: 6.0, clips: vec![] }).unwrap();
+    let middle = clip_ids(s.project(), TrackKind::Video)[1];
+    s.edit(&Edit::Delete { clips: vec![middle], ripple: true }).unwrap();
+    s.edit(&Edit::Restore { media: before.media, from: 4.0, to: 6.0, at: None }).unwrap();
+    assert_eq!(track(s.project(), TrackKind::Video, 0).clips, [before]);
+}
+
+#[test]
+fn pasting_replaces_what_is_there_and_inserting_makes_room() {
+    let mut s = Session::default();
+    s.import(&[video("a", 10.0), music("song", 10.0)]).unwrap();
+    let t = track(s.project(), TrackKind::Video, 0);
+    let clip = t.clips[0].clone();
+    let copied = Copied { track: t.id, kind: TrackKind::Video, clip: montague_lib::project::Clip { duration: secs(2.0), ..clip } };
+    s.edit(&Edit::Paste { clips: vec![copied.clone()], at: 5.0, insert: false }).unwrap();
+    assert_eq!(spans(s.project(), TrackKind::Video, 0), [(0.0, 5.0, 0.0), (5.0, 7.0, 0.0), (7.0, 10.0, 7.0)]);
+    assert_eq!(spans(s.project(), TrackKind::Audio, 0), [(0.0, 10.0, 0.0)]);
+    s.undo();
+    s.edit(&Edit::Paste { clips: vec![copied.clone()], at: 5.0, insert: true }).unwrap();
+    assert_eq!(spans(s.project(), TrackKind::Video, 0), [(0.0, 5.0, 0.0), (5.0, 7.0, 0.0), (7.0, 12.0, 5.0)]);
+    assert_eq!(spans(s.project(), TrackKind::Audio, 0), [(0.0, 5.0, 0.0), (7.0, 12.0, 5.0)], "the music stays with the picture");
+    s.project().validate().unwrap();
+    // Its track is gone: the first of its kind takes it.
+    let lost = Copied { track: montague_lib::project::TrackId(12345), ..copied };
+    s.edit(&Edit::Paste { clips: vec![lost.clone()], at: 20.0, insert: false }).unwrap();
+    assert_eq!(spans(s.project(), TrackKind::Video, 0).last(), Some(&(20.0, 22.0, 0.0)));
+    // Clips from two lost tracks stay on two.
+    let from = |id| Copied { track: montague_lib::project::TrackId(id), ..lost.clone() };
+    s.edit(&Edit::Paste { clips: vec![from(1), from(2)], at: 30.0, insert: false }).unwrap();
+    for n in [0, 1] {
+        assert_eq!(spans(s.project(), TrackKind::Video, n).last(), Some(&(30.0, 32.0, 0.0)));
+    }
+    s.undo();
+    // Setting what is already so isn't an undo step.
+    let clip = clip_ids(s.project(), TrackKind::Video)[0];
+    s.edit(&Edit::SetLevel { clips: vec![clip], gain: Some(0.0), fade_in: None, fade_out: None }).unwrap();
+    assert_eq!(s.undo().as_deref(), Some("Paste"));
+}
+
+#[test]
+fn a_locked_track_stays_put_and_refuses_edits() {
+    let mut s = Session::default();
+    s.import(&[video("a", 10.0), music("song", 10.0)]).unwrap();
+    let audio = track(s.project(), TrackKind::Audio, 0).id;
+    let song = clip_ids(s.project(), TrackKind::Audio)[0];
+    let lock = |locked| Edit::SetTrack { track: audio, name: None, muted: None, hidden: None, locked: Some(locked) };
+    s.edit(&lock(true)).unwrap();
+    s.edit(&Edit::Split { at: 4.0, clips: vec![] }).unwrap();
+    let head = clip_ids(s.project(), TrackKind::Video)[0];
+    s.edit(&Edit::Delete { clips: vec![head], ripple: true }).unwrap();
+    assert_eq!(spans(s.project(), TrackKind::Video, 0), [(0.0, 6.0, 4.0)]);
+    assert_eq!(spans(s.project(), TrackKind::Audio, 0), [(0.0, 10.0, 0.0)]);
+    let refused = [
+        Edit::Delete { clips: vec![song], ripple: false },
+        Edit::Delete { clips: vec![song], ripple: true },
+        Edit::Move { clips: vec![song], by: 1.0, track: None },
+        Edit::Trim { clip: song, edge: Edge::End, to: 5.0 },
+        Edit::SetLevel { clips: vec![song], gain: Some(-3.0), fade_in: None, fade_out: None },
+        Edit::Split { at: 2.0, clips: vec![song] },
+    ];
+    for edit in refused {
+        assert!(matches!(s.edit(&edit), Err(SessionError::Locked(_))), "{edit:?}");
+    }
+    // An agent can't get round it.
+    let c = s.open_changeset("Cut", "agent");
+    let cut = montague_lib::project::changeset::Intent::Edit { edit: Edit::Delete { clips: vec![song], ripple: false } };
+    assert!(s.propose(c, "Drop the song", cut).is_err());
+    s.edit(&lock(false)).unwrap();
+    s.edit(&Edit::Delete { clips: vec![song], ripple: false }).unwrap();
+}
+
+#[test]
+fn tracks_are_added_renamed_and_removed() {
+    let mut s = Session::default();
+    s.import(&[video("a", 4.0)]).unwrap();
+    s.edit(&Edit::AddTrack { track: TrackKind::Video }).unwrap();
+    s.edit(&Edit::AddTrack { track: TrackKind::Audio }).unwrap();
+    let names: Vec<String> = s.project().tracks.iter().map(|t| t.name.clone()).collect();
+    assert_eq!(names, ["V2", "V1", "A1", "A2"]);
+    let v2 = s.project().tracks[0].id;
+    s.edit(&Edit::SetTrack { track: v2, name: Some("  Titles ".into()), muted: Some(true), hidden: None, locked: None }).unwrap();
+    assert_eq!((s.project().tracks[0].name.as_str(), s.project().tracks[0].muted), ("Titles", true));
+    s.undo();
+    assert_eq!((s.project().tracks[0].name.as_str(), s.project().tracks[0].muted), ("V2", false));
+    s.edit(&Edit::RemoveTrack { track: v2 }).unwrap();
+    let v1 = s.project().tracks[0].id;
+    assert!(s.edit(&Edit::RemoveTrack { track: v1 }).is_err(), "the last video track stays");
+    s.undo();
+    assert_eq!(s.project().tracks[0].id, v2);
+}
+
+#[test]
+fn edits_read_as_the_ui_writes_them() {
+    let edit: Edit = serde_json::from_str(r#"{"kind":"setLevel","clips":[7],"gain":-3,"fadeIn":0.5}"#).unwrap();
+    assert_eq!(edit, Edit::SetLevel { clips: vec![ClipId(7)], gain: Some(-3.0), fade_in: Some(0.5), fade_out: None });
+    // Projects saved before clips had levels and tracks had switches.
+    let old = r#"{"id":1,"kind":"audio","name":"A1","clips":[{"id":2,"media":3,"start":0,"sourceIn":0,"duration":5}]}"#;
+    let track: montague_lib::project::Track = serde_json::from_str(old).unwrap();
+    assert!(!track.muted && !track.locked && track.clips[0].level == Default::default());
 }

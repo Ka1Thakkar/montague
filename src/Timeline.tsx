@@ -1,9 +1,10 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Icon } from "./Icon";
 import type { Span } from "./review";
 import { baseName, Clip, type Cut, type Edit, filled, markerTimes, Project, secs, Track } from "./project";
 
 /// Width of the track name column, px.
-const HEAD = 64;
+const HEAD = 116;
 const ROW = { video: 56, audio: 40 } as const;
 /// Ruler label spacing never gets tighter than this, px.
 const LABEL_GAP = 90;
@@ -82,6 +83,7 @@ const ClipBlock = memo(function ClipBlock({
   onGrab: (e: React.PointerEvent, clip: Clip, track: number, part: Part) => void;
 }) {
   const sound = kind === "video" && clip.sound && hasSound;
+  const audible = kind === "audio" || sound;
   const grab = (part: Part) => (e: React.PointerEvent) => {
     e.stopPropagation();
     onGrab(e, clip, track, part);
@@ -97,12 +99,71 @@ const ClipBlock = memo(function ClipBlock({
     >
       <span className="tl-clip-name">{name}</span>
       {sound && <span className="tl-clip-sound" />}
+      {audible && clip.level.gain !== 0 && <span className="tl-clip-gain">{clip.level.gain <= -60 ? "silent" : `${clip.level.gain > 0 ? "+" : "−"}${Math.abs(clip.level.gain)} dB`}</span>}
+      {audible && clip.level.fadeIn > 0 && <span className="tl-fade in" style={{ width: Math.min(length, secs(clip.level.fadeIn)) * pps }} />}
+      {audible && clip.level.fadeOut > 0 && <span className="tl-fade out" style={{ width: Math.min(length, secs(clip.level.fadeOut)) * pps }} />}
       {length * pps >= 16 && (
         <>
           <div className="tl-trim start" onPointerDown={grab("start")} />
           <div className="tl-trim end" onPointerDown={grab("end")} />
         </>
       )}
+    </div>
+  );
+});
+
+/// A track's name and switches. Double-click the name to change it.
+const TrackHead = memo(function TrackHead({ track, onEdit }: { track: Track; onEdit: (edit: Edit) => void }) {
+  const [name, setName] = useState<string | null>(null);
+  /// The change was given up with Escape.
+  const left = useRef(false);
+  const set = (change: { name?: string; muted?: boolean; hidden?: boolean; locked?: boolean }) =>
+    onEdit({ kind: "setTrack", track: track.id, ...change });
+  const rename = () => {
+    const next = name?.trim();
+    if (next && next !== track.name) set({ name: next });
+    setName(null);
+  };
+  return (
+    <div className="tl-head">
+      <span className={`sw ${track.kind}`} aria-hidden />
+      {name === null ? (
+        <span className="tl-head-name" onDoubleClick={() => {
+          left.current = false;
+          setName(track.name);
+        }} title={`${track.name}\nDouble-click to rename`}>
+          {track.name}
+        </span>
+      ) : (
+        <input
+          type="text"
+          autoFocus
+          aria-label="Track name"
+          value={name}
+          onFocus={(e) => e.currentTarget.select()}
+          onChange={(e) => setName(e.currentTarget.value)}
+          onBlur={() => !left.current && rename()}
+          onKeyDown={(e) => {
+            // Leaving the field is what renames, so it happens once.
+            if (e.key === "Enter") e.currentTarget.blur();
+            else if (e.key === "Escape") {
+              left.current = true;
+              setName(null);
+            }
+          }}
+        />
+      )}
+      {track.kind === "video" && (
+        <button aria-pressed={track.hidden} aria-label={`Hide ${track.name}`} title={track.hidden ? "Show its picture" : "Hide its picture"} onClick={() => set({ hidden: !track.hidden })}>
+          <Icon name={track.hidden ? "hidden" : "eye"} />
+        </button>
+      )}
+      <button aria-pressed={track.muted} aria-label={`Mute ${track.name}`} title={track.muted ? "Hear its sound" : "Mute its sound"} onClick={() => set({ muted: !track.muted })}>
+        <Icon name={track.muted ? "muted" : "sound"} />
+      </button>
+      <button aria-pressed={track.locked} aria-label={`Lock ${track.name}`} title={track.locked ? "Unlock it" : "Lock it, so nothing on it changes or moves"} onClick={() => set({ locked: !track.locked })}>
+        <Icon name={track.locked ? "lock" : "unlock"} />
+      </button>
     </div>
   );
 });
@@ -432,11 +493,8 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
           if (lane === track.id) shown.push({ clip, from: t.id });
         }
       return (
-        <div className={`tl-row ${track.kind}`} key={track.id} data-track={track.id} style={{ height: ROW[track.kind] }}>
-          <div className="tl-head">
-            <span className={`sw ${track.kind}`} aria-hidden />
-            {track.name}
-          </div>
+        <div className={`tl-row ${track.kind}${track.locked ? " locked" : ""}${(track.kind === "video" ? track.hidden : track.muted) ? " off" : ""}`} key={track.id} data-track={track.id} style={{ height: ROW[track.kind] }}>
+          <TrackHead track={track} onEdit={onEdit} />
           <div className="tl-lane" style={{ width }} onPointerDown={(e) => startScrub(e, true)}>
             {track.id === slotTrack &&
               slots.map(({ key, start, length, marker }) => (

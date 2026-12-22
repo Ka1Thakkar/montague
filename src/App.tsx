@@ -5,7 +5,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ask, open, save } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
-import { duration as projectDuration, fps as rateFps, projectName, Snapshot, type Edit, type Project, type ScriptDoc } from "./project";
+import { duration as projectDuration, fps as rateFps, projectName, secs, Snapshot, type Copied, type Edit, type Project, type ScriptDoc } from "./project";
 import { Timeline } from "./Timeline";
 import { ReviewBar } from "./ReviewBar";
 import { SHOW_PROPOSAL, sameMoment, useReview, type Focus } from "./review";
@@ -17,6 +17,8 @@ import { nextShuttleRate } from "./shuttle";
 import { Guides, GuidesMenu } from "./Guides";
 import { useView } from "./view";
 import { Meters } from "./Meters";
+import { Menu } from "./Menu";
+import { SoundMenu } from "./SoundMenu";
 import { ScriptPage } from "./ScriptPage";
 import { editorUndo } from "./ScriptEditor";
 import { Icon } from "./Icon";
@@ -44,7 +46,7 @@ const PAGE_KEY = "montague.page";
 type Page = "script" | "edit";
 /// Menu actions that act on the timeline; on the Script page they'd change
 /// something out of sight, so they wait for the Edit page.
-const TIMELINE_ACTIONS = new Set(["split", "delete", "ripple_delete", "detach_sound", "mark_in", "mark_out", "clear_marks", "go_in", "go_out", "toggle_loop", "toggle_safe_areas"]);
+const TIMELINE_ACTIONS = new Set(["split", "delete", "ripple_delete", "detach_sound", "paste_insert", "duplicate", "mark_in", "mark_out", "clear_marks", "go_in", "go_out", "toggle_loop", "toggle_safe_areas"]);
 
 const DOCKS_KEY = "montague.docks";
 /// Whether the agent dock is open, for each page. Folded, it's a rail that
@@ -98,6 +100,9 @@ function parseTimecode(text: string, fps: number, now: number): number | null {
 }
 
 type RecoverySlot = { id: string; origin: string | null; written: number };
+
+/// Where keys and the clipboard are for text rather than the timeline.
+const TEXT = 'input[type="text"], input[type="number"], textarea, [contenteditable="true"], .cm-editor';
 
 /// Asked once per launch (StrictMode runs effects twice in development).
 let recoveryOffered = false;
@@ -475,6 +480,36 @@ function App() {
   const remove = (ripple: boolean) => {
     if (latest.current.selection.size) edit({ kind: "delete", clips: selected(), ripple });
   };
+  /// The selected clips as copied, or null when nothing is selected.
+  const copied = (): Copied[] | null => {
+    const { selection, snapshot } = latest.current;
+    const clips = (snapshot?.project.tracks ?? []).flatMap((t) =>
+      t.clips.filter((c) => selection.has(c.id)).map((clip) => ({ track: t.id, kind: t.kind, clip })),
+    );
+    return clips.length ? clips : null;
+  };
+  /// Copied clips, and the session their media belongs to.
+  const clipboard = useRef<{ session: number; clips: Copied[] } | null>(null);
+  const copy = () => {
+    const clips = copied();
+    if (clips) clipboard.current = { session: latest.current.snapshot!.session, clips };
+    return clips !== null;
+  };
+  const cut = () => copy() && remove(false);
+  const paste = (insert: boolean) => {
+    const held = clipboard.current;
+    if (held && held.session === latest.current.snapshot?.session)
+      edit({ kind: "paste", clips: held.clips, at: latest.current.position.time, insert });
+  };
+  /// A copy straight after the selection, moving what follows along.
+  const duplicate = () => {
+    const clips = copied();
+    if (clips) edit({ kind: "paste", clips, at: Math.max(...clips.map(({ clip }) => secs(clip.start + clip.duration))), insert: true });
+  };
+  const selectAll = () => {
+    const tracks = latest.current.snapshot?.project.tracks ?? [];
+    setSelection(new Set(tracks.filter((t) => !t.locked).flatMap((t) => t.clips.map((c) => c.id))));
+  };
   const detachSound = () => edit({ kind: "detachSound", clips: selected() });
   // While the script editor has focus, Undo and Redo are its own: finer
   // steps than the project's, and they never touch the timeline.
@@ -525,6 +560,12 @@ function App() {
     delete: () => remove(false),
     ripple_delete: () => remove(true),
     detach_sound: detachSound,
+    copy,
+    cut,
+    paste: () => paste(false),
+    paste_insert: () => paste(true),
+    duplicate,
+    select_all: selectAll,
     mark_in: markIn,
     mark_out: markOut,
     clear_marks: clearMarks,
@@ -619,7 +660,19 @@ function App() {
       // Keys typed into the script, a field or anything editable are text.
       if (latest.current.page === "script" || latest.current.settings) return;
       const target = e.target instanceof HTMLElement ? e.target : null;
-      if (target?.closest('input[type="text"], input[type="number"], textarea, [contenteditable="true"], .cm-editor')) return;
+      if (target?.closest(TEXT)) return;
+      // A slider has the arrow keys, and an open panel the rest.
+      if (target?.closest('.menu, input[type="range"]') && !e.metaKey && !e.ctrlKey) return;
+      // The menu's Copy, Paste and Select All are for text, which these
+      // aren't, unless some is selected.
+      const clip = { KeyC: "copy", KeyX: "cut", KeyV: "paste", KeyA: "select_all" }[e.code];
+      if (clip && (e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey) {
+        if (clip !== "copy" || window.getSelection()?.isCollapsed !== false) {
+          e.preventDefault();
+          if (!e.repeat) actions[clip]();
+        }
+        return;
+      }
       // Modified keys belong to the menu.
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.code === "KeyM") {
@@ -678,7 +731,21 @@ function App() {
       }
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    // Picked from the Edit menu, they come as these instead.
+    const onClipboard = (e: ClipboardEvent) => {
+      const { page, settings, actions } = latest.current;
+      const target = e.target instanceof HTMLElement ? e.target : null;
+      if (page === "script" || settings || target?.closest(TEXT)) return;
+      if (e.type === "copy" && window.getSelection()?.isCollapsed === false) return;
+      e.preventDefault();
+      actions[e.type]();
+    };
+    const kinds = ["copy", "cut", "paste"] as const;
+    for (const kind of kinds) document.addEventListener(kind, onClipboard);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      for (const kind of kinds) document.removeEventListener(kind, onClipboard);
+    };
   }, []);
 
   // Proxies still to make for this project's media, and how far along.
@@ -718,6 +785,15 @@ function App() {
         t.clips.some((c) => selection.has(c.id) && c.sound && project.media[String(c.media)]?.hasAudio),
     );
   }, [project, selection]);
+
+  /// The selected clips whose sound is heard.
+  const withSound = useMemo(
+    () =>
+      (project?.tracks ?? []).flatMap((t) =>
+        t.locked ? [] : t.clips.filter((c) => selection.has(c.id) && c.sound && project!.media[String(c.media)]?.hasAudio),
+      ),
+    [project, selection],
+  );
 
   /// Opens the agent panel, wherever it is.
   const openAgent = () => (agentDetached ? detachAgent() : setAgentShown(true));
@@ -932,6 +1008,46 @@ function App() {
                   <button className="ghost" onClick={detachSound} disabled={!selectedVideoWithSound || proposedShown} title="Move the clip's sound to an audio track">
                     Detach sound
                   </button>
+                  <SoundMenu clips={proposedShown ? [] : withSound} onEdit={edit} />
+                  <span className="divider" />
+                  <Menu
+                    label={
+                      <>
+                        <Icon name="tracks" /> Tracks
+                      </>
+                    }
+                    title="Add or delete tracks"
+                    align="left"
+                    disabled={!project || proposedShown}
+                  >
+                    {(close) => {
+                      const run = (e: Edit) => {
+                        edit(e);
+                        close();
+                      };
+                      return (
+                        <>
+                          <button role="menuitem" onClick={() => run({ kind: "addTrack", track: "video" })}>
+                            Add video track <small>On top</small>
+                          </button>
+                          <button role="menuitem" onClick={() => run({ kind: "addTrack", track: "audio" })}>
+                            Add audio track <small>At the bottom</small>
+                          </button>
+                          <hr />
+                          {project!.tracks.map((t) => (
+                            <button
+                              key={t.id}
+                              role="menuitem"
+                              disabled={t.locked || project!.tracks.filter((o) => o.kind === t.kind).length < 2}
+                              onClick={() => run({ kind: "removeTrack", track: t.id })}
+                            >
+                              Delete {t.name} <small>{t.clips.length ? `${t.clips.length} clip${t.clips.length > 1 ? "s" : ""}` : "Empty"}</small>
+                            </button>
+                          ))}
+                        </>
+                      );
+                    }}
+                  </Menu>
                   <span className="spacer" />
                   <button className="ghost icon" onClick={undo} disabled={!snapshot?.undo} aria-label="Undo" title={snapshot?.undo ? `Undo ${snapshot.undo} (⌘Z)` : "Undo (⌘Z)"}>
                     <Icon name="undo" />

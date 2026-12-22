@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
 import { Icon } from "./Icon";
+import { Menu } from "./Menu";
 import { useCropGuide, useSafeAreas } from "./prefs";
 import type { View } from "./view";
 
@@ -51,37 +51,18 @@ export function Guides({ width, height, view }: { width: number; height: number;
 export function GuidesMenu() {
   const [safe, setSafe] = useSafeAreas();
   const [crop, setCrop] = useCropGuide();
-  const [open, setOpen] = useState(false);
-  const root = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const away = (e: PointerEvent) => !root.current?.contains(e.target as Node) && setOpen(false);
-    const key = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      e.stopPropagation();
-      setOpen(false);
-    };
-    window.addEventListener("pointerdown", away);
-    window.addEventListener("keydown", key, true);
-    return () => {
-      window.removeEventListener("pointerdown", away);
-      window.removeEventListener("keydown", key, true);
-    };
-  }, [open]);
   return (
-    <div className="menu-anchor" ref={root}>
-      <button
-        className="ghost"
-        onClick={() => setOpen((o) => !o)}
-        aria-haspopup="menu"
-        aria-expanded={open}
-        aria-pressed={safe || crop !== null}
-        title="Guides over the picture; they aren't exported"
-      >
-        <Icon name="safe" /> {crop ?? "Guides"}
-      </button>
-      {open && (
-        <div className="menu" role="menu">
+    <Menu
+      label={
+        <>
+          <Icon name="safe" /> {crop ?? "Guides"}
+        </>
+      }
+      title="Guides over the picture; they aren't exported"
+      on={safe || crop !== null}
+    >
+      {() => (
+        <>
           <button role="menuitemcheckbox" aria-checked={safe} onClick={() => setSafe(!safe)}>
             Safe areas <small>Action and title</small>
           </button>
@@ -91,8 +72,8 @@ export function GuidesMenu() {
               {shape} <small>{use}</small>
             </button>
           ))}
-        </div>
+        </>
       )}
-    </div>
+    </Menu>
   );
 }

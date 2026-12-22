@@ -192,6 +192,16 @@ pub struct Track {
     pub id: TrackId,
     pub kind: TrackKind,
     pub name: String,
+    /// Its sound isn't heard.
+    #[serde(default)]
+    pub muted: bool,
+    /// Its picture isn't seen, for a video track.
+    #[serde(default)]
+    pub hidden: bool,
+    /// Its clips can't be changed, and stay put when others close or open
+    /// gaps.
+    #[serde(default)]
+    pub locked: bool,
     /// Sorted by start, never overlapping. Gaps are just space between clips.
     pub clips: Vec<Clip>,
 }
@@ -213,6 +223,34 @@ pub struct Clip {
     /// on audio tracks.
     #[serde(default = "yes")]
     pub sound: bool,
+    /// How loud that sound is.
+    #[serde(default)]
+    pub level: Level,
+}
+
+/// How loud a clip's sound is: its volume, and how long it takes to fade in
+/// and out at its ends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Level {
+    /// Decibels; 0 leaves it as recorded, and [`Level::SILENT`] is silence.
+    pub gain: f64,
+    pub fade_in: Time,
+    pub fade_out: Time,
+}
+
+impl Level {
+    pub const SILENT: f64 = -60.0;
+    pub const LOUDEST: f64 = 24.0;
+
+    /// What the volume multiplies samples by.
+    pub fn factor(&self) -> f64 {
+        if self.gain <= Self::SILENT { 0.0 } else { 10f64.powf(self.gain / 20.0) }
+    }
+
+    fn valid(&self) -> bool {
+        (Self::SILENT..=Self::LOUDEST).contains(&self.gain) && self.fade_in >= Time::ZERO && self.fade_out >= Time::ZERO
+    }
 }
 
 fn yes() -> bool {
@@ -231,6 +269,11 @@ impl Clip {
 }
 
 impl Track {
+    /// An empty track.
+    pub fn new(id: TrackId, kind: TrackKind, name: impl Into<String>) -> Self {
+        Self { id, kind, name: name.into(), muted: false, hidden: false, locked: false, clips: Vec::new() }
+    }
+
     pub fn clip_at(&self, t: Time) -> Option<&Clip> {
         let i = self.clips.partition_point(|c| c.start <= t);
         self.clips[..i].last().filter(|c| t < c.end())
@@ -292,6 +335,8 @@ pub enum Op {
     /// Inserts a whole track (with any clips) at `index`.
     AddTrack { index: usize, track: Track },
     RemoveTrack { id: TrackId },
+    /// Its name and switches; the clips are left alone.
+    SetTrack { id: TrackId, name: String, muted: bool, hidden: bool, locked: bool },
     AddClip { track: TrackId, clip: Clip },
     RemoveClip { id: ClipId },
     /// Replaces the clip with the same id, possibly on another track: trims,
@@ -332,6 +377,7 @@ impl Op {
                 track: Track { id: TrackId(f(track.id.0)), clips: track.clips.into_iter().map(clip).collect(), ..track },
             },
             Op::RemoveTrack { id } => Op::RemoveTrack { id: TrackId(f(id.0)) },
+            Op::SetTrack { id, name, muted, hidden, locked } => Op::SetTrack { id: TrackId(f(id.0)), name, muted, hidden, locked },
             Op::AddClip { track, clip: c } => Op::AddClip { track: TrackId(f(track.0)), clip: clip(c) },
             Op::RemoveClip { id } => Op::RemoveClip { id: ClipId(f(id.0)) },
             Op::SetClip { track, clip: c } => Op::SetClip { track: TrackId(f(track.0)), clip: clip(c) },
@@ -527,6 +573,7 @@ impl Project {
             || clip.start < Time::ZERO
             || end.is_none()
             || source_end.is_none_or(|e| e > media.duration)
+            || !clip.level.valid()
         {
             return Err(EditError::BadRange(clip.id));
         }
@@ -584,6 +631,17 @@ impl Project {
                 let index = self.track_index(id)?;
                 let track = self.tracks.remove(index);
                 Ok(Op::AddTrack { index, track })
+            }
+            Op::SetTrack { id, name, muted, hidden, locked } => {
+                let index = self.track_index(id)?;
+                let t = &mut self.tracks[index];
+                Ok(Op::SetTrack {
+                    id,
+                    name: std::mem::replace(&mut t.name, name),
+                    muted: std::mem::replace(&mut t.muted, muted),
+                    hidden: std::mem::replace(&mut t.hidden, hidden),
+                    locked: std::mem::replace(&mut t.locked, locked),
+                })
             }
             Op::AddClip { track, clip } => {
                 let ti = self.track_index(track)?;
@@ -814,14 +872,14 @@ mod tests {
     }
 
     fn clip(id: u64, media: MediaId, start: i64, source_in: i64, duration: i64) -> Clip {
-        Clip { id: ClipId(id), media, start: Time(start), source_in: Time(source_in), duration: Time(duration), sound: true }
+        Clip { id: ClipId(id), media, start: Time(start), source_in: Time(source_in), duration: Time(duration), sound: true, level: Default::default() }
     }
 
     #[test]
     fn a_failed_transaction_restores_everything() {
         let (mut p, m) = project_with_media();
         let before = p.clone();
-        let track = Track { id: TrackId(100), kind: TrackKind::Video, name: "V".into(), clips: vec![] };
+        let track = Track::new(TrackId(100), TrackKind::Video, "V");
         let ops = vec![
             Op::AddTrack { index: 0, track },
             Op::AddClip { track: TrackId(100), clip: clip(101, m, 0, 0, 10) },
@@ -835,7 +893,7 @@ mod tests {
     #[test]
     fn a_new_track_cannot_reuse_its_own_id_for_a_clip() {
         let (mut p, m) = project_with_media();
-        let track = Track { id: TrackId(10), kind: TrackKind::Video, name: "V".into(), clips: vec![clip(10, m, 0, 0, 5)] };
+        let track = Track { clips: vec![clip(10, m, 0, 0, 5)], ..Track::new(TrackId(10), TrackKind::Video, "V") };
         assert_eq!(p.apply(Op::AddTrack { index: 0, track }), Err(EditError::DuplicateId(10)));
     }
 
@@ -843,7 +901,7 @@ mod tests {
     fn unrepresentable_times_and_ids_are_rejected() {
         let (mut p, m) = project_with_media();
         let t = TrackId(p.new_id());
-        let track = Track { id: t, kind: TrackKind::Video, name: "V".into(), clips: vec![] };
+        let track = Track::new(t, TrackKind::Video, "V");
         p.apply(Op::AddTrack { index: 0, track }).unwrap();
         let before = p.clone();
         for c in [
