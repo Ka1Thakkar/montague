@@ -1949,8 +1949,32 @@ table.sheet {
   width: 28px;
 }
 
+.sheet th:nth-child(2) {
+  width: 78px;
+}
+
 .sheet th:last-child {
-  width: 38%;
+  width: 86px;
+}
+
+.sheet td.ty {
+  color: var(--text-dim);
+}
+
+.sheet .plan {
+  margin-top: 2px;
+}
+
+.st-ok {
+  color: var(--ok);
+}
+
+.st-gen {
+  color: var(--change);
+}
+
+.cue-proposed {
+  font-style: italic;
 }
 
 .sheet td.n {

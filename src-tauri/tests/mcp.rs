@@ -385,6 +385,30 @@ async fn an_agent_lines_the_script_up_with_its_takes() {
     let at: Vec<f64> = markers[0]["timeline"].as_array().unwrap().iter().map(|t| t.as_f64().unwrap()).collect();
     assert!(at.len() == 2 && near(at[0], 2.85) && near(at[1], 6.0 + 1.05), "{at:?}");
 
+    // Called a beat, the cue keeps a second of silence after "Kavan.": as
+    // much as there is before "This" at 3.5 s, so the two lines run on
+    // in one clip.
+    let id = desk.session.lock().unwrap().changesets()[0].id;
+    desk.session.lock().unwrap().reject_changeset(id).unwrap();
+    let wrong = json!({ "cues": [{ "number": 1, "type": "text", "plan": "Hi", "hold": 1.0 }] });
+    assert!(call(addr, "secret", "set_cues", wrong).await.unwrap_err().contains("only pacing"));
+    let beat = json!({ "cues": [{ "number": 1, "type": "pacing", "plan": "Hold a second", "hold": 1.0 }] });
+    call(addr, "secret", "set_cues", beat).await.unwrap();
+    let read = call(addr, "secret", "read_script", json!({})).await.unwrap();
+    assert_eq!(read["cues"][0]["type"], "pacing", "{read}");
+    assert_eq!(read["cues"][0]["hold"], 1.0);
+    let picks = json!({ "picks": [
+        { "sentence": 0, "take": takes[1]["take"] },
+        { "sentence": 1, "take": sentences[1]["takes"][0]["take"] },
+    ] });
+    call(addr, "secret", "assemble", picks).await.unwrap();
+    let timeline = call(addr, "secret", "get_timeline", json!({})).await.unwrap();
+    let clips = timeline["tracks"][0]["clips"].as_array().unwrap();
+    assert_eq!(clips.len(), 2, "{clips:?}");
+    assert!(near(clips[1]["sourceIn"].as_f64().unwrap(), 1.8) && near(clips[1]["sourceOut"].as_f64().unwrap(), 4.85), "{clips:?}");
+    // Nothing is applied until the user says so.
+    assert!(desk.session.lock().unwrap().project().cues.is_empty());
+
     server.stop();
     transcripts.stop();
     let _ = std::fs::remove_dir_all(&cache);

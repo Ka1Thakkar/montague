@@ -682,3 +682,41 @@ fn placed_takes_follow_one_another_in_order_and_carry_on_without_a_cut() {
     let err = s.propose(c, "Off the end", Intent::Place { media: talk, ranges: vec![(40.0, 41.0)], marks: vec![] });
     assert!(matches!(err, Err(SessionError::Nothing(_))), "{err:?}");
 }
+
+#[test]
+fn cue_classes_find_their_cue_by_its_words_and_conflict_when_it_goes() {
+    use montague_lib::project::changeset::Intent;
+    use montague_lib::project::{CueClass, CueEntry, CueKey, CueKind};
+    let mut s = Session::default();
+    let script = s.add_script("Launch", "Hi. _{beat}_ Then. _{beat}_ Done. _{end card}_").unwrap();
+    let key = |text: &str, occurrence| CueKey { script, text: text.into(), occurrence };
+    let class = |kind, hold| CueClass { kind, plan: "Hold".into(), hold };
+    let c = s.open_changeset("Cues", "claude");
+    s.propose(c, "Classify", Intent::SetCues { cues: vec![
+        CueEntry { key: key("beat", 1), class: class(CueKind::Pacing, Some(0.8)) },
+        CueEntry { key: key("end card", 0), class: class(CueKind::Card, None) },
+    ] }).unwrap();
+    // A cue the script hasn't got is refused.
+    let missing = s.propose(c, "Classify", Intent::SetCues { cues: vec![CueEntry { key: key("beat", 2), class: class(CueKind::Pacing, None) }] });
+    assert!(matches!(missing, Err(SessionError::Edit(EditError::UnknownCue(_)))), "{missing:?}");
+    s.apply_changeset(c, None).unwrap();
+    assert_eq!(s.project().cue_class(&key("beat", 1)).map(|k| k.hold), Some(Some(0.8)));
+    assert!(s.project().cue_class(&key("beat", 0)).is_none());
+
+    // A cue added before them leaves them as they were.
+    s.type_script(script, "_{title}_ Hi. _{beat}_ Then. _{beat}_ Done. _{end card}_").unwrap();
+    assert_eq!(s.project().cue_class(&key("end card", 0)).map(|k| k.kind), Some(CueKind::Card));
+
+    // Rewording a cue an open proposal classifies makes it a conflict.
+    let c = s.open_changeset("More", "claude");
+    s.propose(c, "Title", Intent::SetCues { cues: vec![CueEntry { key: key("title", 0), class: class(CueKind::Text, None) }] }).unwrap();
+    s.type_script(script, "_{title card}_ Hi. _{beat}_ Then. _{beat}_ Done. _{end card}_").unwrap();
+    let conflict = s.changesets()[0].proposals[0].conflict.clone();
+    assert!(conflict.as_deref().is_some_and(|c| c.contains("title")), "{conflict:?}");
+
+    // Undo takes a classification back.
+    s.reject_changeset(c).unwrap();
+    while s.project().cue_class(&key("end card", 0)).is_some() {
+        s.undo().expect("something to undo");
+    }
+}

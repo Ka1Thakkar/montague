@@ -33,6 +33,17 @@ export type Marker = {
   label: string;
   cue: { script: number; number: number } | null;
 };
+export type CueKind = "performance" | "text" | "card" | "illustration" | "screen" | "pacing" | "asset";
+/// What an agent decided a script's cue is, found by the cue's text and
+/// which of the cues with that text it is.
+export type CueEntry = {
+  script: number;
+  text: string;
+  occurrence: number;
+  kind: CueKind;
+  plan: string;
+  hold: number | null;
+};
 export type Project = {
   version: number;
   settings: Settings;
@@ -41,6 +52,7 @@ export type Project = {
   tracks: Track[];
   scripts: ScriptDoc[];
   markers: Marker[];
+  cues: CueEntry[];
 };
 export type Snapshot = {
   /// Counts snapshots sent; a lower number is an older state.
@@ -60,7 +72,8 @@ export type Snapshot = {
 export type Intent =
   | { kind: "cutSource"; media: number; ranges: [number, number][] }
   | { kind: "edit"; edit: Edit }
-  | { kind: "place"; media: number; ranges: [number, number][] };
+  | { kind: "place"; media: number; ranges: [number, number][] }
+  | { kind: "setCues"; cues: CueEntry[] };
 export type Proposal = {
   id: number;
   label: string;

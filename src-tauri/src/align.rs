@@ -101,27 +101,38 @@ pub fn best(takes: &[Take]) -> Option<&Take> {
 
 /// What of a take to put in the cut, as stretches of the media's own
 /// seconds: from just before its first word to just after its last, with
-/// any pause longer than `pause` closed up to `pause`. The room left either
-/// side of a word stops at the words around it, so no fragment of a false
-/// start or the next line slips in.
-pub fn keep(take: &Take, heard: &[Heard], pause: f64) -> Vec<(f64, f64)> {
+/// any pause longer than `pause` closed up to `pause`. Where a hold falls
+/// (a media time and the seconds of silence to keep there, from a pacing
+/// cue), up to that much silence stays instead. The room left either side
+/// of a word stops at the words around it, so no fragment of a false start
+/// or the next line slips in.
+pub fn keep(take: &Take, heard: &[Heard], pause: f64, holds: &[(f64, f64)]) -> Vec<(f64, f64)> {
     const EPS: f64 = 1e-6;
     let half = pause.max(0.0) / 2.0;
+    // The silence to keep between `a` and `b`, at least `pause`.
+    let hold = |a: f64, b: f64| {
+        holds.iter().filter(|(at, _)| *at >= a - EPS && *at <= b + EPS).map(|(_, s)| *s).fold(pause.max(0.0), f64::max)
+    };
     let inside = |w: &Heard| w.start >= take.start - EPS && w.end <= take.end + EPS;
     let Some(first) = heard.iter().position(inside) else { return Vec::new() };
     let last = heard.iter().rposition(inside).unwrap_or(first);
     let before = first.checked_sub(1).map_or(0.0, |i| heard[i].end);
     let after = heard.get(last + 1).map_or(f64::INFINITY, |w| w.start);
     let words = &heard[first..=last];
+    let (open, close) = (words[0].start, words[words.len() - 1].end);
+    // A hold before the first word or after the last is all lead or tail.
+    let lead = if holds.iter().any(|(at, _)| *at <= open + EPS) { hold(f64::NEG_INFINITY, open) } else { half };
+    let tail = if holds.iter().any(|(at, _)| *at >= close - EPS) { hold(close, f64::INFINITY) } else { half };
     let mut out = Vec::new();
-    let mut start = (words[0].start - half).max(before).max(0.0);
+    let mut start = (open - lead).max(before).max(0.0);
     for pair in words.windows(2) {
-        if pair[1].start - pair[0].end > pause {
-            out.push((start, pair[0].end + half));
+        let keep = hold(pair[0].end, pair[1].start);
+        if pair[1].start - pair[0].end > keep {
+            out.push((start, pair[0].end + keep - half));
             start = pair[1].start - half;
         }
     }
-    out.push((start, (words[words.len() - 1].end + half).min(after)));
+    out.push((start, (close + tail).min(after)));
     out
 }
 
@@ -428,7 +439,7 @@ mod tests {
         let heard = said("Open it | Open it and | you land here. Next");
         let takes = run("Open it and you land here.", &heard);
         let take = best(&takes[0]).unwrap();
-        let kept = keep(take, &heard, 0.4);
+        let kept = keep(take, &heard, 0.4, &[]);
         assert_eq!(kept.len(), 2, "{kept:?}");
         // Starts 0.2 s before "Open" of the second go, which follows the
         // false start's "it" by more than that.
@@ -467,5 +478,23 @@ mod tests {
         let cue = &parsed.cues[0];
         // "land" wasn't said: after "you".
         assert_eq!(cue_time(&takes[0][0], &s[0], cue.after_word, cue.before_word), Some(heard[3].end));
+    }
+
+    #[test]
+    fn a_pacing_hold_keeps_its_silence() {
+        let heard = said("Open it and | you land here. Next");
+        let takes = run("Open it and you land here.", &heard);
+        let take = best(&takes[0]).unwrap();
+        // A beat after "and": 1.5 s of the 2 s pause stays, ending 0.2 s
+        // before "you" as any pause does.
+        let kept = keep(take, &heard, 0.4, &[(heard[2].end, 1.5)]);
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert!((kept[0].1 - (heard[2].end + 1.3)).abs() < 1e-9, "{kept:?}");
+        assert!((kept[1].0 - (heard[3].start - 0.2)).abs() < 1e-9, "{kept:?}");
+        // A hold longer than the pause keeps the whole pause: one stretch.
+        assert_eq!(keep(take, &heard, 0.4, &[(heard[2].end, 3.0)]).len(), 1);
+        // A beat after the last word keeps up to the next word.
+        let end = keep(take, &heard, 0.4, &[(heard[5].end, 1.0)]);
+        assert!((end[end.len() - 1].1 - heard[6].start).abs() < 1e-9, "{end:?}");
     }
 }

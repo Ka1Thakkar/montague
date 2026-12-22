@@ -8,22 +8,49 @@ import { ask, open, save } from "@tauri-apps/plugin-dialog";
 import { ScriptEditor, revealInScript } from "./ScriptEditor";
 import { ScriptRead, revealInRead } from "./ScriptRead";
 import { useScriptView, useVim, useWpm } from "./prefs";
-import type { Parsed, ScriptDoc } from "./project";
+import type { CueEntry, CueKind, Parsed, ScriptDoc } from "./project";
 import { Icon } from "./Icon";
 
 const SCRIPT_KEY = "montague.script.current";
 
+
+const KIND_NAMES: Record<CueKind, string> = {
+  performance: "Performance",
+  text: "Text",
+  card: "Card",
+  illustration: "Illustration",
+  screen: "Screen",
+  pacing: "Pacing",
+  asset: "Asset",
+};
+
+/// What's still to happen for a cue of each kind.
+const STATUS: Record<CueKind, [string, string]> = {
+  performance: ["st-ok", "Ready"],
+  pacing: ["st-ok", "Ready"],
+  text: ["st-gen", "Will generate"],
+  card: ["st-gen", "Will generate"],
+  illustration: ["st-gen", "Will generate"],
+  screen: ["st-need", "Needs footage"],
+  asset: ["st-need", "Needs footage"],
+};
 
 /// "1:05" for 65 seconds.
 const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${String(Math.round(seconds % 60)).padStart(2, "0")}`;
 
 export function ScriptPage({
   scripts,
+  cues,
+  proposed,
   session,
   onSave,
   onError,
 }: {
   scripts: ScriptDoc[];
+  /// What the project's cues have been classified as.
+  cues: CueEntry[];
+  /// Classifications agents have proposed, not yet applied.
+  proposed: CueEntry[];
   /// Changes when another project is opened, which picks its first script.
   session: number | null;
   onSave: () => void;
@@ -89,6 +116,18 @@ export function ScriptPage({
     });
   }, [parsed, wpm]);
 
+  /// What cue `i` of the open script is: as applied, or else as an agent
+  /// proposes it.
+  const classOf = (i: number): { entry: CueEntry | null; pending: boolean } => {
+    const all = parsed?.cues ?? [];
+    const cue = all[i];
+    if (!cue || !script) return { entry: null, pending: false };
+    const occurrence = all.slice(0, i).filter((c) => c.text === cue.text).length;
+    const match = (e: CueEntry) => e.script === script.id && e.text === cue.text && e.occurrence === occurrence;
+    const pending = proposed.find(match);
+    const applied = cues.find(match);
+    return pending ? { entry: pending, pending: true } : { entry: applied ?? null, pending: false };
+  };
   const sectionName = (i: number) => outline[i]?.name ?? "";
   /// The few spoken words before a word index, to say where a cue sits.
   const leadIn = (after: number | null) => {
@@ -288,29 +327,43 @@ export function ScriptPage({
               <thead>
                 <tr>
                   <th>#</th>
+                  <th>Type</th>
                   <th>Cue</th>
-                  <th>Where</th>
+                  <th>Status</th>
                 </tr>
               </thead>
               <tbody>
-                {parsed.cues.map((c) => (
-                  <tr key={c.number} onClick={() => show(c.span.from, c.span.to)}>
-                    <td className="n">{c.number}</td>
-                    <td className="cue-text">{c.text}</td>
-                    <td className="dim">
-                      {sectionName(c.section)}
-                      <div className="faint">{leadIn(c.afterWord)}</div>
-                    </td>
-                  </tr>
-                ))}
+                {parsed.cues.map((c, i) => {
+                  const { entry, pending } = classOf(i);
+                  const [stClass, stText] = entry ? STATUS[entry.kind] : ["faint", "Not classified"];
+                  return (
+                    <tr key={c.number} onClick={() => show(c.span.from, c.span.to)}>
+                      <td className="n">{c.number}</td>
+                      <td className="ty">{entry ? KIND_NAMES[entry.kind] : <span className="faint">—</span>}</td>
+                      <td>
+                        <span className="cue-text">{c.text}</span>
+                        {entry?.plan && <div className="dim plan">{entry.plan}</div>}
+                        <div className="faint">
+                          {sectionName(c.section)}
+                          {c.afterWord !== null && ` · ${leadIn(c.afterWord)}`}
+                        </div>
+                      </td>
+                      <td className={stClass}>
+                        {stText}
+                        {pending && <div className="faint cue-proposed">proposed</div>}
+                      </td>
+                    </tr>
+                  );
+                })}
                 {parsed.notes.map((n, i) => (
                   <tr key={`n${i}`} onClick={() => show(n.span.from, n.span.to)}>
                     <td className="n">✎</td>
-                    <td className="st-note">{n.text}</td>
-                    <td className="dim">
-                      {sectionName(n.section)}
-                      <div className="faint">note for you</div>
+                    <td className="ty faint">Note</td>
+                    <td>
+                      <span className="st-note">{n.text}</span>
+                      <div className="faint">{sectionName(n.section)}</div>
                     </td>
+                    <td className="faint">For you</td>
                   </tr>
                 ))}
               </tbody>

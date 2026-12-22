@@ -35,7 +35,7 @@ use crate::index::transcript::{Status as TranscriptStatus, Transcripts};
 use crate::project::changeset::{Intent, Mark};
 use crate::project::edit::Edge;
 use crate::project::session::{Edit, Session};
-use crate::project::{ClipId, CueRef, MediaId, Project, TrackId, TrackKind};
+use crate::project::{ClipId, CueClass, CueEntry, CueKey, CueKind, CueRef, MediaId, Project, TrackId, TrackKind};
 
 /// What a call to [`Desk::with_session`] changed, so the app can tell the UI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -266,6 +266,44 @@ pub struct AlignScript {
     media: Option<Vec<u64>>,
 }
 
+#[derive(Deserialize, JsonSchema, Clone, Copy)]
+#[serde(rename_all = "camelCase")]
+pub enum CueType {
+    /// Already in the footage, such as "holding the Kindle". Check it with get_frames.
+    Performance,
+    /// Words on screen, possibly said at the same time.
+    Text,
+    /// A card from a template: a link, a name, an end card.
+    Card,
+    /// A map zoom, diagram or image composition.
+    Illustration,
+    /// A screen recording, screenshot or demo the user must supply.
+    Screen,
+    /// A beat, pause or "let it sit": changes timing, not what's seen.
+    Pacing,
+    /// A photo or clip the user must supply, such as "say hi to Satyarth".
+    Asset,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct CueChoice {
+    /// The cue's number, from read_script.
+    number: usize,
+    #[serde(rename = "type")]
+    kind: CueType,
+    /// What will be done for it, in a few words the user will see, e.g. "Seen in A-cam at 0:42" or "Needs a recording from you".
+    plan: String,
+    /// For a pacing cue: the seconds of silence to keep there when assembling.
+    hold: Option<f64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SetCues {
+    /// The script's id, from list_scripts. Default the first script.
+    script: Option<u64>,
+    cues: Vec<CueChoice>,
+}
+
 #[derive(Deserialize, JsonSchema)]
 pub struct Pick {
     /// The sentence's index, from align_script.
@@ -398,6 +436,28 @@ fn caller(context: &rmcp::service::RequestContext<rmcp::RoleServer>) -> Caller {
         .unwrap_or_else(|| Caller { name: "Agent".into() })
 }
 
+/// The project as the caller sees it: with their proposals applied.
+fn seen<'a>(session: &'a Session, caller: &Caller) -> &'a Project {
+    open_changeset(session, caller).and_then(|id| session.staged(id).ok()).unwrap_or(session.project())
+}
+
+/// The key of cue `i` of a parsed script.
+fn cue_key(script: crate::project::ScriptId, parsed: &crate::script::Script, i: usize) -> CueKey {
+    CueKey { script, text: parsed.cues[i].text.clone(), occurrence: crate::script::occurrence(&parsed.cues, i) }
+}
+
+fn kind_name(kind: CueKind) -> &'static str {
+    match kind {
+        CueKind::Performance => "performance",
+        CueKind::Text => "text",
+        CueKind::Card => "card",
+        CueKind::Illustration => "illustration",
+        CueKind::Screen => "screen",
+        CueKind::Pacing => "pacing",
+        CueKind::Asset => "asset",
+    }
+}
+
 /// The caller's open changeset, if any.
 fn open_changeset(session: &Session, caller: &Caller) -> Option<u64> {
     session.changesets().iter().rev().find(|c| c.author == caller.name).map(|c| c.id)
@@ -422,7 +482,7 @@ fn clock(secs: f64) -> String {
 
 /// A script as an agent reads it: what's spoken in each section, and where
 /// each cue and note sits among the spoken words.
-fn describe_script(doc: &crate::project::ScriptDoc, with_words: bool) -> serde_json::Value {
+fn describe_script(doc: &crate::project::ScriptDoc, with_words: bool, project: &Project) -> serde_json::Value {
     let script = crate::script::parse(&doc.source);
     let spoken = |range: std::ops::Range<usize>| script.words[range].iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
     // The few words before a place, so it can be found in a transcript.
@@ -439,14 +499,20 @@ fn describe_script(doc: &crate::project::ScriptDoc, with_words: bool) -> serde_j
             "words": [s.words.start, s.words.end],
             "spoken": spoken(s.words.clone()),
         })).collect::<Vec<_>>(),
-        "cues": script.cues.iter().map(|c| json!({
-            "number": c.number,
-            "text": c.text,
-            "section": c.section,
-            "afterWord": c.after_word,
-            "beforeWord": c.before_word,
-            "after": lead_in(c.after_word),
-        })).collect::<Vec<_>>(),
+        "cues": script.cues.iter().enumerate().map(|(i, c)| {
+            let class = project.cue_class(&cue_key(doc.id, &script, i));
+            json!({
+                "number": c.number,
+                "text": c.text,
+                "section": c.section,
+                "afterWord": c.after_word,
+                "beforeWord": c.before_word,
+                "after": lead_in(c.after_word),
+                "type": class.map(|k| kind_name(k.kind)),
+                "plan": class.map(|k| &k.plan),
+                "hold": class.and_then(|k| k.hold),
+            })
+        }).collect::<Vec<_>>(),
         "notes": script.notes.iter().map(|n| json!({
             "text": n.text,
             "section": n.section,
@@ -825,16 +891,18 @@ impl Tools {
     }
 
     #[tool(description = "Read a script the user wrote for this video. Paragraphs are spoken lines; cues (`_{...}_` in the text) are instructions for the edit, anchored between spoken words (afterWord/beforeWord are word indices, `after` is the words just before); notes are questions for the author, never spoken. Sections follow `## Heading` or `---`. Reading only: scripts aren't changed through tools.")]
-    fn read_script(&self, Parameters(p): Parameters<ReadScript>) -> Result<CallToolResult, ErrorData> {
+    fn read_script(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<ReadScript>) -> Result<CallToolResult, ErrorData> {
+        let caller = caller(&context);
         let mut result = None;
         self.desk.with_session(&mut |session| {
-            let scripts = &session.project().scripts;
+            let project = seen(session, &caller);
+            let scripts = &project.scripts;
             let doc = match p.script {
                 Some(id) => scripts.iter().find(|d| d.id.0 == id),
                 None => scripts.first(),
             };
             result = Some(match doc {
-                Some(doc) => ok(describe_script(doc, p.words.unwrap_or(false))),
+                Some(doc) => ok(describe_script(doc, p.words.unwrap_or(false), project)),
                 None if scripts.is_empty() => refuse("this project has no scripts yet"),
                 None => refuse(format!("no script {}; list_scripts lists them", p.script.unwrap_or_default())),
             });
@@ -882,6 +950,60 @@ impl Tools {
         ok(json!({ "script": doc.id.0, "sentences": out, "unsaid": unsaid, "notTranscribed": pending }))
     }
 
+    #[tool(description = "Say what script cues are, for the cue sheet and the edit: performance (already in the footage), text, card, illustration, screen (a recording the user supplies), pacing (a beat; give `hold`, the seconds of silence to keep, which assemble honours) or asset (a photo or clip the user supplies), with a short plan the user sees. Classify cues before assembling. One proposal in your changeset; read_script shows them as you've set them.")]
+    fn set_cues(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<SetCues>) -> Result<CallToolResult, ErrorData> {
+        if p.cues.is_empty() {
+            return refuse("give at least one cue");
+        }
+        let caller = caller(&context);
+        let mut found = Err(String::new());
+        self.desk.with_session(&mut |session| {
+            let project = seen(session, &caller);
+            found = match p.script {
+                Some(id) => project.scripts.iter().find(|d| d.id.0 == id),
+                None => project.scripts.first(),
+            }
+            .cloned()
+            .ok_or_else(|| match p.script {
+                Some(id) => format!("no script {id}; list_scripts lists them"),
+                None => "this project has no scripts yet".into(),
+            });
+            Changed::Nothing
+        });
+        let doc = match found {
+            Ok(doc) => doc,
+            Err(why) => return refuse(why),
+        };
+        let parsed = crate::script::parse(&doc.source);
+        let mut entries = Vec::new();
+        for c in &p.cues {
+            let Some(i) = parsed.cues.iter().position(|q| q.number == c.number) else {
+                return refuse(format!("the script has no cue {}; it has {}", c.number, parsed.cues.len()));
+            };
+            let kind = match c.kind {
+                CueType::Performance => CueKind::Performance,
+                CueType::Text => CueKind::Text,
+                CueType::Card => CueKind::Card,
+                CueType::Illustration => CueKind::Illustration,
+                CueType::Screen => CueKind::Screen,
+                CueType::Pacing => CueKind::Pacing,
+                CueType::Asset => CueKind::Asset,
+            };
+            let hold = match (kind, c.hold) {
+                (_, Some(h)) if !(h.is_finite() && (0.0..=10.0).contains(&h)) => {
+                    return refuse(format!("cue {}: hold is seconds of silence, from 0 to 10", c.number));
+                }
+                (CueKind::Pacing, h) => h,
+                (_, Some(_)) => return refuse(format!("cue {}: only pacing cues hold", c.number)),
+                (_, None) => None,
+            };
+            entries.push(CueEntry { key: cue_key(doc.id, &parsed, i), class: CueClass { kind, plan: c.plan.trim().to_string(), hold } });
+        }
+        let n = entries.len();
+        let label = if n == 1 { format!("Cue {}: {}", p.cues[0].number, kind_name(entries[0].class.kind)) } else { format!("Classify {n} cues") };
+        self.propose(&caller, label, Intent::SetCues { cues: entries })
+    }
+
     #[tool(description = "Propose a first cut from chosen takes: each sentence's take, trimmed to its words with silences longer than `pause` closed up, put one after another at the end of the timeline in script order (picture on V1, sound alone on A1). A take that carries straight on from the one before joins it without a cut. Each sentence is its own proposal, labelled with your reason, so the user can leave lines out. Takes come from align_script; check doubtful ones with get_frames first. Goes into your changeset for the user to review.")]
     fn assemble(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<Assemble>) -> Result<CallToolResult, ErrorData> {
         if p.picks.is_empty() {
@@ -901,6 +1023,12 @@ impl Tools {
             Ok(a) => a,
             Err(why) => return refuse(why),
         };
+        let caller = caller(&context);
+        let mut classes = Vec::new();
+        self.desk.with_session(&mut |session| {
+            classes = seen(session, &caller).cues.clone();
+            Changed::Nothing
+        });
         // Work everything out before proposing anything, so a bad pick
         // leaves the changeset as it was.
         let mut placed = Vec::new();
@@ -917,8 +1045,19 @@ impl Tools {
                 ));
             };
             let heard = a.heard.iter().find(|(id, _)| *id == take.media).map(|(_, w)| w.as_slice()).unwrap_or_default();
-            let ranges = crate::align::keep(take, heard, pause);
             let range = &a.sentences[pick.sentence];
+            // Pacing cues in this line keep their silence.
+            let holds: Vec<(f64, f64)> = a
+                .script
+                .cues
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| {
+                    let hold = classes.iter().find(|e| e.key == cue_key(a.doc.id, &a.script, i))?.class.hold?;
+                    Some((crate::align::cue_time(take, range, c.after_word, c.before_word)?, hold))
+                })
+                .collect();
+            let ranges = crate::align::keep(take, heard, pause, &holds);
             let text: Vec<&str> = a.script.words[range.clone()].iter().map(|w| w.text.as_str()).collect();
             let mut line = text.iter().take(8).copied().collect::<Vec<_>>().join(" ");
             if text.len() > 8 {
@@ -940,7 +1079,6 @@ impl Tools {
                 .collect();
             placed.push((label, Intent::Place { media: MediaId(take.media), ranges, marks }));
         }
-        let caller = caller(&context);
         let mut results = Vec::new();
         for (label, intent) in placed {
             let result = self.propose(&caller, label, intent)?;
@@ -1084,7 +1222,7 @@ impl ServerHandler for Tools {
                 "Montague is a video editor. Read the timeline with get_timeline, what is said with get_transcript and search_transcript, quiet parts with find_silences, \
                  shots with find_shots, and look at the picture with get_frames. Write down what you see with describe_media, and \
                  check search_descriptions before looking again. \
-                 For a cut from the user's script: read_script, then align_script to find every take of each sentence, \
+                 For a cut from the user's script: read_script, say what each cue is with set_cues, then align_script to find every take of each sentence, \
                  choose one per sentence (check doubtful ones with get_frames), and assemble them. \
                  Changes you ask for are proposals: they go into your changeset, which the user reviews and applies in \
                  Montague. Prefer cut_media_ranges for removing material, since media time stays right as the timeline changes.",

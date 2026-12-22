@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use super::edit;
 use std::collections::HashMap;
 
-use super::model::{Clip, ClipId, CueRef, EditError, Marker, MarkerId, MediaId, Op, Project, TrackKind};
+use super::model::{Clip, ClipId, CueEntry, CueRef, EditError, Marker, MarkerId, MediaId, Op, Project, TrackKind};
 use super::session::{Edit, SessionError, edit_ops, snap};
 use super::time::Time;
 
@@ -38,6 +38,8 @@ pub enum Intent {
         #[serde(default)]
         marks: Vec<Mark>,
     },
+    /// Classifies script cues.
+    SetCues { cues: Vec<CueEntry> },
 }
 
 /// A marker to add, in its media's own seconds.
@@ -154,6 +156,7 @@ pub(super) fn intent_ops(project: &Project, intent: &Intent, made: &[u64]) -> Re
         }
         Intent::CutSource { media, ranges } => cut_source(project, *media, ranges)?,
         Intent::Place { media, ranges, marks } => place(project, *media, ranges, marks)?,
+        Intent::SetCues { cues } => set_cues(project, cues)?,
     };
     Ok(keep_ids(ops, made))
 }
@@ -175,6 +178,27 @@ fn keep_ids(ops: Vec<Op>, made: &[u64]) -> Vec<Op> {
     }
     let map: HashMap<u64, u64> = now.into_iter().zip(made.iter().copied()).collect();
     ops.into_iter().map(|op| op.map_ids(&|id| map.get(&id).copied().unwrap_or(id))).collect()
+}
+
+fn set_cues(project: &Project, cues: &[CueEntry]) -> Result<Vec<Op>, SessionError> {
+    let mut ops = Vec::new();
+    for entry in cues {
+        let key = &entry.key;
+        let doc = project.script(key.script).ok_or(EditError::UnknownScript(key.script))?;
+        let parsed = crate::script::parse(&doc.source);
+        let there = (0..parsed.cues.len())
+            .any(|i| parsed.cues[i].text == key.text && crate::script::occurrence(&parsed.cues, i) == key.occurrence);
+        if !there {
+            return Err(EditError::UnknownCue(key.text.clone()).into());
+        }
+        if project.cue_class(key) != Some(&entry.class) {
+            ops.push(Op::SetCue { key: key.clone(), class: Some(entry.class.clone()) });
+        }
+    }
+    if ops.is_empty() {
+        return Err(SessionError::Nothing("those cues are already classified that way"));
+    }
+    Ok(ops)
 }
 
 fn place(project: &Project, media: MediaId, ranges: &[(f64, f64)], marks: &[Mark]) -> Result<Vec<Op>, SessionError> {

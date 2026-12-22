@@ -60,6 +60,12 @@ pub struct Cue {
     pub before_word: Option<usize>,
 }
 
+/// Which of the cues with the same text cue `i` is, from 0: with its text,
+/// how a classification finds it again after cues are added before it.
+pub fn occurrence(cues: &[Cue], i: usize) -> usize {
+    cues[..i].iter().filter(|c| c.text == cues[i].text).count()
+}
+
 /// A note for the author, `[CHECK: …]`: never spoken, never shown in a cut.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]

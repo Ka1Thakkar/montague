@@ -611,6 +611,14 @@ function App() {
 
   const speechMedia = useMemo(() => Object.values(project?.media ?? {}), [project]);
   const speech = useSpeech(speechMedia, fail);
+  /// Cue classifications agents propose, latest last.
+  const proposedCues = useMemo(
+    () =>
+      changesets.flatMap((c) =>
+        c.proposals.flatMap((p) => (p.intent.kind === "setCues" && !p.conflict ? p.intent.cues : [])),
+      ).reverse(),
+    [changesets],
+  );
 
   const selectedVideoWithSound = useMemo(() => {
     if (!project) return false;
@@ -667,7 +675,11 @@ function App() {
       <div className={`body${agentShown && !agentDetached ? "" : " rail"}`}>
         <main className="center" key={page}>
           {page === "script" ? (
-            <ScriptPage scripts={project?.scripts ?? []} session={snapshot?.session ?? null} onSave={saveProject} onError={fail} />
+            <ScriptPage
+              scripts={project?.scripts ?? []}
+              cues={project?.cues ?? []}
+              proposed={proposedCues}
+              session={snapshot?.session ?? null} onSave={saveProject} onError={fail} />
           ) : (
             <>
               <div className="viewer">

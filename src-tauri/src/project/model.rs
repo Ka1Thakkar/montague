@@ -70,6 +70,59 @@ pub struct Marker {
     pub cue: Option<CueRef>,
 }
 
+/// What a script's cue asks of the edit (see the plan's script pipeline).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CueKind {
+    /// Already in the footage, such as "holding the Kindle".
+    Performance,
+    /// Words on screen.
+    Text,
+    /// A card from a template: a link, a name, an end card.
+    Card,
+    /// A map zoom, diagram or image composition.
+    Illustration,
+    /// A screen recording or screenshot the user supplies.
+    Screen,
+    /// A beat or pause: changes timing, not what's seen.
+    Pacing,
+    /// A photo or clip the user supplies.
+    Asset,
+}
+
+/// Which cue of a script: by its text, and which of the cues with that text
+/// it is (from 0). Numbers change as cues are added before it; this only
+/// changes when the cue's own words do.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CueKey {
+    pub script: ScriptId,
+    pub text: String,
+    pub occurrence: usize,
+}
+
+/// What an agent decided a cue is. Kept with the project, so the script's
+/// Markdown stays as the user wrote it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CueClass {
+    pub kind: CueKind,
+    /// What will be done for it, in a few words, for the cue sheet.
+    pub plan: String,
+    /// For a pacing cue, the silence to keep there, in seconds.
+    #[serde(default)]
+    pub hold: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CueEntry {
+    #[serde(flatten)]
+    pub key: CueKey,
+    #[serde(flatten)]
+    pub class: CueClass,
+}
+
 /// A cue in a script: its number, counting from 1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -209,11 +262,14 @@ pub struct Project {
     /// In the order they were added.
     #[serde(default)]
     pub markers: Vec<Marker>,
+    /// What each classified script cue is.
+    #[serde(default)]
+    pub cues: Vec<CueEntry>,
 }
 
 impl Default for Project {
     fn default() -> Self {
-        Self { version: FORMAT_VERSION, settings: Settings::default(), media: BTreeMap::new(), tracks: Vec::new(), scripts: Vec::new(), markers: Vec::new() }
+        Self { version: FORMAT_VERSION, settings: Settings::default(), media: BTreeMap::new(), tracks: Vec::new(), scripts: Vec::new(), markers: Vec::new(), cues: Vec::new() }
     }
 }
 
@@ -239,6 +295,8 @@ pub enum Op {
     SetScript { script: ScriptDoc },
     AddMarker { marker: Marker },
     RemoveMarker { id: MarkerId },
+    /// Classifies a script's cue, or with no class forgets it.
+    SetCue { key: CueKey, class: Option<CueClass> },
 }
 
 impl Op {
@@ -281,6 +339,7 @@ impl Op {
                 },
             },
             Op::RemoveMarker { id } => Op::RemoveMarker { id: MarkerId(f(id.0)) },
+            Op::SetCue { key, class } => Op::SetCue { key: CueKey { script: ScriptId(f(key.script.0)), ..key }, class },
         }
     }
 }
@@ -303,6 +362,8 @@ pub enum EditError {
     BadScriptIndex(usize),
     UnknownMarker(MarkerId),
     BadMarker(MarkerId),
+    /// The script has no cue with this text (any more).
+    UnknownCue(String),
 }
 
 impl fmt::Display for EditError {
@@ -324,6 +385,7 @@ impl fmt::Display for EditError {
             EditError::BadScriptIndex(i) => write!(f, "no script position {i}"),
             EditError::UnknownMarker(id) => write!(f, "no marker {id}"),
             EditError::BadMarker(id) => write!(f, "{id} is outside its media"),
+            EditError::UnknownCue(text) => write!(f, "the script has no cue “{text}” any more"),
         }
     }
 }
@@ -379,6 +441,11 @@ impl Project {
             || self.tracks.iter().any(|t| t.id.0 == id || t.clips.iter().any(|c| c.id.0 == id))
             || self.scripts.iter().any(|s| s.id.0 == id)
             || self.markers.iter().any(|m| m.id.0 == id)
+    }
+
+    /// What the cue `key` was classified as, if it was.
+    pub fn cue_class(&self, key: &CueKey) -> Option<&CueClass> {
+        self.cues.iter().find(|c| c.key == *key).map(|c| &c.class)
     }
 
     /// Where on the timeline `marker` shows: wherever a clip playing its
@@ -547,6 +614,20 @@ impl Project {
                 let index = self.markers.iter().position(|m| m.id == id).ok_or(EditError::UnknownMarker(id))?;
                 let marker = self.markers.remove(index);
                 Ok(Op::AddMarker { marker })
+            }
+            Op::SetCue { key, class } => {
+                self.script_index(key.script)?;
+                let at = self.cues.iter().position(|c| c.key == key);
+                let old = match (at, class) {
+                    (Some(i), Some(class)) => Some(std::mem::replace(&mut self.cues[i].class, class)),
+                    (Some(i), None) => Some(self.cues.remove(i).class),
+                    (None, Some(class)) => {
+                        self.cues.push(CueEntry { key: key.clone(), class });
+                        None
+                    }
+                    (None, None) => None,
+                };
+                Ok(Op::SetCue { key, class: old })
             }
         }
     }
