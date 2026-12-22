@@ -5,8 +5,9 @@
 use std::sync::{Arc, Mutex};
 
 use montague_lib::preview::renderer::{Compositor, Image, Output, Renderer, View};
-use montague_lib::preview::{Layer, Picture, Plane, VideoFrame};
-use montague_lib::project::{Crop, Placement};
+use montague_lib::preview::lut::Cube;
+use montague_lib::preview::{Effect, Layer, Look, Picture, Plane, VideoFrame};
+use montague_lib::project::{Color, Crop, Grade, Lut, Placement};
 
 /// A 64×36 limited-range BT.709 frame: the left half is pure red and the
 /// right half white.
@@ -44,7 +45,7 @@ fn draw_view(frame: Option<VideoFrame>, width: u32, height: u32, view: View) -> 
     renderer.resize(width, height);
     renderer.set_view(view);
     if let Some(frame) = frame {
-        let layers = vec![Layer { frame: Arc::new(frame), placement: Placement::default(), own_size: None, effect: Default::default() }];
+        let layers = vec![Layer { frame: Arc::new(frame), placement: Placement::default(), own_size: None, look: Default::default(), effect: Default::default() }];
         renderer.show(Arc::new(Picture { layers, aspect: 16.0 / 9.0 })).unwrap();
     }
     assert!(renderer.draw(), "the draw handed nothing over");
@@ -116,7 +117,7 @@ fn flat(w: u32, h: u32, luma: u8) -> VideoFrame {
 
 /// Draws layers, bottom to top, in a 16:9 frame 160 wide.
 fn compose(layers: Vec<(VideoFrame, Placement)>) -> Image {
-    let layers = layers.into_iter().map(|(frame, placement)| Layer { frame: Arc::new(frame), placement, own_size: None, effect: Default::default() }).collect();
+    let layers = layers.into_iter().map(|(frame, placement)| Layer { frame: Arc::new(frame), placement, own_size: None, look: Default::default(), effect: Default::default() }).collect();
     let mut compositor = Compositor::new(160, 90).expect("a GPU adapter, or a software one");
     compositor.draw(Arc::new(Picture { layers, aspect: 16.0 / 9.0 })).unwrap()
 }
@@ -187,7 +188,7 @@ fn see_through_parts_show_what_is_below() {
 fn pictures_are_cut_off_at_the_frame() {
     // A 16:9 frame in a square target has bars above and below; a picture
     // bigger than the frame doesn't spill into them.
-    let layers = vec![Layer { frame: Arc::new(flat(64, 36, 235)), placement: Placement { scale: 3.0, ..Default::default() }, own_size: None, effect: Default::default() }];
+    let layers = vec![Layer { frame: Arc::new(flat(64, 36, 235)), placement: Placement { scale: 3.0, ..Default::default() }, own_size: None, look: Default::default(), effect: Default::default() }];
     let mut compositor = Compositor::new(160, 160).unwrap();
     let image = compositor.draw(Arc::new(Picture { layers, aspect: 16.0 / 9.0 })).unwrap();
     near(rgb(&image, 80, 80), WHITE, "in the frame");
@@ -210,10 +211,106 @@ fn a_picture_drawn_very_small_is_averaged() {
 #[test]
 fn a_frame_a_hair_off_its_target_has_no_dark_edges() {
     // An odd-sized project drawn at the even size nearest it.
-    let layers = vec![Layer { frame: Arc::new(flat(64, 36, 235)), placement: Placement::default(), own_size: None, effect: Default::default() }];
+    let layers = vec![Layer { frame: Arc::new(flat(64, 36, 235)), placement: Placement::default(), own_size: None, look: Default::default(), effect: Default::default() }];
     let mut compositor = Compositor::new(160, 90).unwrap();
     let image = compositor.draw(Arc::new(Picture { layers, aspect: 161.0 / 90.9 })).unwrap();
     for (x, y) in [(0, 45), (159, 45), (80, 0), (80, 89)] {
         near(rgb(&image, x, y), WHITE, "an edge");
+    }
+}
+
+/// A flat frame of `luma`, drawn with `grade`, and `lut` when it has one.
+fn graded(compositor: &mut Compositor, luma: u8, grade: Grade, lut: Option<&str>) -> (u8, u8, u8) {
+    let lut = lut.map(|text| Arc::new(Cube::parse(text.as_bytes()).unwrap()));
+    let look = Look { grade, lut };
+    let layers = vec![Layer { frame: Arc::new(flat(64, 36, luma)), placement: Placement::default(), own_size: None, look, effect: Effect::default() }];
+    let image = compositor.draw(Arc::new(Picture { layers, aspect: 16.0 / 9.0 })).unwrap();
+    rgb(&image, 80, 45)
+}
+
+#[test]
+fn colours_change_as_asked() {
+    // 126 is the middle grey, (128, 128, 128).
+    let mut compositor = Compositor::new(160, 90).unwrap();
+    let mut grey = |g: Grade| graded(&mut compositor, 126, g, None);
+    near(grey(Grade::default()), (128, 128, 128), "as shot");
+    // A stop more light is 2^(1/2.4) = 1.335 times the number for it.
+    near(grey(Grade { exposure: 1.0, ..Default::default() }), (171, 171, 171), "a stop up");
+    near(grey(Grade { exposure: -1.0, ..Default::default() }), (96, 96, 96), "a stop down");
+    // Contrast turns about the middle; from a darker grey, it is darker.
+    near(grey(Grade { contrast: 1.0, ..Default::default() }), (128, 128, 128), "the middle stays");
+    // Warm is more red than blue, and about as bright.
+    let (r, g, b) = grey(Grade { temperature: 1.0, ..Default::default() });
+    assert!(r > 140 && b < 110 && (120..=135).contains(&g), "{r} {g} {b}");
+    let (r, g, b) = grey(Grade { tint: 1.0, ..Default::default() });
+    assert!(g < r && g < b && r == b, "{r} {g} {b}");
+    near(graded(&mut compositor, 71, Grade { contrast: 1.0, ..Default::default() }, None), BLACK, "a quarter goes to black");
+    // Each end by itself, and never past the next brightness.
+    let mut greys = |g: Grade| -> Vec<u8> { (16..=235).step_by(3).map(|y| graded(&mut compositor, y, g.clone(), None).1).collect() };
+    let up = greys(Grade { shadows: 1.0, ..Default::default() });
+    let down = greys(Grade { shadows: -1.0, ..Default::default() });
+    assert!(up.is_sorted() && down.is_sorted(), "{up:?} {down:?}");
+    assert!(up[16] > down[16] + 40, "{} {}", up[16], down[16]);
+    assert!(up.last() == down.last(), "white stays");
+    let both = greys(Grade { shadows: 1.0, highlights: -1.0, ..Default::default() });
+    assert!(both.is_sorted(), "{both:?}");
+}
+
+/// Turns every colour into its opposite.
+const NEGATIVE: &str = "LUT_3D_SIZE 2\n1 1 1\n0 1 1\n1 0 1\n0 0 1\n1 1 0\n0 1 0\n1 0 0\n0 0 0\n";
+
+#[test]
+fn a_lut_turns_colours_into_others() {
+    let mut compositor = Compositor::new(160, 90).unwrap();
+    let with = |amount: f64| Grade { lut: Some(Lut { path: "Negative.cube".into(), amount }), ..Default::default() };
+    near(graded(&mut compositor, 235, with(1.0), Some(NEGATIVE)), BLACK, "white is black");
+    near(graded(&mut compositor, 71, with(1.0), Some(NEGATIVE)), (191, 191, 191), "between its places");
+    near(graded(&mut compositor, 235, with(0.5), Some(NEGATIVE)), (128, 128, 128), "half of it");
+    near(graded(&mut compositor, 235, with(1.0), None), WHITE, "one that couldn't be read");
+    // It comes before the rest: black, then a stop up is black still.
+    near(graded(&mut compositor, 235, Grade { exposure: 1.0, ..with(1.0) }, Some(NEGATIVE)), BLACK, "before the exposure");
+    // Of red, only the red goes, so the axes are the right way round.
+    let lut = Arc::new(Cube::parse(NEGATIVE.as_bytes()).unwrap());
+    let look = Look { grade: with(1.0), lut: Some(lut) };
+    let layer = Layer { frame: Arc::new(red_and_white()), placement: Placement::default(), own_size: None, look, effect: Effect { tint: None, window: None } };
+    let mut draw = |layer: Layer| compositor.draw(Arc::new(Picture { layers: vec![layer], aspect: 16.0 / 9.0 })).unwrap();
+    near(rgb(&draw(layer.clone()), 30, 45), (0, 255, 255), "red");
+    // A fade to a colour is to that colour, whatever the LUT makes of it.
+    let red = Color { r: 255, g: 0, b: 0, a: 255 };
+    near(rgb(&draw(Layer { effect: Effect { tint: Some((red, 1.0)), window: None }, ..layer }), 130, 45), RED, "faded to red");
+}
+
+/// Writes a still with each change of colour to look at, when
+/// `MONTAGUE_COLOUR_IN` names a still and `MONTAGUE_COLOUR_OUT` a folder.
+#[test]
+#[ignore = "writes pictures to look at"]
+fn pictures_of_every_colour() {
+    let (Ok(still), Ok(dir)) = (std::env::var("MONTAGUE_COLOUR_IN"), std::env::var("MONTAGUE_COLOUR_OUT")) else { return };
+    let frame = Arc::new(montague_lib::preview::decode::still(std::path::Path::new(&still)).unwrap());
+    let mut compositor = Compositor::new(480, 270).unwrap();
+    let g = Grade::default;
+    let grades = [
+        ("as-shot", g()),
+        ("exposure+1", Grade { exposure: 1.0, ..g() }),
+        ("exposure-1", Grade { exposure: -1.0, ..g() }),
+        ("contrast+50", Grade { contrast: 0.5, ..g() }),
+        ("contrast-50", Grade { contrast: -0.5, ..g() }),
+        ("highlights-100", Grade { highlights: -1.0, ..g() }),
+        ("highlights+100", Grade { highlights: 1.0, ..g() }),
+        ("shadows+100", Grade { shadows: 1.0, ..g() }),
+        ("shadows-100", Grade { shadows: -1.0, ..g() }),
+        ("warmth+50", Grade { temperature: 0.5, ..g() }),
+        ("warmth-50", Grade { temperature: -0.5, ..g() }),
+        ("tint+50", Grade { tint: 0.5, ..g() }),
+        ("tint-50", Grade { tint: -0.5, ..g() }),
+        ("saturation+50", Grade { saturation: 0.5, ..g() }),
+        ("saturation-100", Grade { saturation: -1.0, ..g() }),
+    ];
+    for (i, (name, grade)) in grades.into_iter().enumerate() {
+        let layer = Layer { frame: frame.clone(), placement: Placement::default(), own_size: None, look: Look { grade, lut: None }, effect: Effect::default() };
+        let image = compositor.draw(Arc::new(Picture { layers: vec![layer], aspect: 16.0 / 9.0 })).unwrap();
+        let mut ppm = format!("P6 {} {} 255\n", image.width, image.height).into_bytes();
+        ppm.extend(image.data.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0]]));
+        std::fs::write(std::path::Path::new(&dir).join(format!("{i:02}-{name}.ppm")), ppm).unwrap();
     }
 }

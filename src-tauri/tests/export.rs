@@ -65,7 +65,7 @@ fn project(path: &Path) -> Project {
     p.apply(op).unwrap();
     for (start, source_in, duration) in [(0.0, 1.0, 1.0), (1.0, 3.0, 0.5), (2.0, 0.5, 0.5)] {
         let clip =
-            Clip { id: ClipId(p.new_id()), media, start: secs(start), source_in: secs(source_in), duration: secs(duration), sound: true, level: Default::default(), placement: Default::default(), title: None, enter: None, exit: None, speed: Default::default() };
+            Clip { id: ClipId(p.new_id()), media, start: secs(start), source_in: secs(source_in), duration: secs(duration), sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, enter: None, exit: None, speed: Default::default() };
         p.apply(Op::AddClip { track, clip }).unwrap();
     }
     p
@@ -220,7 +220,7 @@ fn an_sd_source_keeps_its_colours_in_the_bt709_export() {
     let Op::AddTrack { track: ref t, .. } = op else { unreachable!() };
     let track = t.id;
     p.apply(op).unwrap();
-    let clip = Clip { id: ClipId(p.new_id()), media, start: Time::ZERO, source_in: Time::ZERO, duration: secs(0.3), sound: true, level: Default::default(), placement: Default::default(), title: None, enter: None, exit: None, speed: Default::default() };
+    let clip = Clip { id: ClipId(p.new_id()), media, start: Time::ZERO, source_in: Time::ZERO, duration: secs(0.3), sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, enter: None, exit: None, speed: Default::default() };
     p.apply(Op::AddClip { track, clip }).unwrap();
 
     let out = dir().join("orange-export.mp4");
@@ -388,4 +388,36 @@ fn an_impossible_range_or_size_is_refused() {
     p.settings = Settings { width: 16, height: 8192, ..p.settings };
     let sliver = export(Arc::new(p), &out, &Options { short_side: Some(4320), ..Options::default() }, &mut |_| true).unwrap_err();
     assert!(matches!(sliver, ExportError::BadSize(_)), "{sliver}");
+}
+
+#[test]
+fn colour_is_exported_and_a_lut_must_be_there() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    use montague_lib::project::session::{Edit, Session};
+    use montague_lib::project::{GradeChange, Lut};
+    let mut s = Session::default();
+    s.import(&[decode::probe(&swatch("grey.png", "0x808080", "rgb24")).unwrap()]).unwrap();
+    let clip = s.project().tracks.iter().find_map(|t| t.clips.first()).unwrap().id;
+    let lut = dir().join("negative.cube");
+    std::fs::write(&lut, "LUT_3D_SIZE 2\n1 1 1\n0 1 1\n1 0 1\n0 0 1\n1 1 0\n0 1 0\n1 0 0\n0 0 0\n").unwrap();
+    let change = GradeChange { exposure: Some(1.0), lut: Some(Some(Lut { path: lut.clone(), amount: 1.0 })), ..Default::default() };
+    s.edit(&Edit::Grade { clips: vec![clip], change, reset: false }).unwrap();
+    let out = dir().join("graded.mp4");
+    let options = Options { to: Some(0.2), ..Default::default() };
+    export(Arc::new(s.project().clone()), &out, &options, &mut |_| true).unwrap();
+    let (mut frames, _) = FrameSource::open(&out).unwrap();
+    let frame = frames.seek(0.1).unwrap().unwrap().frame;
+    let middle = &frame.planes[0];
+    let y = f64::from(middle.data[(middle.height / 2 * middle.stride + middle.width / 2) as usize]);
+    let want = 16.0 + 219.0 * (127.0 / 255.0) * 2f64.powf(1.0 / 2.4);
+    assert!((y - want).abs() <= 3.0, "{y}, want {want:.1}");
+
+    std::fs::remove_file(&lut).unwrap();
+    std::fs::remove_file(&out).unwrap();
+    let missing = export(Arc::new(s.project().clone()), &out, &options, &mut |_| true).unwrap_err().to_string();
+    assert!(missing.contains("negative.cube isn't where it was"), "{missing}");
+    assert!(!out.exists());
 }

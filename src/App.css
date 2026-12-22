@@ -156,8 +156,58 @@ input[type="range"]:disabled {
   opacity: 0.45;
 }
 
+/* Drawn here, as the browser's own keep its greys whatever the theme. */
 input[type="checkbox"] {
-  accent-color: var(--accent);
+  display: inline-grid;
+  flex: none;
+  place-content: center;
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  appearance: none;
+  border: 1px solid var(--text-faint);
+  border-radius: 3px;
+  background: var(--sunken);
+}
+
+input[type="checkbox"]:checked {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+input[type="checkbox"]:checked::after {
+  width: 4px;
+  height: 8px;
+  margin-top: -2px;
+  border: solid var(--accent-ink);
+  border-width: 0 1.6px 1.6px 0;
+  content: "";
+  transform: rotate(45deg);
+}
+
+input[type="checkbox"]:disabled {
+  opacity: 0.45;
+}
+
+progress {
+  height: 4px;
+  overflow: hidden;
+  appearance: none;
+  border: none;
+  border-radius: 2px;
+  background: var(--line-strong);
+}
+
+progress::-webkit-progress-bar {
+  background: var(--line-strong);
+}
+
+progress::-webkit-progress-value {
+  background: var(--accent);
+}
+
+::selection {
+  background: color-mix(in srgb, var(--accent) 35%, transparent);
 }
 
 kbd {
@@ -1562,11 +1612,6 @@ input.timecode {
   border-top: 1px solid var(--line);
 }
 
-.proposal input {
-  accent-color: var(--accent);
-  margin: 0;
-}
-
 .proposal.conflict button {
   color: var(--text-faint);
   text-decoration: line-through;
@@ -2004,7 +2049,6 @@ input.timecode {
 
 .exporting progress {
   width: 120px;
-  accent-color: var(--accent);
 }
 
 /* The preview's own window: only the picture, controls on top while the
@@ -3911,6 +3955,30 @@ button:active:not(:disabled) {
 
 .insp-row > input[type="range"].changed::-webkit-slider-thumb {
   background: var(--accent);
+}
+
+.insp-row > input[type="range"].hued {
+  background: linear-gradient(90deg, var(--low), var(--line-strong), var(--high)) center / 100% 2px no-repeat;
+}
+
+.insp-row > .insp-file {
+  flex: 1;
+  display: block;
+  min-width: 0;
+  height: 24px;
+  overflow: hidden;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.insp-wrong {
+  margin: 0;
+  color: var(--warn);
+}
+
+.insp-wrong::first-letter {
+  text-transform: uppercase;
 }
 
 .insp-value {

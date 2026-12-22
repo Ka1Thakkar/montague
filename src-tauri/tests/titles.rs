@@ -205,7 +205,7 @@ fn pictures_of_every_style() {
             let shown = TimelineVideo::new(Arc::new(session.project().clone())).seek(0.1, &|| false).unwrap().unwrap();
             let grey = VideoFrame { planes: VideoFrame::black(16.0 / 9.0).planes.map(|mut p| { p.data.fill(130); p }), ..VideoFrame::black(16.0 / 9.0) };
             let mut layers = shown.picture.layers.clone();
-            layers.insert(0, montague_lib::preview::Layer { frame: Arc::new(grey), placement: Default::default(), own_size: None, effect: Default::default() });
+            layers.insert(0, montague_lib::preview::Layer { frame: Arc::new(grey), placement: Default::default(), own_size: None, look: Default::default(), effect: Default::default() });
             image = Compositor::new(FRAME.0, FRAME.1).unwrap().draw(Arc::new(montague_lib::preview::Picture { layers, aspect: 16.0 / 9.0 })).unwrap();
         }
         let mut ppm = format!("P6 {} {} 255\n", image.width, image.height).into_bytes();

@@ -1532,3 +1532,40 @@ fn the_project_keeps_the_size_and_rate_the_user_picks() {
     s.import(&[video("talk", 10.0)]).unwrap();
     assert_eq!(s.project().settings.width, 1280);
 }
+
+#[test]
+fn colours_change_and_come_back() {
+    use montague_lib::project::{Grade, GradeChange, Lut};
+    let mut s = Session::default();
+    s.import(&[video("a", 4.0)]).unwrap();
+    let id = clip_ids(s.project(), TrackKind::Video)[0];
+    let grade = |s: &Session| s.project().clip(id).unwrap().1.grade.clone();
+    let edit = |change: GradeChange, reset: bool| Edit::Grade { clips: vec![id], change, reset };
+    s.edit(&edit(GradeChange { exposure: Some(9.0), contrast: Some(0.2), ..Default::default() }, false)).unwrap();
+    let lut = Lut { path: "/luts/Warm.cube".into(), amount: 0.8 };
+    s.edit(&edit(GradeChange { lut: Some(Some(lut.clone())), saturation: Some(-0.5), ..Default::default() }, false)).unwrap();
+    assert_eq!(grade(&s), Grade { exposure: Grade::MOST_STOPS, contrast: 0.2, saturation: -0.5, lut: Some(lut), ..Default::default() });
+    assert!(s.edit(&edit(GradeChange { tint: Some(f64::NAN), ..Default::default() }, false)).is_err());
+
+    // Both halves of a split keep it, and so does what a cut took out.
+    let clips = |s: &Session| track(s.project(), TrackKind::Video, 0).clips.clone();
+    for at in [1.0, 2.0] {
+        s.edit(&Edit::Split { at, clips: vec![] }).unwrap();
+    }
+    assert!(clips(&s).len() == 3 && clips(&s).iter().all(|c| c.grade == grade(&s)));
+    s.edit(&Edit::Delete { clips: vec![clips(&s)[1].id], ripple: true }).unwrap();
+    s.edit(&Edit::Restore { media: clips(&s)[0].media, from: 1.0, to: 1.5, at: None }).unwrap();
+    assert_eq!((clips(&s).len(), clips(&s)[0].duration), (2, secs(1.5)), "back on the end of the first");
+    assert!(clips(&s).iter().all(|c| c.grade == grade(&s)));
+
+    // Null takes the LUT off, and leaving it out doesn't.
+    let from_ui = |json: &str| serde_json::from_str::<GradeChange>(json).unwrap();
+    assert_eq!(from_ui("{}").lut, None);
+    assert_eq!(from_ui(r#"{"lut":null}"#).lut, Some(None));
+    s.edit(&edit(from_ui(r#"{"lut":null}"#), false)).unwrap();
+    assert_eq!((grade(&s).lut, grade(&s).contrast), (None, 0.2));
+    s.edit(&edit(GradeChange::default(), true)).unwrap();
+    assert!(grade(&s).is_neutral());
+    s.undo().unwrap();
+    assert_eq!(grade(&s).contrast, 0.2);
+}

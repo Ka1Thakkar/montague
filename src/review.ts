@@ -77,7 +77,7 @@ export type Review = {
   added: Span[];
   /// Clips differ in some way the stretches don't show, such as a move.
   rearranged: boolean;
-  /// Clips whose picture, words, volume or transitions change.
+  /// Clips whose picture, colours, words, volume or transitions change.
   adjusted: number;
   /// How long the timeline is now, and would be, seconds.
   lengths: [number, number];
@@ -89,7 +89,7 @@ const layout = (p: Project) => JSON.stringify(p.tracks.map((t) => [t.id, t.clips
 
 /// How many clips in both look or sound different.
 function adjustments(a: Project, b: Project) {
-  const looks = (p: Project) => new Map(p.tracks.flatMap((t) => t.clips.map((c) => [c.id, JSON.stringify([c.placement, c.level, c.title, c.enter, c.exit])])));
+  const looks = (p: Project) => new Map(p.tracks.flatMap((t) => t.clips.map((c) => [c.id, JSON.stringify([c.placement, c.grade, c.level, c.title, c.enter, c.exit])])));
   const after = looks(b);
   return [...looks(a)].filter(([id, look]) => after.has(id) && after.get(id) !== look).length;
 }

@@ -10,11 +10,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use super::decode::{self, Error};
 use super::frames::{FrameSource, Prepared, ready_bytes};
 use super::titles::{self, Drawn};
-use super::{Effect, Layer, Picture, VideoFrame};
+use super::lut::Cube;
+use super::{Effect, Layer, Look, Picture, Trying, VideoFrame};
 use crate::project::{Clip, ClipId, Direction, MediaId, Passage, Placement, Project, Rate, Speed, Time, Title, TrackKind, TransitionKind};
 
 /// Media files kept open at once, unless more are on screen together. Each
@@ -103,6 +105,12 @@ struct Kept {
     drawn: Arc<Drawn>,
 }
 
+/// A LUT, and when its file was last written.
+struct ReadLut {
+    lut: Arc<Cube>,
+    written: Option<SystemTime>,
+}
+
 pub struct TimelineVideo {
     project: Arc<Project>,
     rate: Rate,
@@ -117,8 +125,10 @@ pub struct TimelineVideo {
     playing: Vec<Playing>,
     /// Index of the timeline frame last shown.
     index: Option<i64>,
-    /// A placement being tried on a clip, not (yet) the project's.
-    tried: Option<(ClipId, Placement)>,
+    /// Something being tried on a clip, not (yet) the project's.
+    tried: Option<(ClipId, Trying)>,
+    /// The LUTs used so far; `None` for one that can't be read.
+    luts: HashMap<PathBuf, Option<ReadLut>>,
     preparer: Preparer,
     /// The clips last asked of the preparer.
     wanted: Vec<Cut>,
@@ -217,9 +227,13 @@ impl TimelineVideo {
         let rate = project.settings.rate;
         let aspect = f64::from(project.settings.width) / f64::from(project.settings.height);
         let (mut sources, mut stills, mut drawn, mut shapes) = (Vec::new(), HashMap::new(), HashMap::new(), HashMap::new());
-        let mut preparer = None;
+        let (mut preparer, mut luts) = (None, HashMap::new());
         if let Some(previous) = previous {
             preparer = Some(previous.preparer);
+            luts = previous.luts;
+            // One that couldn't be read may be there now, and another may
+            // have been written again.
+            luts.retain(|path, lut| lut.as_ref().is_some_and(|l| l.written == written_at(path)));
             let same_file = |id: MediaId, path: &Path| project.media.get(&id).is_some_and(|m| decode_path(paths.as_ref(), &m.path) == path);
             sources = previous.sources;
             sources.retain(|s| same_file(s.media, &s.path));
@@ -249,6 +263,7 @@ impl TimelineVideo {
             playing: Vec::new(),
             index: None,
             tried: None,
+            luts,
             preparer: preparer.unwrap_or_else(Preparer::new),
             wanted: Vec::new(),
         }
@@ -266,9 +281,23 @@ impl TimelineVideo {
         self.project.duration().as_secs_f64()
     }
 
-    /// Draws a clip as if it were placed like this, from the next frame on.
-    pub fn try_placement(&mut self, tried: Option<(ClipId, Placement)>) {
+    /// Draws a clip as if it were like this, from the next frame on.
+    pub fn try_on(&mut self, tried: Option<(ClipId, Trying)>) {
         self.tried = tried;
+    }
+
+    fn look(&mut self, clip: &Clip) -> Look {
+        let grade = clip.grade.clone();
+        let lut = grade.lut.as_ref().filter(|l| l.amount > 0.0).and_then(|l| {
+            if let Some(known) = self.luts.get(&l.path) {
+                return known.as_ref().map(|l| l.lut.clone());
+            }
+            let written = written_at(&l.path);
+            let lut = Cube::load(&l.path).map_err(|e| eprintln!("[preview] {e}")).ok();
+            self.luts.insert(l.path.clone(), lut.clone().map(|lut| ReadLut { lut, written }));
+            lut
+        });
+        Look { grade, lut }
     }
 
     /// The clips to draw at `t`, from the tracks that aren't hidden, top to
@@ -286,8 +315,9 @@ impl TimelineVideo {
                     .showing_at(t)
                     .into_iter()
                     .map(|(c, passage)| {
-                        let clip = match self.tried {
-                            Some((id, placement)) if id == c.id => Clip { placement, ..c.clone() },
+                        let clip = match &self.tried {
+                            Some((id, Trying::Placement(p))) if *id == c.id => Clip { placement: *p, ..c.clone() },
+                            Some((id, Trying::Grade(g))) if *id == c.id => Clip { grade: g.clone(), ..c.clone() },
                             _ => c.clone(),
                         };
                         (Shot { placement: clip.placement, clip, effect: Effect::default() }, passage)
@@ -523,7 +553,8 @@ impl TimelineVideo {
             if clip.title.is_none() {
                 self.shapes.insert(clip.media, Shape { aspect: frame.display_aspect, solid: frame.alpha.is_none() });
             }
-            layers.push(Layer { frame, placement: shot.placement, own_size, effect: shot.effect });
+            let look = self.look(clip);
+            layers.push(Layer { frame, placement: shot.placement, own_size, look, effect: shot.effect });
             // Now known for sure.
             if self.likely_covers(shot) {
                 break;
@@ -686,6 +717,10 @@ fn pass(shot: &mut Shot, p: &Passage, on: f64) {
             }
         }
     }
+}
+
+fn written_at(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 fn frame_size(project: &Project) -> (u32, u32) {

@@ -1,11 +1,12 @@
 // Everything about the selected clips, in one place beside the picture.
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Colour } from "./Colour";
 import { Amount, Check, Choices, Row, Section, Several, Slide } from "./controls";
 import { Icon } from "./Icon";
 import { Thumb } from "./MediaBin";
-import { FILLING, fillScale, LARGEST, samePlacement, shapeOf, SMALLEST } from "./placement";
-import { clipName, formatTime, fps as rateFps, secs, speedOf, type Clip, type Edit, type Placement, type PlacementChange, type Project, type Track, type Transition } from "./project";
+import { FILLING, fillScale, LARGEST, samePlacement, shapeOf, SMALLEST, type Tried } from "./placement";
+import { clipName, formatTime, fps as rateFps, secs, speedOf, type Clip, type Edit, type Grade, type GradeChange, type Placement, type PlacementChange, type Project, type Track, type Transition } from "./project";
 import { useFolded } from "./prefs";
 import { TitleLook } from "./TitleLook";
 import { transitionAt } from "./transitions";
@@ -41,10 +42,12 @@ type Props = {
   selection: Set<number>;
   /// The timeline shows what an agent proposes, so nothing here changes it.
   away: boolean;
-  /// A placement being dragged on the picture or slid to here.
-  tried: { clip: number; placement: Placement } | null;
+  /// A change being dragged on the picture or slid to here.
+  tried: Tried | null;
   onTry: (clip: number, placement: Placement | null) => void;
   onPlace: (clips: number[], change: PlacementChange, reset?: boolean) => void;
+  onTryGrade: (clip: number, grade: Grade | null) => void;
+  onGrade: (clips: number[], change: GradeChange, reset?: boolean) => void;
   onEdit: (edit: Edit) => void;
   /// The transition last pressed on the timeline, to bring into view.
   asked: { clip: number; edge: ClipEdge } | null;
@@ -53,7 +56,7 @@ type Props = {
 
 /// With several clips selected each part starts from the first it's about,
 /// and changes only what is touched, on all of them.
-export function Inspector({ head, project, selection, away, tried, onTry, onPlace, onEdit, asked, onProject }: Props) {
+export function Inspector({ head, project, selection, away, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, asked, onProject }: Props) {
   const all = (project?.tracks ?? []).flatMap((track) => track.clips.filter((c) => selection.has(c.id)).map((clip) => ({ clip, track })));
   const picked = all.filter(({ track }) => !track.locked);
   // Once a control has been used with the pointer, the keys go back to the
@@ -76,7 +79,7 @@ export function Inspector({ head, project, selection, away, tried, onTry, onPlac
         {!project ? null : away ? (
           <p className="insp-empty">This is the timeline as the agent would leave it. Switch it to Current to change your clips.</p>
         ) : picked.length ? (
-          <Clips key={picked.map(({ clip }) => clip.id).join()} {...{ project, picked, tried, onTry, onPlace, onEdit, asked }} />
+          <Clips key={picked.map(({ clip }) => clip.id).join()} {...{ project, picked, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, asked }} />
         ) : all.length ? (
           <p className="insp-empty">{all.length > 1 ? "These clips are on locked tracks." : `${all[0].track.name} is locked. Unlock it to change this clip.`}</p>
         ) : (
@@ -115,13 +118,14 @@ function About({ project, onProject }: { project: Project; onProject: () => void
 
 type Picked = { clip: Clip; track: Track }[];
 
-function Clips({ project, picked, tried, onTry, onPlace, onEdit, asked }: Pick<Props, "tried" | "onTry" | "onPlace" | "onEdit" | "asked"> & { project: Project; picked: Picked }) {
+function Clips({ project, picked, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, asked }: Pick<Props, "tried" | "onTry" | "onPlace" | "onTryGrade" | "onGrade" | "onEdit" | "asked"> & { project: Project; picked: Picked }) {
   const fps = rateFps(project.settings.rate);
   const clips = picked.map(({ clip }) => clip);
   const [first] = clips;
   const media = project.media[String(first.media)];
   const titles = clips.filter((c) => c.title);
   const pictures = picked.filter(({ track }) => track.kind === "video").map(({ clip }) => clip);
+  const footage = pictures.filter((c) => !c.title);
   const heard = clips.filter((c) => c.sound && project.media[String(c.media)]?.hasAudio);
   const moving = clips.filter((c) => !c.title && c.speed !== 0 && !project.media[String(c.media)]?.still);
   const start = Math.min(...clips.map((c) => c.start));
@@ -149,6 +153,7 @@ function Clips({ project, picked, tried, onTry, onPlace, onEdit, asked }: Pick<P
         </Section>
       )}
       {pictures.length > 0 && <Picture {...{ project, clips: pictures, note: of(pictures, clips), tried, onTry, onPlace }} />}
+      {footage.length > 0 && <Colour clips={footage} note={of(footage, clips)} onTry={onTryGrade} onGrade={onGrade} />}
       {moving.length > 0 && <Speed clips={moving} onEdit={onEdit} />}
       {heard.length > 0 && <Sound clips={heard} onEdit={onEdit} />}
       <Transitions {...{ picked, onEdit, asked }} />
@@ -163,7 +168,7 @@ const of = (some: Clip[], all: Clip[]) => (some.length < all.length ? `${some.le
 function Picture({ project, clips, note, tried, onTry, onPlace }: { project: Project; clips: Clip[]; note: string | null } & Pick<Props, "tried" | "onTry" | "onPlace">) {
   const { settings: frame } = project;
   const [clip] = clips;
-  const now = tried?.clip === clip.id ? tried.placement : clip.placement;
+  const now = (tried?.clip === clip.id && tried.placement) || clip.placement;
   const fill = clip.title ? 1 : fillScale(shapeOf(project, clip), frame.width / frame.height);
   const set = (change: PlacementChange) => onPlace(ids(clips), change);
   const attempt = (change: PlacementChange | null) =>

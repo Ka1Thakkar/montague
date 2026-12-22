@@ -8,7 +8,7 @@ use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
 use montague_lib::preview::audio::AudioSource;
-use montague_lib::preview::{Picture, decode};
+use montague_lib::preview::{Picture, Trying, decode};
 use montague_lib::preview::timeline_audio::TimelineAudio;
 use montague_lib::preview::timeline_video::TimelineVideo;
 use montague_lib::project::{Clip, ClipId, MediaId, Op, Placement, Project, Rate, Settings, Speed, Time, TrackId, TrackKind, Transition, TransitionKind, edit};
@@ -92,6 +92,7 @@ impl Fixture {
             sound,
             level: Default::default(),
             placement: Default::default(),
+            grade: Default::default(),
             title: None,
             enter: None,
             exit: None,
@@ -429,9 +430,9 @@ fn layers_of_one_file_play_side_by_side() {
     }
     // Trying a placement shows what is below, without a new project.
     let top = project.tracks[0].clips[1].id;
-    video.try_placement(Some((top, Placement { opacity: 0.5, ..Default::default() })));
+    video.try_on(Some((top, Trying::Placement(Placement { opacity: 0.5, ..Default::default() }))));
     assert_eq!(layer_times(&video.seek(1.55, &|| false).unwrap().unwrap()).len(), 2);
-    video.try_placement(Some((top, Placement { opacity: 0.0, ..Default::default() })));
+    video.try_on(Some((top, Trying::Placement(Placement { opacity: 0.0, ..Default::default() }))));
     assert_eq!(layer_times(&video.seek(1.55, &|| false).unwrap().unwrap()).len(), 1);
 }
 

@@ -482,6 +482,14 @@ async fn an_agent_lays_a_picture_on_top_and_places_it() {
     let both = call_raw(addr, "secret", "get_frames", json!({"times": [1.0], "width": 160})).await;
     assert_ne!(both["isError"], json!(true), "{both}");
     assert_ne!(looks(&both), bare);
+    // Colour, seen in the picture too.
+    let id = clip["id"].clone();
+    call(addr, "secret", "set_colour", json!({"clips": [id], "exposure": -2.0, "saturation": 0.3})).await.unwrap();
+    call(addr, "secret", "set_colour", json!({"clips": [id], "exposure": -3.0, "reset": true})).await.unwrap();
+    let timeline = call(addr, "secret", "get_timeline", json!({})).await.unwrap();
+    let colour = &timeline["tracks"][0]["clips"][0]["colour"];
+    assert_eq!((colour["exposure"].clone(), colour["saturation"].clone()), (json!(-3.0), json!(0.0)), "{timeline}");
+    assert_ne!(looks(&call_raw(addr, "secret", "get_frames", json!({"times": [1.0], "width": 160})).await), looks(&both));
     // A clip that isn't there is refused; nothing is applied yet.
     assert!(call(addr, "secret", "set_picture", json!({"clips": [999], "x": 0.1})).await.is_err());
     assert_eq!(desk.session.lock().unwrap().project().tracks.iter().filter(|t| t.name.starts_with('V')).count(), 1);

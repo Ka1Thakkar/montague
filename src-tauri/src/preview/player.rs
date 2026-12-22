@@ -15,8 +15,8 @@ use super::audio::{Audio, Volume};
 use super::decode;
 use super::timeline_audio::TimelineAudio;
 use super::timeline_video::{MediaPaths, TimelineVideo};
-use super::{FrameSlot, Picture, RenderMsg};
-use crate::project::{ClipId, Placement, Project};
+use super::{FrameSlot, Picture, RenderMsg, Trying};
+use crate::project::{ClipId, Project};
 
 pub enum PlayerCmd {
     /// The project to play from now on, playing on if it was: from timeline time `at` when given; otherwise
@@ -38,7 +38,7 @@ pub enum PlayerCmd {
     SetMediaPaths(Option<MediaPaths>),
     /// Draws a clip as if it were placed like this, until the project next
     /// changes; `None` goes back to how it is.
-    TryPlacement(Option<(ClipId, Placement)>),
+    Try(Option<(ClipId, Trying)>),
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -119,8 +119,8 @@ struct Player<R: tauri::Runtime> {
     /// Decodes the original files for those redraws. Kept only while
     /// paused, as its frame caches are large.
     originals: Option<TimelineVideo>,
-    /// A placement being tried on a clip, until the project changes.
-    tried: Option<(ClipId, Placement)>,
+    /// What is being tried on a clip, until the project changes.
+    tried: Option<(ClipId, Trying)>,
 }
 
 impl<R: tauri::Runtime> Player<R> {
@@ -294,19 +294,19 @@ impl<R: tauri::Runtime> Player<R> {
             PlayerCmd::SetLoop(range) => {
                 self.looping = range.filter(|(start, end)| end > start);
             }
-            PlayerCmd::TryPlacement(mut tried) => {
+            PlayerCmd::Try(mut tried) => {
                 // Only the latest of a drag's matters.
                 self.backlog.extend(rx.try_iter());
-                while let Some(PlayerCmd::TryPlacement(next)) = self.backlog.front() {
-                    tried = *next;
+                while let Some(PlayerCmd::Try(next)) = self.backlog.front() {
+                    tried = next.clone();
                     self.backlog.pop_front();
                 }
                 if tried == self.tried {
                     return;
                 }
-                self.tried = tried;
+                self.tried = tried.clone();
                 if let Some(video) = self.video.as_mut() {
-                    video.try_placement(tried);
+                    video.try_on(tried);
                     // Playing, the next frame shows it.
                     if !self.playing {
                         let t = self.at();
@@ -323,7 +323,7 @@ impl<R: tauri::Runtime> Player<R> {
                 if let Some(video) = self.video.take() {
                     let t = self.at();
                     let mut video = TimelineVideo::reusing(video.project().clone(), Some(video), self.paths.clone());
-                    video.try_placement(self.tried);
+                    video.try_on(self.tried.clone());
                     self.video = Some(video);
                     self.pending = None;
                     self.shown = None;
@@ -441,7 +441,7 @@ impl<R: tauri::Runtime> Player<R> {
         };
         let generation = self.generation.load(Ordering::Acquire);
         let cancelled = || self.generation.load(Ordering::Acquire) != generation;
-        originals.try_placement(self.tried);
+        originals.try_on(self.tried.clone());
         match originals.seek(t, &cancelled) {
             Ok(Some(shown)) if !cancelled() => {
                 self.slot.put(shown.picture);
@@ -723,7 +723,7 @@ mod tests {
         let Op::AddTrack { track: ref t, .. } = op else { unreachable!() };
         let track = t.id;
         p.apply(op).unwrap();
-        let clip = Clip { id: ClipId(p.new_id()), media, start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_secs_f64(1.0), sound: false, level: Default::default(), placement: Default::default(), title: None, enter: None, exit: None, speed: Default::default() };
+        let clip = Clip { id: ClipId(p.new_id()), media, start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_secs_f64(1.0), sound: false, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, enter: None, exit: None, speed: Default::default() };
         p.apply(Op::AddClip { track, clip }).unwrap();
 
         let mut player = player();
@@ -790,7 +790,7 @@ mod tests {
         let Op::AddTrack { track: ref t, .. } = op else { unreachable!() };
         let track = t.id;
         p.apply(op).unwrap();
-        let clip = Clip { id: ClipId(p.new_id()), media, start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_secs_f64(1.0), sound: false, level: Default::default(), placement: Default::default(), title: None, enter: None, exit: None, speed: Default::default() };
+        let clip = Clip { id: ClipId(p.new_id()), media, start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_secs_f64(1.0), sound: false, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, enter: None, exit: None, speed: Default::default() };
         p.apply(Op::AddClip { track, clip }).unwrap();
 
         let mut player = player();
@@ -854,7 +854,7 @@ mod tests {
         let Op::AddTrack { track: ref t, .. } = op else { unreachable!() };
         let track = t.id;
         p.apply(op).unwrap();
-        let clip = Clip { id: ClipId(p.new_id()), media, start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_secs_f64(1.0), sound: false, level: Default::default(), placement: Default::default(), title: None, enter: None, exit: None, speed: Default::default() };
+        let clip = Clip { id: ClipId(p.new_id()), media, start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_secs_f64(1.0), sound: false, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, enter: None, exit: None, speed: Default::default() };
         p.apply(Op::AddClip { track, clip }).unwrap();
 
         let mut player = player();

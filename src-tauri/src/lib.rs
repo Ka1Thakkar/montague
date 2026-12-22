@@ -93,6 +93,8 @@ pub fn run() {
             preview::preview_set_loop,
             preview::preview_set_volume,
             preview::preview_try_placement,
+            preview::preview_try_grade,
+            preview::lut::lut_check,
             preview::title_fonts,
             preview::title_size,
             workspace::project_snapshot,

@@ -49,6 +49,8 @@ pub enum ExportError {
     /// The output is one of the project's own media files.
     WouldOverwriteSource(PathBuf),
     Cancelled,
+    /// A LUT can't be read, and why.
+    Lut(String),
     /// The layers couldn't be drawn.
     Draw(String),
     Ffmpeg(ffmpeg::Error),
@@ -66,6 +68,7 @@ impl fmt::Display for ExportError {
                 write!(f, "{} is used in the project, so the export can't replace it", p.display())
             }
             ExportError::Cancelled => f.write_str("export cancelled"),
+            ExportError::Lut(e) => f.write_str(e),
             ExportError::Draw(e) => write!(f, "couldn't draw the picture: {e}"),
             ExportError::Ffmpeg(e) => write!(f, "FFmpeg: {e}"),
             ExportError::Io(e) => e.fmt(f),
@@ -245,6 +248,7 @@ pub fn export(project: Arc<Project>, out: &Path, options: &Options, progress: &m
     if let Some(m) = project.media.values().find(|m| same(&m.path, out)) {
         return Err(ExportError::WouldOverwriteSource(m.path.clone()));
     }
+    crate::preview::lut::check(&project).map_err(ExportError::Lut)?;
     let partial = partial_path(out);
     let result = write(project, &partial, options, progress);
     match result {
@@ -586,7 +590,7 @@ impl SoundOut {
 /// clips, as far as can be told without decoding them.
 fn needs_compositing(project: &Project) -> bool {
     let tracks = || project.tracks.iter().filter(|t| t.kind == TrackKind::Video && !t.hidden);
-    let placed = tracks().flat_map(|t| &t.clips).any(|c| c.placement != Placement::default());
+    let placed = tracks().flat_map(|t| &t.clips).any(|c| c.placement != Placement::default() || !c.grade.is_neutral());
     let stills = tracks().flat_map(|t| &t.clips).any(|c| project.is_still(c));
     let passing = tracks().flat_map(|t| &t.clips).any(|c| c.enter.is_some() || c.exit.is_some());
     let mut spans: Vec<_> = tracks().flat_map(|t| &t.clips).map(|c| (c.start, c.end())).collect();

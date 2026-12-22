@@ -12,12 +12,13 @@ use serde::{Deserialize, Serialize};
 
 use super::speed::Speed;
 use super::time::{Rate, Time};
+use super::grade::Grade;
 use super::title::Title;
 use super::transition::Transition;
 
-/// 2 added scripts, 3 titles, whose clips have no media, 4 transitions, and
-/// 5 speeds.
-pub const FORMAT_VERSION: u32 = 5;
+/// 2 added scripts, 3 titles, whose clips have no media, 4 transitions,
+/// 5 speeds, and 6 colour.
+pub const FORMAT_VERSION: u32 = 6;
 
 /// Ids fit in 53 bits so they survive a round trip through JavaScript
 /// numbers in the UI.
@@ -253,6 +254,9 @@ pub struct Clip {
     /// Where and how its picture is drawn, on a video track.
     #[serde(default)]
     pub placement: Placement,
+    /// How that picture's colours are changed.
+    #[serde(default, skip_serializing_if = "Grade::is_neutral")]
+    pub grade: Grade,
     /// The words it shows, for a title, which has no media.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<Title>,
@@ -731,6 +735,7 @@ impl Project {
             || (media_end.is_none() && !clip.speed.is_normal())
             || !clip.level.valid()
             || !clip.placement.valid()
+            || !clip.grade.valid()
             || [clip.enter, clip.exit].iter().flatten().any(|t| !t.valid())
         {
             return Err(EditError::BadRange(clip.id));
@@ -1049,7 +1054,7 @@ mod tests {
     }
 
     fn clip(id: u64, media: MediaId, start: i64, source_in: i64, duration: i64) -> Clip {
-        Clip { id: ClipId(id), media, start: Time(start), source_in: Time(source_in), duration: Time(duration), sound: true, level: Default::default(), placement: Default::default(), title: None, enter: None, exit: None, speed: Default::default() }
+        Clip { id: ClipId(id), media, start: Time(start), source_in: Time(source_in), duration: Time(duration), sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, enter: None, exit: None, speed: Default::default() }
     }
 
     #[test]

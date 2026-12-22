@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter};
 
-use super::{FrameSlot, Layer, Picture, Plane, RenderMsg, VideoFrame};
+use super::lut::Cube;
+use super::{FrameSlot, Layer, Look, Picture, Plane, RenderMsg, VideoFrame};
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -26,6 +27,10 @@ struct Params {
     soften: u32,
     _pad: [u32; 2],
     tint: [f32; 4],
+    gain: [f32; 4],
+    tone: [f32; 4],
+    lut_from: [f32; 4],
+    lut_to: [f32; 4],
 }
 
 /// A drawn picture: BGRA, 8 bits a channel, rows `width * 4` bytes apart.
@@ -114,6 +119,11 @@ pub struct Renderer {
     sampler: wgpu::Sampler,
     /// One for each layer of the picture.
     planes: Vec<Planes>,
+    lut_layout: wgpu::BindGroupLayout,
+    /// Bound for a layer with no LUT.
+    no_lut: wgpu::BindGroup,
+    /// The LUTs last used, the latest at the end.
+    luts: Vec<(Arc<Cube>, wgpu::BindGroup)>,
     picture: Option<Arc<Picture>>,
     view: View,
     /// Nothing can be drawn until the UI has sent its first size.
@@ -223,9 +233,22 @@ impl Renderer {
                 tex_entry(5),
             ],
         });
+        let lut_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("lut"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D3,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("yuv"),
-            bind_group_layouts: &[Some(&layout)],
+            bind_group_layouts: &[Some(&layout), Some(&lut_layout)],
             immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -263,6 +286,7 @@ impl Renderer {
             ..Default::default()
         });
 
+        let no_lut = bind_lut(&device, &queue, &lut_layout, 1, &[[0; 4]]);
         Ok(Self {
             target,
             device,
@@ -273,6 +297,9 @@ impl Renderer {
             layout,
             sampler,
             planes: Vec::new(),
+            lut_layout,
+            no_lut,
+            luts: Vec::new(),
             picture: None,
             view: View::default(),
             configured: false,
@@ -410,8 +437,29 @@ impl Renderer {
             }
         }
         self.planes = held.into_iter().flatten().collect();
+        self.upload_luts(&picture);
         self.picture = Some(picture);
         Ok(())
+    }
+
+    /// Puts the LUTs `picture` uses on the GPU, keeping some others for when
+    /// they come round again.
+    fn upload_luts(&mut self, picture: &Picture) {
+        let used: Vec<&Arc<Cube>> = picture.layers.iter().filter_map(|l| l.look.lut.as_ref()).collect();
+        for &lut in &used {
+            let entry = match self.luts.iter().position(|(l, _)| Arc::ptr_eq(l, lut)) {
+                Some(i) => self.luts.remove(i),
+                None => (lut.clone(), bind_lut(&self.device, &self.queue, &self.lut_layout, lut.size as u32, &lut.texels())),
+            };
+            self.luts.push(entry);
+        }
+        let extra = self.luts.len().saturating_sub(MAX_LUTS.max(used.len()));
+        self.luts.drain(..extra);
+    }
+
+    fn lut_of(&self, look: &Look) -> &wgpu::BindGroup {
+        let held = look.lut.as_ref().and_then(|lut| self.luts.iter().find(|(l, _)| Arc::ptr_eq(l, lut)));
+        held.map_or(&self.no_lut, |(_, bind_group)| bind_group)
     }
 
     /// How much of the target the frame of a picture of this shape takes up,
@@ -426,7 +474,12 @@ impl Renderer {
 
     /// Where `layer` goes in a frame of this shape.
     fn params(&self, layer: &Layer, aspect: f64) -> Params {
-        let Layer { frame, placement: p, own_size, effect } = layer;
+        let Layer { frame, placement: p, own_size, look, effect } = layer;
+        let (gain, tone) = grading(look);
+        let (lut_from, lut_to) = look.lut.as_ref().map_or(([0.0; 4], [0.0; 4]), |lut| {
+            let ([r, g, b], [r2, g2, b2]) = (lut.from, lut.to);
+            ([r, g, b, look.lut_amount() as f32], [r2, g2, b2, lut.size as f32])
+        });
         let (w, h) = match own_size {
             Some((w, h)) => (w * p.scale, h * p.scale),
             None => p.size(frame.display_aspect, aspect),
@@ -449,6 +502,10 @@ impl Renderer {
             soften: u32::from(p.rotation % 90.0 != 0.0),
             _pad: [0; 2],
             tint: effect.tint.map_or([0.0; 4], |(c, much)| [f32::from(c.r) / 255.0, f32::from(c.g) / 255.0, f32::from(c.b) / 255.0, much as f32]),
+            gain,
+            tone,
+            lut_from,
+            lut_to,
         }
     }
 
@@ -497,6 +554,7 @@ impl Renderer {
                     let Some((x, y, w, h)) = self.frame_rect(picture.aspect, part) else { continue };
                     pass.set_scissor_rect(x, y, w, h);
                     pass.set_bind_group(0, &planes.bind_group, &[]);
+                    pass.set_bind_group(1, self.lut_of(&layer.look), &[]);
                     pass.draw(0..4, 0..1);
                 }
             }
@@ -580,6 +638,57 @@ impl Renderer {
         readback.unmap();
         Ok(Image { width, height, data })
     }
+}
+
+/// LUTs kept on the GPU, unless more are on screen together. A large one is
+/// 17 MB.
+const MAX_LUTS: usize = 4;
+
+fn bind_lut(device: &wgpu::Device, queue: &wgpu::Queue, layout: &wgpu::BindGroupLayout, size: u32, texels: &[[u16; 4]]) -> wgpu::BindGroup {
+    let extent = wgpu::Extent3d { width: size, height: size, depth_or_array_layers: size };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("lut"),
+        size: extent,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    queue.write_texture(
+        texture.as_image_copy(),
+        bytemuck::cast_slice(texels),
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size * 8), rows_per_image: Some(size) },
+        extent,
+    );
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("lut"),
+        layout,
+        entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&texture.create_view(&Default::default())) }],
+    })
+}
+
+/// What a screen raises video to, to turn it into light.
+const GAMMA: f64 = 2.4;
+
+/// The shader's `gain` and `tone` for a look.
+fn grading(look: &Look) -> ([f32; 4], [f32; 4]) {
+    let g = &look.grade;
+    if !g.adjusts() {
+        return ([1.0, 1.0, 1.0, 0.0], [1.0, 0.0, 0.0, 1.0]);
+    }
+    // Light, not the numbers standing for it, is what a camera takes in more
+    // of. Multiplying light by some amount is multiplying those numbers by
+    // that amount to the power 1/GAMMA.
+    let warmth = [0.6 * g.temperature, 0.0, -0.6 * g.temperature];
+    let magenta = [0.2 * g.tint, -0.4 * g.tint, 0.2 * g.tint];
+    let light: [f64; 3] = std::array::from_fn(|i| (warmth[i] + magenta[i]).exp2());
+    // Warmer or cooler, it stays as bright.
+    let bright = 0.2126 * light[0] + 0.7152 * light[1] + 0.0722 * light[2];
+    let [r, g_, b] = light.map(|l| (l / bright * g.exposure.exp2()).powf(1.0 / GAMMA) as f32);
+    ([r, g_, b, 1.0], [g.contrast.exp2(), g.highlights, g.shadows, 1.0 + g.saturation].map(|v| v as f32))
 }
 
 /// Draws pictures at one size, off screen: for export and for agents.

@@ -257,12 +257,15 @@ export function Slide({
   label,
   from = (v) => v,
   to = (v) => v,
+  ends,
   ...shape
 }: {
   label: string;
   /// From the slider's own scale to the value, and back.
   from?: (v: number) => number;
   to?: (v: number) => number;
+  /// The colour tokens it goes from and to, for one about colour.
+  ends?: [string, string];
 } & Shape) {
   const draft = useDraft(shape);
   const several = useContext(Several);
@@ -296,8 +299,8 @@ export function Slide({
       <span>{label}</span>
       <input
         type="range"
-        className={changed ? "changed" : ""}
-        style={{ "--home": part(shape.home), "--now": part(draft.now) } as React.CSSProperties}
+        className={`${changed ? "changed" : ""}${ends ? " hued" : ""}`}
+        style={{ "--home": part(shape.home), "--now": part(draft.now), ...(ends && { "--low": `var(${ends[0]})`, "--high": `var(${ends[1]})` }) } as React.CSSProperties}
         min={low}
         max={high}
         step={(high - low) / 400}

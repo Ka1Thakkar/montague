@@ -15,6 +15,7 @@ pub mod decode;
 pub mod frames;
 pub mod timeline_audio;
 pub mod timeline_video;
+pub mod lut;
 mod player;
 pub mod renderer;
 mod stretch;
@@ -34,7 +35,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use audio::Volume;
 use player::PlayerCmd;
 
-use crate::project::{ClipId, Color, Placement};
+use crate::project::{ClipId, Color, Grade, Placement};
 
 pub struct Plane {
     pub data: Vec<u8>,
@@ -74,7 +75,35 @@ pub struct Layer {
     /// How big it is at a scale of 1, as parts of the timeline's frame, for
     /// a title. Footage is fitted in the frame instead.
     pub own_size: Option<(f64, f64)>,
+    pub look: Look,
     pub effect: Effect,
+}
+
+/// How a layer's colours are changed.
+#[derive(Clone, Debug, Default)]
+pub struct Look {
+    pub grade: Grade,
+    /// The grade's LUT, unless it has none or it couldn't be read.
+    pub lut: Option<Arc<lut::Cube>>,
+}
+
+impl Look {
+    /// How much of the LUT there is.
+    pub fn lut_amount(&self) -> f64 {
+        self.lut.as_ref().and(self.grade.lut.as_ref()).map_or(0.0, |l| l.amount)
+    }
+
+    /// Whether it leaves the picture as it was.
+    pub fn is_plain(&self) -> bool {
+        !self.grade.adjusts() && self.lut_amount() == 0.0
+    }
+}
+
+/// Something tried on a clip, before it becomes an edit.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Trying {
+    Placement(Placement),
+    Grade(Grade),
 }
 
 /// What a transition does to a layer, besides moving or fading it.
@@ -105,7 +134,7 @@ impl Picture {
     /// with nothing to blend: then it needs no compositing.
     pub fn plain(&self) -> Option<&Arc<VideoFrame>> {
         match &self.layers[..] {
-            [only] if only.placement == Placement::default() && only.own_size.is_none() && only.effect == Effect::default() && only.frame.alpha.is_none() => Some(&only.frame),
+            [only] if only.placement == Placement::default() && only.own_size.is_none() && only.effect == Effect::default() && only.look.is_plain() && only.frame.alpha.is_none() => Some(&only.frame),
             _ => None,
         }
     }
@@ -509,7 +538,16 @@ pub fn preview_try_placement(preview: State<'_, Preview>, clip: ClipId, placemen
         return Err("a placement must be made of numbers".into());
     }
     // Left to finish what it's drawing, so the clips below don't come and go.
-    preview.send(PlayerCmd::TryPlacement(placement.map(|p| (clip, p.clamped()))))
+    preview.send(PlayerCmd::Try(placement.map(|p| (clip, Trying::Placement(p.clamped())))))
+}
+
+/// As [`preview_try_placement`], for a clip's colours.
+#[tauri::command]
+pub fn preview_try_grade(preview: State<'_, Preview>, clip: ClipId, grade: Option<Grade>) -> Result<(), String> {
+    if grade.as_ref().is_some_and(|g| !g.is_finite()) {
+        return Err("a change to colour must be made of numbers".into());
+    }
+    preview.send(PlayerCmd::Try(grade.map(|g| (clip, Trying::Grade(g.clamped())))))
 }
 
 /// Loops playback over `[start, end]` timeline seconds; `None` stops.

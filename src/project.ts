@@ -29,6 +29,8 @@ export type Clip = {
   sound: boolean;
   level: Level;
   placement: Placement;
+  /// Left out when it is as shot.
+  grade?: Grade;
   title?: Title;
   /// How it comes on, from the clip before it when they meet, and goes off.
   enter?: Transition;
@@ -66,6 +68,21 @@ export type Placement = { x: number; y: number; scale: number; rotation: number;
 export type Crop = { left: number; top: number; right: number; bottom: number };
 /// Sides and values left out stay as they are.
 export type PlacementChange = Partial<Omit<Placement, "crop">> & { crop?: Partial<Crop> };
+/// How a clip's colours are changed: stops of exposure, the rest from -1 to 1,
+/// and a `.cube` file, `amount` of which (0 to 1) comes first. See grade.rs.
+export type Grade = {
+  exposure: number;
+  contrast: number;
+  highlights: number;
+  shadows: number;
+  temperature: number;
+  tint: number;
+  saturation: number;
+  lut?: { path: string; amount: number };
+};
+export const AS_SHOT: Grade = { exposure: 0, contrast: 0, highlights: 0, shadows: 0, temperature: 0, tint: 0, saturation: 0 };
+/// What is left out stays as it is, and a null LUT is taken off.
+export type GradeChange = Partial<Omit<Grade, "lut">> & { lut?: Grade["lut"] | null };
 /// How loud a clip is: decibels (-60 is silent), and fades in flicks.
 export type Level = { gain: number; fadeIn: number; fadeOut: number };
 export type TrackKind = "video" | "audio";
@@ -161,6 +178,8 @@ export type Edit =
   /// What is left out of `change` stays as it is, or with `reset` goes back
   /// to filling the frame.
   | { kind: "place"; clips: number[]; change: PlacementChange; reset: boolean }
+  /// With `reset`, what is left out goes back to as shot.
+  | { kind: "grade"; clips: number[]; change: GradeChange; reset: boolean }
   | { kind: "addTitle"; at: number; style: TitleStyle }
   /// What is left out of `change` stays as it is.
   | { kind: "setTitle"; clips: number[]; change: TitleChange }

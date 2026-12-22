@@ -34,6 +34,7 @@ use crate::index::{Index, stills};
 use crate::index::transcript::{Status as TranscriptStatus, Transcripts};
 use crate::project::changeset::{Intent, Mark};
 use crate::project::edit::Edge;
+use crate::project::grade::GradeChange;
 use crate::project::session::{CropChange, Edit, NewTransition, PlacementChange, Session};
 use crate::project::{
     Align, ClipId, CueClass, CueEntry, CueKey, CueKind, CueRef, Direction, MediaId, Passage, Placement, Project, TitleChange, TitleStyle, TrackId, TrackKind, TransitionKind,
@@ -484,6 +485,32 @@ pub struct SetPicture {
     label: Option<String>,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SetColour {
+    clips: Vec<u64>,
+    /// Stops brighter, or negative for darker, from -5 to 5. Half a stop is
+    /// already plain to see. Anything not given stays as it is.
+    exposure: Option<f64>,
+    /// This and the rest go from -1 to 1, where 0 is as shot. A tenth or two
+    /// is usually enough.
+    contrast: Option<f64>,
+    /// The bright parts: negative brings back a bright sky or window.
+    highlights: Option<f64>,
+    /// The dark parts: positive lifts them.
+    shadows: Option<f64>,
+    /// Warmer (more orange), or negative for cooler (more blue).
+    temperature: Option<f64>,
+    /// More magenta, or negative for more green.
+    tint: Option<f64>,
+    /// -1 is black and white.
+    saturation: Option<f64>,
+    /// Put all of those back as shot first. A LUT the user chose stays.
+    #[serde(default)]
+    reset: bool,
+    label: Option<String>,
+}
+
 /// How much to cut off each side, as a part of the picture's own width or
 /// height from 0 to 1. What is left stays where it was, and sides not given
 /// stay as they are.
@@ -921,6 +948,7 @@ fn describe(project: &Project) -> serde_json::Value {
                 "fadeIn": secs(c.level.fade_in),
                 "fadeOut": secs(c.level.fade_out),
                 "picture": (t.kind == TrackKind::Video && c.placement != Placement::default()).then_some(c.placement),
+                "colour": (t.kind == TrackKind::Video && !c.grade.is_neutral()).then_some(&c.grade),
                 "transitionIn": t.entering(i).as_ref().map(transition),
                 "transitionOut": t.leaving(i).as_ref().map(transition),
             })).collect::<Vec<_>>(),
@@ -1635,6 +1663,23 @@ impl Tools {
         self.propose_edit(&context, p.label, "Change the picture", Edit::Place { clips, change, reset: p.reset })
     }
 
+    #[tool(description = "Propose changing clips' colours: exposure, contrast, bright and dark parts, warmth, tint and saturation. For shots that are too dark, too blue, or don't match the ones beside them. Look at them with get_frames before and after.")]
+    fn set_colour(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<SetColour>) -> Result<CallToolResult, ErrorData> {
+        let clips = p.clips.into_iter().map(ClipId).collect();
+        let or = |v: Option<f64>| v.or(p.reset.then_some(0.0));
+        let change = GradeChange {
+            exposure: or(p.exposure),
+            contrast: or(p.contrast),
+            highlights: or(p.highlights),
+            shadows: or(p.shadows),
+            temperature: or(p.temperature),
+            tint: or(p.tint),
+            saturation: or(p.saturation),
+            lut: None,
+        };
+        self.propose_edit(&context, p.label, "Change the colour", Edit::Grade { clips, change, reset: false })
+    }
+
     #[tool(description = "Propose laying a video or still image from the project over what is on the timeline at a time, on a track above it, moving nothing. It fills the frame at first: get_timeline shows the new clip, and set_picture makes it smaller or moves it. A video's sound plays too; set_volume turns it down.")]
     fn place_on_top(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<PlaceOnTop>) -> Result<CallToolResult, ErrorData> {
         let edit = Edit::Overlay { media: MediaId(p.media), at: p.at, from: p.from, length: p.length };
@@ -1737,6 +1782,7 @@ impl ServerHandler for Tools {
                  choose one per sentence (check doubtful ones with get_frames), and assemble them. \
                  Screen and asset cues leave placeholders: get_shot_list says what the user must supply, and fill_shot places the files they bring. \
                  Lay pictures over others with place_on_top, and place, size and crop them with set_picture. \
+                 Fix or match shots' colours with set_colour. \
                  Put words on screen with add_title, such as for a script's text and card cues. \
                  Soften a change of subject with set_transition. \
                  Changes you ask for are proposals: they go into your changeset, which the user reviews and applies in \

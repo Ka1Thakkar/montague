@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::changeset::{Changeset, Intent, Proposal, intent_ops};
 use super::edit;
+use super::grade::{Grade, GradeChange};
 use super::model::{Clip, ClipId, Crop, EditError, History, Level, Media, MediaId, Placement, Op, Project, ScriptDoc, ScriptId, Settings, Track, TrackId, TrackKind, Transaction};
 use super::store::{self, StoreError};
 use super::speed::Speed;
@@ -95,6 +96,15 @@ pub enum Edit {
         clips: Vec<ClipId>,
         #[serde(default)]
         change: PlacementChange,
+        #[serde(default)]
+        reset: bool,
+    },
+    /// Changes clips' colours. What is left out stays as it is; with `reset`,
+    /// it goes back to as shot.
+    Grade {
+        clips: Vec<ClipId>,
+        #[serde(default)]
+        change: GradeChange,
         #[serde(default)]
         reset: bool,
     },
@@ -955,6 +965,7 @@ pub(super) fn edit_ops(project: &Project, edit: &Edit) -> Result<(&'static str, 
         Edit::Restore { media, from, to, at } => ("Restore Cut", restore(project, *media, *from, *to, *at)?),
         Edit::SetLevel { clips, gain, fade_in, fade_out } => ("Volume", set_level(project, clips, *gain, *fade_in, *fade_out)?),
         Edit::Place { clips, change, reset } => ("Change Picture", place(project, clips, change, *reset)?),
+        Edit::Grade { clips, change, reset } => ("Change Colour", grade(project, clips, change, *reset)?),
         Edit::Overlay { media, at, from, length } => ("Add on Top", overlay(project, *media, *at, *from, *length)?),
         Edit::PlaceMedia { media, at, track, insert } => ("Add Clip", place_media(project, *media, *at, *track, *insert)?),
         Edit::RemoveMedia { media } => ("Remove Media", remove_media(project, media)?),
@@ -1050,6 +1061,30 @@ fn place(project: &Project, clips: &[ClipId], change: &PlacementChange, reset: b
     Ok(ops)
 }
 
+fn grade(project: &Project, clips: &[ClipId], change: &GradeChange, reset: bool) -> Result<Vec<Op>, SessionError> {
+    let mut ids = clips.to_vec();
+    ids.sort();
+    ids.dedup();
+    // Titles have colours of their own.
+    let seen: Vec<(TrackId, &Clip)> =
+        ids.iter().filter_map(|&id| project.clip(id)).filter(|(t, c)| t.kind == TrackKind::Video && c.title.is_none()).map(|(t, c)| (t.id, c)).collect();
+    if seen.is_empty() {
+        return Err(SessionError::Nothing("no selected clip has a picture to colour"));
+    }
+    let mut ops = Vec::new();
+    for (track, c) in seen {
+        let grade = change.of(if reset { Grade::default() } else { c.grade.clone() });
+        if !grade.is_finite() {
+            return Err(SessionError::Nothing("changes to colour must be numbers"));
+        }
+        let grade = grade.clamped();
+        if grade != c.grade {
+            ops.push(Op::SetClip { track, clip: Clip { grade, ..c.clone() } });
+        }
+    }
+    Ok(ops)
+}
+
 fn overlay(project: &Project, media: MediaId, at: f64, from: Option<f64>, length: Option<f64>) -> Result<Vec<Op>, SessionError> {
     let m = project.media.get(&media).ok_or(EditError::UnknownMedia(media))?;
     if !m.has_video {
@@ -1076,6 +1111,7 @@ fn overlay(project: &Project, media: MediaId, at: f64, from: Option<f64>, length
         sound: true,
         level: Default::default(),
         placement: Default::default(),
+        grade: Default::default(),
         title: None,
         enter: None,
         exit: None,
@@ -1179,6 +1215,7 @@ fn add_title(project: &Project, at: f64, length: Option<f64>, style: TitleStyle,
         sound: false,
         level: Default::default(),
         placement: placement.clamped(),
+        grade: Default::default(),
         title: Some(title.clamped()),
         enter: None,
         exit: None,

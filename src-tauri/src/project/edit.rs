@@ -28,7 +28,7 @@ pub fn append(project: &Project, track: TrackId, media: MediaId) -> Result<Op, E
     let start = project.track(track).ok_or(EditError::UnknownTrack(track))?.end();
     let duration = project.media.get(&media).ok_or(EditError::UnknownMedia(media))?.duration;
     let id = ClipId(project.new_id());
-    Ok(Op::AddClip { track, clip: Clip { id, media, start, source_in: Time::ZERO, duration, sound: true, level: Default::default(), placement: Default::default(), title: None, enter: None, exit: None, speed: Default::default() } })
+    Ok(Op::AddClip { track, clip: Clip { id, media, start, source_in: Time::ZERO, duration, sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, enter: None, exit: None, speed: Default::default() } })
 }
 
 /// The track new footage or sound goes on: the lowest unlocked video track,
@@ -383,10 +383,11 @@ pub fn restore(project: &Project, cut: &Cut, from: Time, to: Time) -> Vec<Op> {
         // ends.
         let gain = before.or(after).map_or(0.0, |c| c.level.gain);
         let placement = before.or(after).map(|c| c.placement).unwrap_or_default();
+        let grade = before.or(after).map(|c| c.grade.clone()).unwrap_or_default();
         // It joins the clips either side when it reaches them.
         let join_before = before.filter(|b| back.is_some_and(|(_, from, _)| b.source_out() == from));
         let join_after = after
-            .filter(|a| a.sound == sound && a.level.gain == gain && a.placement == placement)
+            .filter(|a| a.sound == sound && a.level.gain == gain && a.placement == placement && a.grade == grade)
             .filter(|a| {
                 let slack = if speed.is_normal() { Time::ZERO } else { speed.media(frame) };
                 back.is_some_and(|(_, _, to)| to <= a.source_in && a.source_in - to <= slack)
@@ -419,7 +420,7 @@ pub fn restore(project: &Project, cut: &Cut, from: Time, to: Time) -> Vec<Op> {
                 let level = Level { gain, fade_in: Time::ZERO, fade_out: join_after.map_or(Time::ZERO, |a| a.level.fade_out) };
                 // Before the clip after, it's that clip that must not move.
                 let source_in = join_after.map_or(from, |a| a.source_out() - speed.media(duration));
-                let clip = Clip { id: ClipId(project.new_id()), media, start: at, source_in, duration, sound, level, placement, title: None, enter: join_after.and_then(|a| a.enter), exit, speed };
+                let clip = Clip { id: ClipId(project.new_id()), media, start: at, source_in, duration, sound, level, placement, grade, title: None, enter: join_after.and_then(|a| a.enter), exit, speed };
                 Op::AddClip { track: track.id, clip }
             }
         });

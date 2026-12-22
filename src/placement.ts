@@ -4,7 +4,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useShared } from "./shared";
-import type { Clip, Placement, PlacementChange, Project, Title } from "./project";
+import type { Clip, Edit, Grade, GradeChange, Placement, PlacementChange, Project, Title } from "./project";
 
 export const FILLING: Placement = { x: 0, y: 0, scale: 1, rotation: 0, opacity: 1, crop: { left: 0, top: 0, right: 0, bottom: 0 } };
 export const SMALLEST = 0.01;
@@ -56,38 +56,53 @@ export function shapeOf(project: Project, clip: Clip) {
   return project.media[String(clip.media)]?.aspect ?? project.settings.width / project.settings.height;
 }
 
-/// A placement being dragged or slid to: the preview draws it at once, and
-/// it becomes an edit, one step of undo, when let go.
+/// A clip's placement or colours, as they'd be.
+export type Tried = { clip: number; placement?: Placement; grade?: Grade };
+
+/// A change being dragged or slid to: the preview draws it at once, and it
+/// becomes an edit, one step of undo, when let go.
 export function usePlacing(project: Project | undefined, fail: (e: unknown) => void) {
-  const [tried, setTried] = useShared<{ clip: number; placement: Placement } | null>("tried", null);
+  const [tried, setTried] = useShared<Tried | null>("tried", null);
   const due = useRef(0);
   const show = useCallback(
-    (clip: number, placement: Placement | null) => {
+    ({ clip, placement, grade }: Tried) => {
       // The preview only needs the latest, once a frame.
       cancelAnimationFrame(due.current);
-      due.current = requestAnimationFrame(() => invoke("preview_try_placement", { clip, placement }).catch(fail));
+      due.current = requestAnimationFrame(() => {
+        // With neither, it goes back to how the project has it.
+        (grade ? invoke("preview_try_grade", { clip, grade }) : invoke("preview_try_placement", { clip, placement: placement ?? null })).catch(fail);
+      });
     },
     [fail],
   );
   const attempt = useCallback(
     (clip: number, placement: Placement | null) => {
       setTried(placement && { clip, placement });
-      show(clip, placement);
+      show({ clip, placement: placement ?? undefined });
     },
     [show, setTried],
   );
-  const place = useCallback(
-    async (clips: number[], change: PlacementChange, reset = false) => {
+  const attemptGrade = useCallback(
+    (clip: number, grade: Grade | null) => {
+      setTried(grade && { clip, grade });
+      show({ clip, grade: grade ?? undefined });
+    },
+    [show, setTried],
+  );
+  const finish = useCallback(
+    async (edit: Edit & { clips: number[] }) => {
       cancelAnimationFrame(due.current);
-      await invoke("project_edit", { edit: { kind: "place", clips, change, reset } }).catch(fail);
+      await invoke("project_edit", { edit }).catch(fail);
       // Back to the project's own, whether or not the edit went in.
       setTried(null);
-      show(clips[0], null);
+      show({ clip: edit.clips[0] });
     },
     [fail, show, setTried],
   );
+  const place = useCallback((clips: number[], change: PlacementChange, reset = false) => finish({ kind: "place", clips, change, reset }), [finish]);
+  const grade = useCallback((clips: number[], change: GradeChange, reset = false) => finish({ kind: "grade", clips, change, reset }), [finish]);
   // The project changed some other way, such as an undo, mid-drag.
   useEffect(() => setTried(null), [project, setTried]);
   useEffect(() => () => cancelAnimationFrame(due.current), []);
-  return { tried, attempt, place };
+  return { tried, attempt, place, attemptGrade, grade };
 }

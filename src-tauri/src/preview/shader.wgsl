@@ -19,6 +19,15 @@ struct Params {
     soften: u32,
     // A colour to mix it with, and in w, how much of it.
     tint: vec4<f32>,
+    // What red, green and blue are multiplied by, and in w, whether the
+    // colours are changed at all besides by the LUT.
+    gain: vec4<f32>,
+    // Contrast as a slope, then highlights, shadows and saturation.
+    tone: vec4<f32>,
+    // The colours at the LUT's first place, and in w, how much of it.
+    lut_from: vec4<f32>,
+    // Those at its last, and in w, its size.
+    lut_to: vec4<f32>,
 };
 
 @group(0) @binding(0) var tex_y: texture_2d<f32>;
@@ -27,6 +36,7 @@ struct Params {
 @group(0) @binding(3) var samp: sampler;
 @group(0) @binding(4) var<uniform> params: Params;
 @group(0) @binding(5) var tex_a: texture_2d<f32>;
+@group(1) @binding(0) var tex_lut: texture_3d<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -66,8 +76,34 @@ fn colour(uv: vec2<f32>) -> vec4<f32> {
         rgb = vec3(y + 1.402 * v, y - 0.344136 * u - 0.714136 * v, y + 1.772 * u);
     }
     let a = textureSampleLevel(tex_a, samp, uv, 0.0).r;
-    let mixed = mix(clamp(rgb, vec3(0.0), vec3(1.0)), params.tint.rgb, params.tint.w);
-    return vec4(mixed * a, a);
+    return vec4(clamp(rgb, vec3(0.0), vec3(1.0)) * a, a);
+}
+
+const LUMA = vec3(0.2126, 0.7152, 0.0722);
+
+// The clip's own change of colour (see grade.rs).
+fn grade(rgb: vec3<f32>) -> vec3<f32> {
+    var c = rgb;
+    if (params.lut_from.w > 0.0) {
+        let size = params.lut_to.w;
+        let at = clamp((c - params.lut_from.rgb) / (params.lut_to.rgb - params.lut_from.rgb), vec3(0.0), vec3(1.0));
+        // From the middle of the first texel to that of the last.
+        let to = textureSampleLevel(tex_lut, samp, (at * (size - 1.0) + 0.5) / size, 0.0).rgb;
+        c = mix(c, to, params.lut_from.w);
+    }
+    if (params.gain.w == 0.0) {
+        return c;
+    }
+    c = max((c * params.gain.rgb - 0.5) * params.tone.x + 0.5, vec3(0.0));
+    // Bright and dark parts by how bright a pixel is, so its hue stays. The
+    // curves never turn back on themselves: brighter stays brighter.
+    let y = clamp(dot(c, LUMA), 0.0, 1.0);
+    let highlights = params.tone.y * select(1.0, 1.8, params.tone.y < 0.0);
+    let shadows = params.tone.z * select(1.0, 1.8, params.tone.z > 0.0);
+    let dark = 1.0 - y;
+    c *= 1.0 + shadows * dark * dark * dark + highlights * dark * y * y;
+    c = mix(vec3(dot(c, LUMA)), c, params.tone.w);
+    return clamp(c, vec3(0.0), vec3(1.0));
 }
 
 @fragment
@@ -90,5 +126,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // The outermost pixel fades, so turned edges aren't jagged.
     let inside = clamp(min(in.across, 1.0 - in.across) / max(fwidth(in.across), vec2(1e-6)) + 0.5, vec2(0.0), vec2(1.0));
     let edge = select(1.0, inside.x * inside.y, params.soften == 1u);
-    return sum / f32(n * n) * params.opacity * edge;
+    let drawn = sum / f32(n * n);
+    var rgb = drawn.rgb;
+    if ((params.gain.w != 0.0 || params.lut_from.w > 0.0) && drawn.a > 0.0) {
+        rgb = grade(rgb / drawn.a) * drawn.a;
+    }
+    rgb = mix(rgb, params.tint.rgb * drawn.a, params.tint.w);
+    return vec4(rgb, drawn.a) * params.opacity * edge;
 }

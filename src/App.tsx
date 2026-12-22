@@ -1086,7 +1086,7 @@ function App({ panel }: { panel?: Panel }) {
       (project?.tracks ?? []).flatMap((t) => (t.kind !== "video" || t.locked ? [] : t.clips.filter((c) => selection.has(c.id)))),
     [project, selection],
   );
-  const { tried, attempt, place } = usePlacing(project, fail);
+  const { tried, attempt, place, attemptGrade, grade } = usePlacing(project, fail);
   /// The transition last pressed, for the inspector to bring into view.
   const [asked, setAsked] = useShared<{ clip: number; edge: ClipEdge } | null>("transition", null);
   const showTransition = useCallback((clip: number, at: ClipEdge) => {
@@ -1266,6 +1266,8 @@ function App({ panel }: { panel?: Panel }) {
               tried={tried}
               onTry={attempt}
               onPlace={place}
+              onTryGrade={attemptGrade}
+              onGrade={grade}
               onEdit={edit}
               asked={asked}
               onProject={() => (main ? setDialog("project") : inMain("project_settings"))}
@@ -1559,7 +1561,7 @@ function App({ panel }: { panel?: Panel }) {
                     frame={project.settings}
                     size={titleSize ?? sizeIn(1, shapeOf(project, placing), project.settings.width / project.settings.height)}
                     view={view}
-                    placement={tried?.clip === placing.id ? tried.placement : placing.placement}
+                    placement={(tried?.clip === placing.id && tried.placement) || placing.placement}
                     onTry={(placement) => attempt(placing.id, placement)}
                     onPlace={(change) => place([placing.id], change)}
                   />
