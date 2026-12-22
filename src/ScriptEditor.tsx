@@ -100,6 +100,11 @@ export function revealInScript(from: number, to: number) {
   reveal?.(from, to);
 }
 
+/// Sends what was typed in the last moment to the project, before the
+/// window closes.
+let flush: (() => Promise<unknown>) | null = null;
+export const flushScript = async () => void (await flush?.());
+
 let saveHook: () => void = () => {};
 Vim.defineEx("write", "w", () => saveHook());
 
@@ -151,14 +156,16 @@ export function ScriptEditor({
           .catch(callbacks.current.onError);
       }, PARSE_DELAY);
     };
+    const sendNow = async (v: EditorView) => {
+      clearTimeout(sendTimer);
+      const doc = v.state.doc.toString();
+      if (doc === known.current) return;
+      known.current = doc;
+      await invoke("script_type", { id: scriptId, source: doc }).catch(callbacks.current.onError);
+    };
     const send = (v: EditorView) => {
       clearTimeout(sendTimer);
-      sendTimer = window.setTimeout(() => {
-        const doc = v.state.doc.toString();
-        if (doc === known.current) return;
-        known.current = doc;
-        invoke("script_type", { id: scriptId, source: doc }).catch(callbacks.current.onError);
-      }, TYPING_DELAY);
+      sendTimer = window.setTimeout(() => sendNow(v), TYPING_DELAY);
     };
     known.current = source;
     const v = new EditorView({
@@ -194,15 +201,14 @@ export function ScriptEditor({
       v.dispatch({ selection: { anchor: Math.min(from, end), head: end }, effects: EditorView.scrollIntoView(from, { y: "center" }) });
       v.focus();
     };
+    const flushThis = () => sendNow(v);
+    flush = flushThis;
     parse(v);
     return () => {
       // Whatever was typed in the last moment still goes to the project.
       clearTimeout(parseTimer);
-      if (sendTimer) {
-        clearTimeout(sendTimer);
-        const doc = v.state.doc.toString();
-        if (doc !== known.current) invoke("script_type", { id: scriptId, source: doc }).catch(callbacks.current.onError);
-      }
+      if (sendTimer) sendNow(v);
+      if (flush === flushThis) flush = null;
       if (focused === v) focused = null;
       if (view.current === v) view.current = null;
       reveal = null;

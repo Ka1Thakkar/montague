@@ -516,6 +516,8 @@ pub fn menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
     menu.append(&mark)?;
 
     let view = SubmenuBuilder::new(app, "View")
+        .item(&item("palette", "Ask or Find…", Some("CmdOrCtrl+K"))?)
+        .separator()
         .item(&item("toggle_proxies", "Preview from Proxies", None)?)
         .item(&item("toggle_safe_areas", "Safe Areas", None)?)
         .build()?;
@@ -528,6 +530,7 @@ pub fn menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         .item(&item("pop_agent", "Agent", Some("CmdOrCtrl+Alt+Shift+3"))?)
         .item(&item("pop_timeline", "Timeline", Some("CmdOrCtrl+Alt+Shift+4"))?)
         .item(&item("pop_preview", "Preview", Some("CmdOrCtrl+Alt+Shift+5"))?)
+        .item(&item("pop_script", "Script", Some("CmdOrCtrl+Alt+Shift+6"))?)
         .build()?;
     let window = SubmenuBuilder::new(app, "Window")
         .minimize()

@@ -12,10 +12,11 @@ struct Panel {
     least: (f64, f64),
 }
 
-const PANELS: [Panel; 4] = [
+const PANELS: [Panel; 5] = [
     Panel { label: "timeline", title: "Montague Timeline", size: (1280.0, 420.0), least: (560.0, 220.0) },
     Panel { label: "inspector", title: "Montague Inspector", size: (360.0, 720.0), least: (280.0, 320.0) },
     Panel { label: "media", title: "Montague Media", size: (340.0, 640.0), least: (260.0, 280.0) },
+    Panel { label: "script", title: "Montague Script", size: (1180.0, 780.0), least: (860.0, 420.0) },
     Panel { label: "agent", title: "Montague Agent", size: (420.0, 720.0), least: (320.0, 360.0) },
 ];
 

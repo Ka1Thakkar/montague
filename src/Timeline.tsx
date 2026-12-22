@@ -3,8 +3,9 @@ import { Filmstrip, NARROW, Waveform } from "./ClipArt";
 import { Icon } from "./Icon";
 import { onTime, position, usePlayback } from "./playback";
 import type { Span } from "./review";
-import { passages } from "./transitions";
-import { baseName, Clip, clipName, sourceOut, speedName, speedOf, type Cut, type Edit, filled, markerTimes, type Media, Project, secs, Track } from "./project";
+import type { Carried } from "./carry";
+import { joins, passages, suits, type Join } from "./transitions";
+import { baseName, Clip, clipName, sourceOut, speedName, speedOf, type Cut, type Edit, filled, FLICKS_PER_SECOND, markerTimes, type Media, Project, secs, Track } from "./project";
 
 /// Width of the track name column, px.
 const HEAD = 128;
@@ -18,6 +19,8 @@ const LABEL_GAP = 90;
 const STEPS = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800, 3600];
 /// A drag snaps to the playhead and clip edges within this distance, px.
 const SNAP_PX = 8;
+/// How long a title is when it's added, seconds (see session.rs).
+const TITLE_SECS = 4;
 /// A press on a clip becomes a drag after moving this far, px.
 const DRAG_PX = 3;
 
@@ -30,7 +33,8 @@ type Drag =
 
 /// Where a file dragged from the project's media would land: on `track`, or
 /// where there is room when null.
-export type Drop = { track: number | null; at: number };
+/// Where something dragged here would land; a transition, at `join`.
+export type Drop = { track: number | null; at: number; join?: Join };
 
 type Props = {
   project: Project;
@@ -57,9 +61,9 @@ type Props = {
   picture: boolean;
   /// Set to what says where a file held at a point on the page would land;
   /// null when it can't.
-  dropAt: React.RefObject<((x: number, y: number, media: Media) => Drop | null) | null>;
+  dropAt: React.RefObject<((x: number, y: number, item: Carried) => Drop | null) | null>;
   /// The file being dragged here, and where it would land.
-  dropping: (Drop & { media: Media }) | null;
+  dropping: (Drop & { item: Carried }) | null;
   /// Buttons for the bar above it, and what goes under that bar.
   tools: ReactNode;
   /// In a window of its own, with the tools for its title bar.
@@ -372,17 +376,24 @@ export function Timeline({ project, duration, fps, selection, onSelect, onSeek, 
     return Math.min(Math.max(0, Math.round(t * fps) / fps), duration);
   };
 
-  dropAt.current = (x, y, media) => {
+  dropAt.current = (x, y, item) => {
     const el = scrollRef.current;
     const box = el?.getBoundingClientRect();
     if (!el || !box || picture || x < box.left + HEAD || x > box.right || y < box.top || y > box.bottom) return null;
     const row = document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-track]");
     const track = project.tracks.find((t) => t.id === Number(row?.dataset.track));
-    if (track && (track.locked || !(track.kind === "video" ? media.hasVideo : media.hasAudio))) return null;
+    if (item.kind === "transition") {
+      if (!track || track.locked || !suits(item.transition, track)) return null;
+      const under = ((x - contentRef.current!.getBoundingClientRect().left - HEAD) / pps) * FLICKS_PER_SECOND;
+      const join = joins(track).reduce<Join | null>((best, j) => (best && Math.abs(best.at - under) <= Math.abs(j.at - under) ? best : j), null);
+      return join && { track: null, at: secs(join.at), join };
+    }
+    const media = item.kind === "media" ? item.media : null;
+    if (media && track && (track.locked || !(track.kind === "video" ? media.hasVideo : media.hasAudio))) return null;
     const at = Math.max(0, (x - contentRef.current!.getBoundingClientRect().left - HEAD) / pps);
     // Either end snaps to the playhead and the clips, as a clip's do.
     const points = [0, position().time, ...project.tracks.flatMap((t) => t.clips.flatMap((c) => [secs(c.start), secs(c.start + c.duration)]))];
-    const length = secs(media.duration);
+    const length = media ? secs(media.duration) : TITLE_SECS;
     let by = Math.round(at * fps) / fps - at;
     let near = SNAP_PX / pps;
     for (const p of points)
@@ -391,7 +402,8 @@ export function Timeline({ project, duration, fps, selection, onSelect, onSeek, 
           near = Math.abs(p - edge);
           by = p - edge;
         }
-    return { track: track?.id ?? null, at: at + by };
+    // A title goes on top wherever it's let go.
+    return { track: (media && track?.id) ?? null, at: at + by };
   };
 
   // Press on the ruler or an empty part of a track: move the playhead there
@@ -674,9 +686,9 @@ export function Timeline({ project, duration, fps, selection, onSelect, onSeek, 
                 />
               );
             })}
-            {dropping?.track === track.id && (
-              <div className={`tl-drop ${track.kind}`} style={{ left: dropping.at * pps, width: Math.max(2, secs(dropping.media.duration) * pps - 1) }}>
-                {baseName(dropping.media.path)}
+            {dropping?.track === track.id && dropping.item.kind === "media" && (
+              <div className={`tl-drop ${track.kind}`} style={{ left: dropping.at * pps, width: Math.max(2, secs(dropping.item.media.duration) * pps - 1) }}>
+                {baseName(dropping.item.media.path)}
               </div>
             )}
             {!drag &&

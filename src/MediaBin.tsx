@@ -1,7 +1,17 @@
 import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
 import { onMedia, picture, want, wantNothing } from "./clipMedia";
 import { Icon } from "./Icon";
-import { baseName, type Edit, type Media, type Project, secs } from "./project";
+import type { Carried } from "./carry";
+import { Library, TITLES, TRANSITIONS } from "./Library";
+import { useBinTab, type BinTab } from "./prefs";
+import { baseName, type Edit, type Media, type Project, secs, type TitleStyle, type Transition } from "./project";
+import { useShared } from "./shared";
+
+const TABS: [BinTab, string][] = [
+  ["media", "Media"],
+  ["titles", "Titles"],
+  ["transitions", "Transitions"],
+];
 
 const length = (t: number) => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, "0")}`;
 
@@ -43,6 +53,9 @@ export function Thumb({ media }: { media: Media }) {
 export function MediaBin({
   project,
   missing,
+  onTitle,
+  onTransition,
+  everyCut,
   onImport,
   onEdit,
   onPlace,
@@ -54,17 +67,27 @@ export function MediaBin({
   project: Project;
   /// Files that aren't where they were.
   missing: Set<number>;
+  /// Adds a title at the playhead.
+  onTitle: (style: TitleStyle) => void;
+  /// Adds a transition at the cut nearest the playhead, or at every one.
+  onTransition: (kind: Transition["kind"], where: "nearest" | "every") => void;
+  /// What `every` would be.
+  everyCut: string;
   onImport: () => void;
   onEdit: (edit: Edit) => void;
   onPlace: (media: number, how: "end" | "insert" | "over") => void;
   onRelink: (media: Media) => void;
   /// A file was pressed, and may be dragged to the timeline.
-  onCarry: (e: React.PointerEvent, media: Media) => void;
+  onCarry: (e: React.PointerEvent, item: Carried) => void;
   /// Both missing when it is in a window of its own.
   onDetach?: () => void;
   onClose?: () => void;
 }) {
-  const [picked, setPicked] = useState<number | null>(null);
+  const [picked, setPicked] = useShared<number | null>("bin.picked", null);
+  const [tab, setTab] = useBinTab();
+  const [style, setStyle] = useState<TitleStyle | null>(null);
+  const [kind, setKind] = useState<Transition["kind"] | null>(null);
+  const [query, setQuery] = useState("");
   const uses = useMemo(() => {
     const count = new Map<number, number>();
     for (const t of project.tracks) for (const c of t.clips) if (!c.title) count.set(c.media, (count.get(c.media) ?? 0) + 1);
@@ -75,17 +98,27 @@ export function MediaBin({
     [project],
   );
   const unused = files.filter((m) => !uses.has(m.id));
-  const chosen = files.find((m) => m.id === picked);
+  const wanted = query.trim().toLowerCase();
+  const listed = wanted ? files.filter((m) => baseName(m.path).toLowerCase().includes(wanted)) : files;
+  const chosen = listed.find((m) => m.id === picked);
+  // One picked from elsewhere, such as ⌘K, comes into view.
+  const list = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (tab === "media" && picked !== null) list.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });
+  }, [tab, picked]);
   const inUse = chosen ? (uses.get(chosen.id) ?? 0) : 0;
   const lost = chosen !== undefined && missing.has(chosen.id);
   return (
     <section className="bin" aria-label="Media">
       <div className="bin-head" data-tauri-drag-region={onClose ? undefined : true}>
-        <b>Media</b>
+        <div className="side-tabs" role="tablist" aria-label="Things to add">
+          {TABS.map(([t, name]) => (
+            <button key={t} role="tab" aria-selected={t === tab} onClick={() => setTab(t)}>
+              {name}
+            </button>
+          ))}
+        </div>
         <span className="spacer" />
-        <button className="ghost icon" onClick={onImport} aria-label="Add files to the project" title="Add files to the project, without putting them on the timeline">
-          <Icon name="plus" />
-        </button>
         {onDetach && (
           <button className="ghost icon" onClick={onDetach} aria-label="Pop out" title="Open the media in a window of its own, for another screen (⇧⌥⌘1). Closing it puts it back.">
             <Icon name="pop" />
@@ -97,9 +130,46 @@ export function MediaBin({
           </button>
         )}
       </div>
-      <div className="bin-list" role="listbox" aria-label="Files" onPointerDown={(e) => e.target === e.currentTarget && setPicked(null)}>
-        {files.length === 0 && <p className="faint">Files you add show up here.</p>}
-        {files.map((m) => {
+      {tab === "titles" && (
+        <>
+          <Library label="Titles" kinds={TITLES} className="lib-title" picked={style} onPick={setStyle} onAdd={onTitle} carried={(style) => ({ kind: "title", style })} onCarry={onCarry} />
+          {style && (
+            <div className="bin-actions">
+              <button onClick={() => onTitle(style)} title="Add it over the picture at the playhead (double-click)">
+                Add at playhead
+              </button>
+            </div>
+          )}
+        </>
+      )}
+      {tab === "transitions" && (
+        <>
+          <Library label="Transitions" kinds={TRANSITIONS} className="lib-trans" picked={kind} onPick={setKind} onAdd={(k) => onTransition(k, "nearest")} carried={(transition) => ({ kind: "transition", transition })} onCarry={onCarry} />
+          {kind && (
+            <div className="bin-actions">
+              <button onClick={() => onTransition(kind, "nearest")} title="Add it at the cut nearest the playhead, of the selected clips if there are any (double-click)">
+                Nearest cut
+              </button>
+              <button onClick={() => onTransition(kind, "every")} title={everyCut}>
+                Every cut
+              </button>
+            </div>
+          )}
+        </>
+      )}
+      {tab === "media" && (<>
+      <div className="bin-find">
+        <label>
+          <Icon name="search" />
+          <input type="text" aria-label="Search the files" placeholder="Search" value={query} onChange={(e) => setQuery(e.currentTarget.value)} onKeyDown={(e) => e.key === "Escape" && (query ? setQuery("") : e.currentTarget.blur())} />
+        </label>
+        <button className="ghost icon" onClick={onImport} aria-label="Add files to the project" title="Add files to the project, without putting them on the timeline">
+          <Icon name="plus" />
+        </button>
+      </div>
+      <div className="bin-list" ref={list} role="listbox" aria-label="Files" onPointerDown={(e) => e.target === e.currentTarget && setPicked(null)}>
+        {files.length === 0 ? <p className="faint">Files you add show up here.</p> : !listed.length && <p className="faint">No file has that in its name.</p>}
+        {listed.map((m) => {
           const n = uses.get(m.id) ?? 0;
           return (
             <div
@@ -111,7 +181,7 @@ export function MediaBin({
               title={m.path}
               onPointerDown={(e) => {
                 setPicked(m.id);
-                if (!missing.has(m.id)) onCarry(e, m);
+                if (!missing.has(m.id)) onCarry(e, { kind: "media", media: m });
               }}
               onFocus={() => setPicked(m.id)}
               onDoubleClick={() => !missing.has(m.id) && onPlace(m.id, "end")}
@@ -171,6 +241,7 @@ export function MediaBin({
           )
         )}
       </div>}
+      </>)}
     </section>
   );
 }

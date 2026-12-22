@@ -118,6 +118,37 @@ pub fn transcript_get(speech: State<'_, Speech>, media: PathBuf) -> Option<trans
     speech.transcripts.get(&media).map(|t| (*t).clone())
 }
 
+#[derive(serde::Serialize)]
+pub struct Said {
+    media: PathBuf,
+    #[serde(flatten)]
+    found: transcript::Match,
+}
+
+/// A file to search, and the parts of it that are in the cut, in seconds.
+#[derive(serde::Deserialize)]
+pub struct Searched {
+    path: PathBuf,
+    used: Vec<(f64, f64)>,
+}
+
+/// Where a phrase being typed is said in these files, those with transcripts:
+/// at most `limit` places, those in the cut first.
+#[tauri::command]
+pub async fn transcript_search(speech: State<'_, Speech>, phrase: String, media: Vec<Searched>, limit: usize) -> Result<Vec<Said>, String> {
+    let (mut said, mut unused) = (Vec::new(), Vec::new());
+    for Searched { path, used } in media {
+        let found = speech.transcripts.get(&path).map(|t| t.search_typed(&phrase)).unwrap_or_default();
+        for found in found {
+            let in_cut = used.iter().any(|&(from, to)| (from..to).contains(&found.start));
+            (if in_cut { &mut said } else { &mut unused }).push(Said { media: path.clone(), found });
+        }
+    }
+    said.append(&mut unused);
+    said.truncate(limit);
+    Ok(said)
+}
+
 #[tauri::command]
 pub fn speech_models(speech: State<'_, Speech>) -> SpeechModels {
     speech.models()

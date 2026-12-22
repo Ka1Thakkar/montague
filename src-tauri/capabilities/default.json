@@ -8,7 +8,8 @@
     "agent",
     "timeline",
     "inspector",
-    "media"
+    "media",
+    "script"
   ],
   "permissions": [
     "core:default",

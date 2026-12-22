@@ -33,3 +33,44 @@ export function transitionAt(track: Track, clip: Clip, edge: "start" | "end"): T
   const next = track.clips[track.clips.findIndex((c) => c.id === clip.id) + 1];
   return (next?.start === endOf(clip) ? next.enter : undefined) ?? clip.exit;
 }
+
+/// Sound can only fade: across a cut, or to silence.
+export const suits = (kind: Transition["kind"], track: Track) => track.kind === "video" || kind === "dissolve" || kind === "dip";
+
+/// A place a transition can go: where a clip starts, or ends with nothing
+/// right after it. `at` is in flicks.
+export type Join = { clip: number; edge: "start" | "end"; at: number };
+
+export function joins(track: Track): Join[] {
+  return track.clips.flatMap((clip, i) => {
+    const start: Join = { clip: clip.id, edge: "start", at: clip.start };
+    return track.clips[i + 1]?.start === endOf(clip) ? [start] : [start, { clip: clip.id, edge: "end", at: endOf(clip) }];
+  });
+}
+
+/// The join nearest `at`, flicks: one of the `selected` clips' when some
+/// are, and otherwise any picture's, the lowest track's when several are as
+/// near.
+export function nearestJoin(tracks: Track[], at: number, selected: Set<number>): Join | null {
+  const open = tracks.filter((t) => !t.locked);
+  const chosen = open.flatMap((t) => (t.clips.some((c) => selected.has(c.id)) ? endsOf(t, selected) : []));
+  const all = chosen.length ? chosen : open.filter((t) => t.kind === "video").flatMap(joins).reverse();
+  return all.reduce<Join | null>((best, j) => (best && Math.abs(best.at - at) <= Math.abs(j.at - at) ? best : j), null);
+}
+
+/// Both ends of the selected clips; the end of one is the start of the next
+/// when that follows right on.
+function endsOf(track: Track, selected: Set<number>): Join[] {
+  const all = joins(track);
+  return track.clips.filter((c) => selected.has(c.id)).flatMap((c) => all.filter((j) => j.at === c.start || j.at === endOf(c)));
+}
+
+/// The clips that follow right on from another: the selected ones among
+/// them, or every one on the lowest unlocked picture track.
+export function joined(tracks: Track[], selected: Set<number>): number[] {
+  const open = tracks.filter((t) => !t.locked);
+  const follows = (t: Track) => t.clips.filter((c, i) => i > 0 && endOf(t.clips[i - 1]) === c.start);
+  if (selected.size) return open.flatMap(follows).filter((c) => selected.has(c.id)).map((c) => c.id);
+  const main = open.filter((t) => t.kind === "video" && t.clips.length).pop();
+  return main ? follows(main).map((c) => c.id) : [];
+}

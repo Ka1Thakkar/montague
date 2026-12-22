@@ -138,6 +138,7 @@ pub fn run() {
             agents::agent_close_conversation,
             speech::transcript_statuses,
             speech::transcript_get,
+            speech::transcript_search,
             speech::speech_models,
             speech::speech_model_use,
             speech::speech_model_download,

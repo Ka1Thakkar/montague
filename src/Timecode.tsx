@@ -5,7 +5,7 @@ import { formatTime } from "./project";
 /// A typed timecode as timeline seconds. Accepts the displayed form
 /// (`m:ss:ff`, or `h:mm:ss:ff`, `ss:ff`), plain seconds (`12.5`), and
 /// seconds relative to `now` (`+2`, `-0.5`). `null` if it doesn't parse.
-function parseTimecode(text: string, fps: number, now: number): number | null {
+export function parseTimecode(text: string, fps: number, now: number): number | null {
   const t = text.trim();
   if (/^[+-]\d+(\.\d+)?$/.test(t)) return now + Number(t);
   if (/^\d+(\.\d+)?$/.test(t)) return Number(t);

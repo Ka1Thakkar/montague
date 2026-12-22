@@ -4,10 +4,11 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import type { Carried } from "./carry";
 
 /// The panels a window shows by itself, sharing what the user is doing with
 /// the main one.
-const PANELS = ["timeline", "inspector", "media"] as const;
+const PANELS = ["timeline", "inspector", "media", "script"] as const;
 export type Panel = (typeof PANELS)[number];
 export const isPanel = (label: string): label is Panel => (PANELS as readonly string[]).includes(label);
 
@@ -45,9 +46,9 @@ async function pageOrigin() {
   return { x: at.x / scale, y: at.y / scale + Math.max(0, size.height / scale - window.innerHeight) };
 }
 
-/// A file dragged from another window's media list: where on the desktop,
+/// Something dragged from the media in another window: where on the desktop,
 /// and whether it was let go there.
-export type Carry = { media: number; x: number; y: number; done: boolean };
+export type Carry = { item: Carried; x: number; y: number; done: boolean };
 
 /// Calls `over` with where in this page a drag from another window is, and
 /// with null when it ends elsewhere.

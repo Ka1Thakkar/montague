@@ -5,16 +5,22 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow, Window } from "@tauri-apps/api/window";
 import { ask, open, save } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
-import { duration as projectDuration, formatTime, FLICKS_PER_SECOND, fps as rateFps, baseName, projectName, secs, Snapshot, type Copied, type Edit, type Media, type Project, type ScriptDoc, type TitleStyle } from "./project";
+import { duration as projectDuration, formatTime, FLICKS_PER_SECOND, fps as rateFps, baseName, projectName, secs, Snapshot, type Copied, type Edit, type Media, type Project, type ScriptDoc, type Transition, markerTimes, clipName, type TitleStyle } from "./project";
 import { Timeline, type Drop } from "./Timeline";
 import { ReviewBar } from "./ReviewBar";
 import { CARRIES, useAway, useCarryIn, type Carry, type Panel } from "./panels";
 import { SHOW_PROPOSAL, sameMoment, useNewSession, useReview, type Focus } from "./review";
 import { followShared, useShared } from "./shared";
+import { carriedName, type Carried } from "./carry";
+import { COMMANDS } from "./commands";
+import { TITLES, TRANSITIONS } from "./Library";
+import { Palette, type Found } from "./Palette";
+import { joined, nearestJoin, suits, type Join } from "./transitions";
 import { AgentPanel } from "./AgentPanel";
 import { SpeechStatus, useSpeech } from "./Speech";
-import { Settings, type Section } from "./Settings";
-import { SPEEDS, useBin, useSide, type Side, useProxiesPref, useSafeAreas, useSpeed } from "./prefs";
+import { SECTIONS, Settings, type Section } from "./Settings";
+import { loadTheme, saveTheme, THEMES } from "./theme";
+import { SPEEDS, useBin, useBinTab, useSide, type Side, useProxiesPref, useSafeAreas, useSpeed } from "./prefs";
 import { nextShuttleRate } from "./shuttle";
 import { Guides, GuidesMenu } from "./Guides";
 import { useView } from "./view";
@@ -32,8 +38,8 @@ import { ProjectSettings } from "./ProjectSettings";
 import { MediaBin } from "./MediaBin";
 import { Inspector, type ClipEdge } from "./Inspector";
 import { shapeOf, sizeIn, usePlacing, useTitleSize } from "./placement";
-import { ScriptPage } from "./ScriptPage";
-import { editorUndo } from "./ScriptEditor";
+import { ScriptPage, type ScriptPlace } from "./ScriptPage";
+import { editorUndo, flushScript } from "./ScriptEditor";
 import { Icon } from "./Icon";
 import "./App.css";
 
@@ -150,7 +156,7 @@ function App({ panel }: { panel?: Panel }) {
   /// The open Settings section, or null when Settings is closed.
   const [settings, setSettings] = useState<Section | null>(null);
   /// A dialog over the page.
-  const [dialog, setDialog] = useState<"export" | "project" | null>(null);
+  const [dialog, setDialog] = useState<"export" | "project" | "palette" | null>(null);
   /// Something is over the main window's page: edits wait until it's closed.
   const [covered, setCovered] = useShared("covered", false);
   useEffect(() => {
@@ -160,7 +166,12 @@ function App({ panel }: { panel?: Panel }) {
   /// The window the preview picture is in.
   const [previewHost, setPreviewHost] = useState("main");
   const root = useRef<HTMLDivElement>(null);
-  const { layout, resize } = useLayout(root);
+  const { layout, resize, arrange } = useLayout(root);
+  const [, setBinTab] = useBinTab();
+  const [, setBinPicked] = useShared<number | null>("bin.picked", null);
+  /// A line of a script to show, wherever the Script page is.
+  const [scriptPlace, setScriptPlace] = useShared<ScriptPlace | null>("script.place", null);
+  const went = useCallback(() => setScriptPlace(null), [setScriptPlace]);
   const [page, setPage] = useState<Page>(() => (main && localStorage.getItem(PAGE_KEY) === "script" ? "script" : "edit"));
   useEffect(() => {
     if (main) localStorage.setItem(PAGE_KEY, page);
@@ -169,6 +180,14 @@ function App({ panel }: { panel?: Panel }) {
   const fail = useCallback((e: unknown) => setError(String(e)), []);
   const away = useAway(fail);
   const agentDetached = away.includes("agent");
+  // With the script in a window of its own, the main one is for the edit.
+  const scriptAway = away.includes("script");
+  useEffect(() => {
+    if (scriptAway) setPage("edit");
+    else if (main && scriptPlace) setPage("script");
+  }, [main, scriptAway, scriptPlace]);
+  /// Whether keys here are for writing, and the timeline is out of sight.
+  const writing = page === "script" || panel === "script";
   const openPanel = useCallback((panel: Panel | "agent") => void invoke("panel_open", { panel }).catch(fail), [fail]);
   const sideShown = docks[page];
   const setSideShown = useCallback((shown: boolean) => setDocks((d) => ({ ...d, [page]: shown })), [page, setDocks]);
@@ -234,7 +253,7 @@ function App({ panel }: { panel?: Panel }) {
     return proposedShown;
   }, [setPicked]);
   /// The pick whose moment has been gone to: it is only for that once.
-  const went = useRef(picked);
+  const wentTo = useRef(picked);
   /// What the preview was last told to play.
   const played = useRef<{ session: number | null; key: string | null; project: Project } | null>(null);
   useEffect(() => {
@@ -246,8 +265,8 @@ function App({ panel }: { panel?: Panel }) {
     if ((last?.key ?? null) === key) return;
     // Another project has no moments in common with the last one.
     const from = last?.session === session ? last.project : shown;
-    const to = picked !== went.current && picked?.key === reviewKey ? picked.at : undefined;
-    went.current = picked;
+    const to = picked !== wentTo.current && picked?.key === reviewKey ? picked.at : undefined;
+    wentTo.current = picked;
     const at = to ?? sameMoment(from, shown, position().time);
     moveTo(at);
     const focus = proposedShown ? review!.focus : { changeset: null, proposal: null };
@@ -277,6 +296,7 @@ function App({ panel }: { panel?: Panel }) {
   // happen to match the old one's.
   useNewSession(session, () => {
     setSelection(new Set());
+    setBinPicked(null);
     setMarks({ in: null, out: null });
   });
 
@@ -289,6 +309,15 @@ function App({ panel }: { panel?: Panel }) {
       return kept.size === s.size ? s : kept;
     });
   }, [main, project, setSelection]);
+
+  // What was typed just before the window closes is kept.
+  useEffect(() => {
+    if (panel !== "script") return;
+    const closing = getCurrentWindow().onCloseRequested(flushScript);
+    return () => {
+      closing.then((f) => f());
+    };
+  }, [panel]);
 
   useEffect(() => {
     if (!main) return;
@@ -463,23 +492,27 @@ function App({ panel }: { panel?: Panel }) {
     edit({ kind: "placeMedia", media, at: how === "end" ? undefined : position().time, insert: how === "insert" });
   };
 
-  /// A file held over the timeline from the media list, until it's let go.
-  const [carried, setCarried] = useState<{ media: Media; x: number; y: number; drop: Drop | null } | null>(null);
-  const dropping = useMemo(() => (carried?.drop ? { ...carried.drop, media: carried.media } : null), [carried]);
-  const dropAt = useRef<((x: number, y: number, media: Media) => Drop | null) | null>(null);
+  /// Something held over the timeline from the media panel, until it's let
+  /// go.
+  const [carried, setCarried] = useState<{ item: Carried; x: number; y: number; drop: Drop | null } | null>(null);
+  const dropping = useMemo(() => (carried?.drop ? { ...carried.drop, item: carried.item } : null), [carried]);
+  const dropAt = useRef<((x: number, y: number, item: Carried) => Drop | null) | null>(null);
   /// The same, dragged between windows.
   const [crossing, setCrossing] = useShared<Carry | null>("carry", null);
   const hasTimeline = panel === "timeline" || (main && page === "edit" && !away.includes("timeline"));
-  const land = (media: number, to: Drop) => edit({ kind: "placeMedia", media, at: to.at, track: to.track ?? undefined });
+  const land = (item: Carried, to: Drop) => {
+    if (item.kind === "media") edit({ kind: "placeMedia", media: item.media.id, at: to.at, track: to.track ?? undefined });
+    else if (item.kind === "title") addTitle(item.style, to.at);
+    else if (to.join) addTransition(item.transition, to.join);
+  };
   useCarryIn(crossing, hasTimeline, (at) => {
-    const media = at && project?.media[String(at.media)];
-    const drop = media ? (dropAt.current?.(at.x, at.y, media) ?? null) : null;
-    setCarried(media && drop && !at.done ? { media, x: at.x, y: at.y, drop } : null);
+    const drop = at ? (dropAt.current?.(at.x, at.y, at.item) ?? null) : null;
+    setCarried(at && drop && !at.done ? { item: at.item, x: at.x, y: at.y, drop } : null);
     if (!at?.done) return;
     setCrossing(null);
-    if (drop) land(at.media, drop);
+    if (drop) land(at.item, drop);
   });
-  const carry = (e: React.PointerEvent, media: Media) => {
+  const carry = (e: React.PointerEvent, item: Carried) => {
     if (e.button !== 0) return;
     const [x0, y0, pointer] = [e.clientX, e.clientY, e.pointerId];
     let drop: Drop | null | undefined;
@@ -489,11 +522,11 @@ function App({ panel }: { panel?: Panel }) {
       // Let go of where the page couldn't see it.
       if (!(m.buttons & 1)) return finish(null);
       if (drop === undefined && Math.hypot(m.clientX - x0, m.clientY - y0) < 4) return;
-      drop = dropAt.current?.(m.clientX, m.clientY, media) ?? null;
-      setCarried({ media, x: m.clientX, y: m.clientY, drop });
+      drop = dropAt.current?.(m.clientX, m.clientY, item) ?? null;
+      setCarried({ item, x: m.clientX, y: m.clientY, drop });
       // Past this window's edge, one with the timeline may be under it.
       const inside = m.clientX >= 0 && m.clientY >= 0 && m.clientX < window.innerWidth && m.clientY < window.innerHeight;
-      outside = CARRIES && !hasTimeline && !inside ? { media: media.id, x: m.screenX, y: m.screenY, done: false } : null;
+      outside = CARRIES && !hasTimeline && !inside ? { item, x: m.screenX, y: m.screenY, done: false } : null;
       setCrossing(outside);
     };
     const finish = (to: Drop | null | undefined) => {
@@ -503,7 +536,7 @@ function App({ panel }: { panel?: Panel }) {
       window.removeEventListener("keydown", key, true);
       setCarried(null);
       setCrossing(null);
-      if (to) land(media.id, to);
+      if (to) land(item, to);
     };
     const up = (u: PointerEvent) => {
       if (u.pointerId !== pointer) return;
@@ -646,9 +679,27 @@ function App({ panel }: { panel?: Panel }) {
   /// The titles there were when one was added, to select the new one.
   const adding = useRef<Set<number> | null>(null);
   const titleIds = (p: Project | undefined) => (p?.tracks ?? []).flatMap((t) => t.clips.filter((c) => c.title).map((c) => c.id));
-  const addTitle = (style: TitleStyle = "title") => {
+  const addTitle = (style: TitleStyle = "title", at = position().time) => {
     if (!latest.current.proposedShown) adding.current = new Set(titleIds(latest.current.snapshot?.project));
-    edit({ kind: "addTitle", at: position().time, style });
+    edit({ kind: "addTitle", at, style });
+  };
+  const addTransition = (kind: Transition["kind"], { clip, edge }: Pick<Join, "clip" | "edge">) => {
+    if (proposedShown) return void showCurrent();
+    edit({ kind: "setTransition", clips: [clip], edge, transition: { kind } });
+    showTransition(clip, edge);
+  };
+  /// At the cut nearest the playhead, of the selected clips if there are any.
+  const transitionAtPlayhead = (kind: Transition["kind"]) => {
+    const { snapshot, selection } = latest.current;
+    const join = nearestJoin((snapshot?.project.tracks ?? []).filter((t) => suits(kind, t)), position().time * FLICKS_PER_SECOND, selection);
+    if (join) addTransition(kind, join);
+    else setError("There is no clip to add a transition to.");
+  };
+  const transitionEverywhere = (kind: Transition["kind"]) => {
+    const { snapshot, selection } = latest.current;
+    const clips = joined((snapshot?.project.tracks ?? []).filter((t) => suits(kind, t)), selection);
+    if (clips.length) edit({ kind: "setTransition", clips, edge: "start", transition: { kind } });
+    else setError(selection.size ? "None of the selected clips follows right on from another." : "No clip follows right on from another.");
   };
   useEffect(() => {
     const added = adding.current && titleIds(project).filter((id) => !adding.current!.has(id));
@@ -711,6 +762,7 @@ function App({ panel }: { panel?: Panel }) {
     setBinShown(page === "script" || !binShown);
     setPage("edit");
   };
+  const showScript = () => (scriptAway ? openPanel("script") : main ? setPage("script") : inMain("page_script"));
   /// Puts a panel in a window of its own, or back.
   const pop = (t: Panel | "agent") => (away.includes(t) ? void invoke("panel_close", { panel: t }).catch(fail) : openPanel(t));
 
@@ -749,6 +801,32 @@ function App({ panel }: { panel?: Panel }) {
     toggle_proxies: () => setUseProxies(!latest.current.useProxies),
     settings: () => setSettings((s) => s ?? "Appearance"),
     toggle_safe_areas: () => setSafeAreas(!latest.current.safeAreas),
+    palette: () => {
+      // Asked for from a window without one of its own.
+      if (!document.hasFocus()) getCurrentWindow().setFocus().catch(() => {});
+      setDialog((d) => (d === "palette" ? null : (d ?? "palette")));
+    },
+    play: togglePlay,
+    mute: toggleMute,
+    add_video_track: () => edit({ kind: "addTrack", track: "video" }),
+    add_audio_track: () => edit({ kind: "addTrack", track: "audio" }),
+    page_script: showScript,
+    page_edit: () => (main ? setPage("edit") : inMain("page_edit")),
+    layout_edit: () => {
+      arrange({});
+      setBinShown(true);
+      setDocks((d) => ({ ...d, edit: true }));
+    },
+    layout_preview: () => {
+      arrange({ timeline: 220 });
+      setBinShown(false);
+      setDocks((d) => ({ ...d, edit: false }));
+    },
+    layout_timeline: () => {
+      arrange({ timeline: 560 });
+      setBinShown(false);
+      setDocks((d) => ({ ...d, edit: false }));
+    },
     show_media: toggleMedia,
     show_inspector: () => {
       if (page === "script" && !away.includes("inspector")) {
@@ -762,6 +840,7 @@ function App({ panel }: { panel?: Panel }) {
     pop_inspector: () => pop("inspector"),
     pop_agent: () => pop("agent"),
     pop_timeline: () => pop("timeline"),
+    pop_script: () => pop("script"),
     pop_preview: () => invoke(previewHost === "main" ? "preview_detach" : "preview_attach").catch(fail),
   };
   /// Runs an action in the main window, in front.
@@ -771,8 +850,8 @@ function App({ panel }: { panel?: Panel }) {
       .then((w) => w?.setFocus())
       .catch(fail);
   };
-  const latest = useRef({ snapshot, selection, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, page, useProxies, safeAreas, settings, dialog, covered, proposedShown, reviewKey, playable, shownDuration });
-  latest.current = { snapshot, selection, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, page, useProxies, safeAreas, settings, dialog, covered, proposedShown, reviewKey, playable, shownDuration };
+  const latest = useRef({ snapshot, selection, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, writing, useProxies, safeAreas, settings, dialog, covered, proposedShown, reviewKey, playable, shownDuration });
+  latest.current = { snapshot, selection, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, writing, useProxies, safeAreas, settings, dialog, covered, proposedShown, reviewKey, playable, shownDuration };
 
   useEffect(() => {
     const changes = listen<Snapshot>("project://changed", (e) => applySnapshot(e.payload));
@@ -803,9 +882,9 @@ function App({ panel }: { panel?: Panel }) {
       getCurrentWindow().listen<string>("menu", (e) => {
         if (!main && DIALOG_ACTIONS.has(e.payload)) return inMain(e.payload);
         if (!main && latest.current.covered) return;
-        if (latest.current.page === "script" && TIMELINE_ACTIONS.has(e.payload)) return;
+        if (latest.current.writing && TIMELINE_ACTIONS.has(e.payload)) return;
         // Settings sits over the page; edits wait until it's closed.
-        if (latest.current.dialog) return;
+        if (latest.current.dialog && e.payload !== "palette") return;
         if (latest.current.settings && e.payload !== "settings" && e.payload !== "toggle_proxies") return;
         latest.current.actions[e.payload]?.();
       }),
@@ -867,7 +946,7 @@ function App({ panel }: { panel?: Panel }) {
     const onKey = (e: KeyboardEvent) => {
       const { togglePlay, shuttle, seekTo, toggleMute, actions, fps, shownDuration } = latest.current;
       // Keys typed into the script, a field or anything editable are text.
-      if (latest.current.page === "script" || latest.current.covered) return;
+      if (latest.current.writing || latest.current.covered || latest.current.dialog) return;
       const target = e.target instanceof HTMLElement ? e.target : null;
       if (target?.closest(TEXT)) return;
       // So has a control reached in the inspector; Escape leaves it.
@@ -948,9 +1027,9 @@ function App({ panel }: { panel?: Panel }) {
     window.addEventListener("keydown", onKey);
     // Picked from the Edit menu, they come as these instead.
     const onClipboard = (e: ClipboardEvent) => {
-      const { page, covered, actions } = latest.current;
+      const { writing, covered, actions } = latest.current;
       const target = e.target instanceof HTMLElement ? e.target : null;
-      if (page === "script" || covered || target?.closest(TEXT)) return;
+      if (writing || covered || target?.closest(TEXT)) return;
       if (e.type === "copy" && window.getSelection()?.isCollapsed === false) return;
       e.preventDefault();
       actions[e.type]();
@@ -1034,15 +1113,97 @@ function App({ panel }: { panel?: Panel }) {
 
   /// Has the agent build a first cut from a script, in a conversation of
   /// its own, with the panel open on it.
-  const buildFirstCut = async (script: ScriptDoc) => {
+  const buildFirstCut = (script: ScriptDoc) => askAgent(firstCutPrompt(script));
+  const askAgent = async (prompt: string) => {
     try {
       const conversation = await invoke<number>("agent_new_conversation");
       await emit("agent://show", conversation);
       openAgent();
-      await invoke("agent_start", { conversation, prompt: firstCutPrompt(script) });
+      await invoke("agent_start", { conversation, prompt });
     } catch (e) {
       fail(e);
     }
+  };
+
+  /// Shows a moment on the timeline, seconds.
+  const goTo = (time: number) => {
+    setPage("edit");
+    if (!showCurrent(time)) seekTo(time);
+  };
+  const goToFile = (media: number) => {
+    setBinTab("media");
+    setBinPicked(media);
+    setPage("edit");
+    if (away.includes("media")) openPanel("media");
+    else setBinShown(true);
+  };
+  /// Everything ⌘K finds, but for what depends on what's typed.
+  const findable = (): Found[] => {
+    if (!project) return [];
+    const theme = loadTheme();
+    const timeline = !writing;
+    const usable: Record<string, boolean> = { select_all: timeline, undo: !!snapshot?.undo, redo: !!snapshot?.redo, export: hasClips && exporting === null, play: playable, split: hasClips, freeze: hasClips, delete: selection.size > 0, ripple_delete: selection.size > 0, copy: timeline && selection.size > 0, cut: timeline && selection.size > 0, duplicate: selection.size > 0, paste: timeline && clipboard !== null, paste_insert: clipboard !== null, detach_sound: selectedVideoWithSound };
+    const act = (id: string) => () => {
+      if (!main && DIALOG_ACTIONS.has(id)) return inMain(id);
+      if (page === "script" && TIMELINE_ACTIONS.has(id)) setPage("edit");
+      latest.current.actions[id]?.();
+    };
+    const does = (id: string, name: string, icon: Found["icon"], run: () => void, more: Partial<Found> = {}): Found => ({ id, group: "Do", name, icon, run, ...more });
+    const onEdit = (run: () => void) => () => {
+      setPage("edit");
+      run();
+    };
+    return [
+      ...COMMANDS.filter(([id]) => usable[id] !== false).map(([id, name, icon, keys, words]) => does(id, name, icon, act(id), { keys, words })),
+      ...TITLES.filter(([style]) => style !== "title").map(([style, name, what]) => does(`title-${style}`, `Add a ${name.toLowerCase()}`, "text", onEdit(() => addTitle(style)), { words: `title text ${what}` })),
+      ...(hasClips ? TRANSITIONS : []).flatMap(([kind, name]) => [
+        does(`transition-${kind}`, `${name} at the nearest cut`, "transition", onEdit(() => transitionAtPlayhead(kind)), { words: "add transition fade" }),
+        does(`transitions-${kind}`, `${name} at ${selection.size ? "the selected clips' cuts" : "every cut"}`, "transition", onEdit(() => transitionEverywhere(kind)), { words: "add transitions all fade" }),
+      ]),
+      ...SPEEDS.map((s) => does(`speed-${s}`, `Play at ${s}×`, "speed", () => setSpeed(s), { words: "playback speed preview" })),
+      ...(main ? SECTIONS.map((s) => does(`settings-${s}`, `Settings: ${s}`, "settings", () => setSettings(s), { words: "preferences options" })) : [does("settings", "Settings", "settings", act("settings"), { words: "preferences options" })]),
+      ...(["dark", "light", "system"] as const).filter((m) => m !== theme.mode).map((m) => does(`mode-${m}`, m === "system" ? "Appearance: as the system" : `Appearance: ${m}`, "settings", () => saveTheme(theme.id, m), { words: "theme mode" })),
+      ...THEMES.filter((t) => t.id !== theme.id).map((t) => does(`theme-${t.id}`, `Theme: ${t.name}`, "settings", () => saveTheme(t.id, theme.mode), { words: "colours colors appearance" })),
+      ...project.tracks.flatMap((t) =>
+        t.clips.map(
+          (c): Found => ({
+            id: `clip-${c.id}`,
+            group: "On the timeline",
+            name: clipName(project, c),
+            note: `${t.name}, ${formatTime(secs(c.start), fps)}`,
+            icon: c.title ? "text" : t.kind === "audio" ? "sound" : "picture",
+            run: () => {
+              // What shows the clip, unless it's there already.
+              const now = position().time * FLICKS_PER_SECOND;
+              if (now < c.start || now >= c.start + c.duration) goTo(secs(c.start));
+              else goTo(position().time);
+              setSelection(new Set([c.id]));
+            },
+          }),
+        ),
+      ),
+      ...project.markers.flatMap((m) =>
+        markerTimes(project, m).map((t, i): Found => ({ id: `marker-${m.id}-${i}`, group: "On the timeline", name: m.label, note: `Marker, ${formatTime(secs(t), fps)}`, icon: "forward", run: () => goTo(secs(t)) })),
+      ),
+      ...Object.values(project.media).map((m): Found => ({ id: `file-${m.id}`, group: "Files", name: baseName(m.path), note: missing.has(m.id) ? "Missing" : undefined, icon: m.hasVideo ? "picture" : "sound", run: () => goToFile(m.id) })),
+      ...project.scripts.flatMap((s) => {
+        let from = 0;
+        // Line ends count one, as in the editor.
+        return s.source.split(/\r\n?|\n/).flatMap((line): Found[] => {
+          const start = from;
+          from += line.length + 1;
+          // As it's spoken; its cues are found by too.
+          const plain = line.replace(/^[#>\-\s]+/, "").replace(/[*`~]+/g, "").trim();
+          const name = plain.replace(/_\{[^}]*\}_|\[[^\]]*\](\([^)]*\))?/g, " ").replace(/\s+/g, " ").trim() || plain.replace(/[_{}]/g, "");
+          if (!name) return [];
+          const place = { id: s.id, from: start, to: start + line.length };
+          return [{ id: `line-${s.id}-${start}`, group: "Script", name, note: s.name, words: plain, icon: "text", run: () => {
+            setScriptPlace(place);
+            showScript();
+          } }];
+        });
+      }),
+    ];
   };
 
   /// Steps from the exact frame start, as the arrow keys do.
@@ -1069,6 +1230,9 @@ function App({ panel }: { panel?: Panel }) {
                 key={session}
                 project={project}
                 missing={missing}
+                onTitle={(style) => addTitle(style)}
+                onTransition={(kind, where) => (where === "every" ? transitionEverywhere(kind) : transitionAtPlayhead(kind))}
+                everyCut={selection.size ? "Add it wherever a selected clip follows right on from another" : "Add it wherever a clip on the main track follows right on from another"}
                 onImport={importUnplaced}
                 onEdit={edit}
                 onPlace={placeMedia}
@@ -1227,9 +1391,29 @@ function App({ panel }: { panel?: Panel }) {
             <Meters />
           </section>
   );
+  const scriptPage = (
+    <ScriptPage
+      scripts={project?.scripts ?? []}
+      project={project ?? null}
+      cues={project?.cues ?? []}
+      proposed={proposedCues}
+      session={session}
+      onSave={saveProject}
+      onError={fail}
+      onFirstCut={buildFirstCut}
+      goTo={scriptPlace}
+      onWent={went}
+      onJump={goTo}
+      solo={!main}
+      onDetach={main ? () => openPanel("script") : undefined}
+    />
+  );
+  const palette = dialog === "palette" && (
+    <Palette found={findable()} project={project ?? null} fps={fps} onGo={goTo} onFile={goToFile} onAsk={askAgent} onClose={() => setDialog(null)} />
+  );
   const ghost = carried && !carried.drop?.track && (
         <div className={`carried${carried.drop ? "" : " nowhere"}`} style={{ left: carried.x, top: carried.y }}>
-          {baseName(carried.media.path)}
+          {carriedName(carried.item)}
         </div>
       );
   const toast = error && (
@@ -1241,8 +1425,9 @@ function App({ panel }: { panel?: Panel }) {
   if (panel)
     return (
       <div className="app solo" ref={root}>
-        {panel === "timeline" ? timelinePanel : panel === "inspector" ? inspectorPanel : mediaPanel}
+        {panel === "timeline" ? timelinePanel : panel === "inspector" ? inspectorPanel : panel === "script" ? scriptPage : mediaPanel}
         {ghost}
+        {palette}
         {toast}
       </div>
     );
@@ -1260,7 +1445,7 @@ function App({ panel }: { panel?: Panel }) {
         </button>
         <nav className="pages" role="tablist" aria-label="Pages">
           {(["script", "edit"] as const).map((p) => (
-            <button key={p} role="tab" aria-selected={page === p} onClick={() => setPage(p)}>
+            <button key={p} role="tab" aria-selected={page === p} onClick={p === "script" ? showScript : () => setPage(p)} title={p === "script" && scriptAway ? "The script is in its own window" : undefined}>
               {p === "script" ? "Script" : "Edit"}
             </button>
           ))}
@@ -1312,6 +1497,11 @@ function App({ panel }: { panel?: Panel }) {
           )}
           <SpeechStatus speech={speech} onOpen={() => setSettings("Speech")} />
         </div>
+        <button className="finder" onClick={() => setDialog("palette")} title="Find anything, or ask the agent (⌘K)" aria-label="Ask or find">
+          <Icon name="search" />
+          <span>Ask or find</span>
+          <kbd>⌘K</kbd>
+        </button>
         <button className="ghost icon" onClick={undo} disabled={!snapshot?.undo} aria-label="Undo" title={snapshot?.undo ? `Undo ${snapshot.undo} (⌘Z)` : "Undo (⌘Z)"}>
           <Icon name="undo" />
         </button>
@@ -1355,18 +1545,7 @@ function App({ panel }: { panel?: Panel }) {
           </>
         )}
         {page === "script" ? (
-            <ScriptPage
-              scripts={project?.scripts ?? []}
-              project={project ?? null}
-              cues={project?.cues ?? []}
-              proposed={proposedCues}
-              session={session} onSave={saveProject} onError={fail}
-              onFirstCut={buildFirstCut}
-              onJump={(time) => {
-                setPage("edit");
-                if (!showCurrent(time)) seekTo(time);
-              }}
-            />
+          scriptPage
         ) : (
           <section className="viewer" aria-label="Preview">
               {/* Transparent: the wgpu view below the webview shows through here. */}
@@ -1519,6 +1698,7 @@ function App({ panel }: { panel?: Panel }) {
       )}
 
       {ghost}
+      {palette}
       {dialog === "project" && project && <ProjectSettings project={project} onEdit={setFormat} onClose={() => setDialog(null)} />}
       {dialog === "export" && project && (
         <ExportDialog settings={project.settings} fps={fps} duration={duration} marks={marks} onExport={exportVideo} onClose={() => setDialog(null)} />

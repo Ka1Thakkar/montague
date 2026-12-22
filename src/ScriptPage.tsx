@@ -36,7 +36,9 @@ const STATUS: Record<CueKind, [string, string]> = {
   asset: ["st-need", "Needs footage"],
 };
 
-/// "1:05" for 65 seconds.
+/// Where a line is: in script `id`, characters of its source.
+export type ScriptPlace = { id: number; from: number; to: number };
+
 export function ScriptPage({
   scripts,
   project,
@@ -47,6 +49,10 @@ export function ScriptPage({
   onError,
   onFirstCut,
   onJump,
+  goTo,
+  onWent,
+  solo,
+  onDetach,
 }: {
   scripts: ScriptDoc[];
   /// For where cues' shots stand on the timeline.
@@ -63,7 +69,19 @@ export function ScriptPage({
   onFirstCut: (script: ScriptDoc) => void;
   /// Shows a moment (timeline seconds) on the Edit page.
   onJump: (time: number) => void;
+  /// A place in a script to show, and that it was.
+  goTo: ScriptPlace | null;
+  onWent: () => void;
+  /// In a window of its own, whose title bar its headings are.
+  solo?: boolean;
+  onDetach?: () => void;
 }) {
+  const drag = solo || undefined;
+  const popOut = onDetach && (
+    <button className="ghost icon" onClick={onDetach} aria-label="Pop out the script" title="Open the script in a window of its own, beside the timeline and preview (⇧⌥⌘6). Closing it puts it back.">
+      <Icon name="pop" />
+    </button>
+  );
   const [current, setCurrent] = useState<number | null>(() => {
     const saved = Number(localStorage.getItem(SCRIPT_KEY));
     return Number.isFinite(saved) && saved > 0 ? saved : null;
@@ -87,6 +105,20 @@ export function ScriptPage({
 
   // The script shown: the one picked, or the first if that one is gone.
   const script = scripts.find((s) => s.id === current) ?? scripts[0] ?? null;
+  // The script first, then the place, once its page is there.
+  const opened = script?.id;
+  const unparsed = parsed === null;
+  useEffect(() => {
+    if (!goTo) return;
+    if (opened !== goTo.id && scripts.some((s) => s.id === goTo.id)) return setCurrent(goTo.id);
+    // There is nothing to read until it has been parsed.
+    if (view === "read" && unparsed) return;
+    const timer = setTimeout(() => {
+      show(goTo.from, goTo.to);
+      onWent();
+    }, 60);
+    return () => clearTimeout(timer);
+  }, [goTo, opened, view, unparsed]);
   // How fast this script is spoken in its takes, measured again as
   // transcripts finish and as the script changes.
   const scriptId = script?.id ?? null;
@@ -192,7 +224,7 @@ export function ScriptPage({
 
   if (!script) {
     return (
-      <div className="script-page empty-scripts">
+      <div className="script-page empty-scripts" data-tauri-drag-region={drag}>
         <div className="empty-card">
           <h2>Start from a script</h2>
           <p>
@@ -203,6 +235,7 @@ export function ScriptPage({
           <div className="row">
             <button className="primary" onClick={newScript}>New script</button>
             <button onClick={importScript}>Import Markdown…</button>
+            {popOut}
           </div>
         </div>
       </div>
@@ -235,7 +268,7 @@ export function ScriptPage({
   return (
     <div className="script-page">
       <aside className="script-side">
-        <div className="head">
+        <div className="head" data-tauri-drag-region={drag}>
           Scripts
           <span className="spacer" />
           <button className="ghost icon" onClick={newScript} aria-label="New script" title="New script">
@@ -327,7 +360,7 @@ export function ScriptPage({
       </aside>
 
       <section className="script-main">
-        <div className="modebar">
+        <div className="modebar" data-tauri-drag-region={drag}>
           <div className="seg" role="tablist" aria-label="View">
             {(["read", "markdown"] as const).map((v) => (
               <button
@@ -363,6 +396,7 @@ export function ScriptPage({
           >
             Build first cut
           </button>
+          {popOut}
         </div>
         {view === "read" && (
           <div className="scroll read-scroll" ref={readRef}>
@@ -384,7 +418,7 @@ export function ScriptPage({
       </section>
 
       <aside className="cue-sheet">
-        <div className="head tabs" role="tablist" aria-label="Cues">
+        <div className="head tabs" role="tablist" aria-label="Cues" data-tauri-drag-region={drag}>
           <button role="tab" aria-selected={tab === "cues"} onClick={() => setTab("cues")}>
             Cue sheet
           </button>

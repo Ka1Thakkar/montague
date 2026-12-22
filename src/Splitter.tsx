@@ -4,7 +4,7 @@ import { useCallback, useLayoutEffect, useRef, type RefObject } from "react";
 import { usePref } from "./prefs";
 
 /// Each panel's size, px: as it starts, the least and the most.
-const SIZES = { media: [272, 200, 520], side: [340, 280, 620], timeline: [340, 170, 760] } as const;
+const SIZES = { media: [272, 220, 520], side: [340, 280, 620], timeline: [340, 170, 760] } as const;
 export type Sized = keyof typeof SIZES;
 /// Sent to the window when panels may have moved.
 export const PANELS = "panels";
@@ -50,7 +50,9 @@ export function useLayout(root: RefObject<HTMLElement | null>) {
     },
     [show, save],
   );
-  return { layout, resize };
+  /// Every panel's size at once, those left out as they start.
+  const arrange = useCallback((sizes: Partial<Layout>) => save(parse(JSON.stringify(sizes))), [save]);
+  return { layout, resize, arrange };
 }
 
 /// The gap beside the panel `name`, which is `side` of it. Double-click for
