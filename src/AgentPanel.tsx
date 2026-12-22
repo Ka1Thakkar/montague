@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { Changeset } from "./project";
 import { Icon } from "./Icon";
+import { showProposal } from "./review";
 import { AgentPicker } from "./AgentPicker";
 import { useAgentConnections } from "./agentConnections";
 
@@ -125,6 +126,14 @@ export function AgentPanel({
       updates.then((f) => f());
     };
   }, [onError]);
+
+  // One started from elsewhere in the app, such as the Script page.
+  useEffect(() => {
+    const opened = listen<number>("agent://show", (e) => setChosen(e.payload));
+    return () => {
+      opened.then((f) => f());
+    };
+  }, []);
 
   // The shown conversation's log: fetch it, then follow new events, skipping
   // any the fetch already had.
@@ -266,15 +275,23 @@ export function AgentPanel({
             return (
               <div key={c.id} className="changeset">
                 <div className="changeset-head">
-                  <span className="changeset-title">{c.title}</span>
+                  <button className="changeset-title" onClick={() => showProposal({ changeset: c.id, proposal: null })} title="Show all of these on the timeline">
+                    {c.title}
+                  </button>
                   <span className="meta"> · {c.author}</span>
                 </div>
                 {c.proposals.map((p) => (
-                  <label key={p.id} className={`proposal${p.conflict ? " conflict" : ""}`} title={p.conflict ?? undefined}>
-                    <input type="checkbox" checked={!skipped.has(p.id)} onChange={() => toggle(p.id)} />
-                    <span>{p.label}</span>
+                  <div key={p.id} className={`proposal${p.conflict ? " conflict" : ""}`}>
+                    <input type="checkbox" aria-label={`Include “${p.label}”`} checked={!skipped.has(p.id)} onChange={() => toggle(p.id)} />
+                    <button
+                      disabled={!!p.conflict}
+                      onClick={() => showProposal({ changeset: c.id, proposal: p.id })}
+                      title={p.conflict ?? "Show just this on the timeline"}
+                    >
+                      {p.label}
+                    </button>
                     {p.conflict && <span className="proposal-conflict">no longer fits</span>}
-                  </label>
+                  </div>
                 ))}
                 <div className="changeset-actions">
                   <button

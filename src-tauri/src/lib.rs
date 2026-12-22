@@ -113,6 +113,7 @@ pub fn run() {
             connections::agent_choose,
             agents::changeset_apply,
             agents::changeset_reject,
+            agents::changeset_preview,
             agents::agent_start,
             agents::agent_stop,
             agents::agent_new_conversation,

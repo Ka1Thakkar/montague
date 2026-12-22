@@ -72,14 +72,21 @@ export type Snapshot = {
   redo: string | null;
   /// Changes agents have proposed, waiting for the user.
   changesets: Changeset[];
+  /// What cuts took out, to bring back.
+  cuts: Cut[];
 };
+
+/// Media a cut took out (see `Cut` in edit.rs): at `at` on the timeline,
+/// `from`–`to` of the media's own time, all in flicks.
+export type Cut = { track: number; at: number; media: number; from: number; to: number };
 
 /// What a proposal does (see `Intent` in changeset.rs).
 export type Intent =
   | { kind: "cutSource"; media: number; ranges: [number, number][] }
   | { kind: "edit"; edit: Edit }
   | { kind: "place"; media: number; ranges: [number, number][] }
-  | { kind: "setCues"; cues: CueEntry[] };
+  | { kind: "setCues"; cues: CueEntry[] }
+  | { kind: "fill"; marker: number; media: number; from: number };
 export type Proposal = {
   id: number;
   label: string;
@@ -96,7 +103,9 @@ export type Edit =
   | { kind: "delete"; clips: number[]; ripple: boolean }
   | { kind: "detachSound"; clips: number[] }
   | { kind: "trim"; clip: number; edge: "start" | "end"; to: number }
-  | { kind: "move"; clips: number[]; by: number; track: number | null };
+  | { kind: "move"; clips: number[]; by: number; track: number | null }
+  /// `from` and `to` are seconds of the media's own time.
+  | { kind: "restore"; media: number; from: number; to: number; at: number | null };
 
 export const secs = (flicks: number) => flicks / FLICKS_PER_SECOND;
 export const fps = (rate: Rate) => rate.num / rate.den;

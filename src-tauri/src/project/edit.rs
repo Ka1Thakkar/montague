@@ -101,6 +101,102 @@ pub fn ripple_delete(project: &Project, start: Time, end: Time) -> Result<Vec<Op
     Ok(ops)
 }
 
+/// Media a cut took out, still there to bring back: between two clips of
+/// one file that meet on a track, the stretch of the file between them;
+/// before the first clip of a track starting at zero, what precedes it; and
+/// after a track's last clip, the rest of the file. In the media's own time.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Cut {
+    pub track: TrackId,
+    /// Where on the timeline it was taken out.
+    pub at: Time,
+    pub media: MediaId,
+    pub from: Time,
+    pub to: Time,
+}
+
+/// Every cut in the project, track by track, in timeline order.
+pub fn cuts(project: &Project) -> Vec<Cut> {
+    let mut out = Vec::new();
+    for track in &project.tracks {
+        let clips = &track.clips;
+        let source_end = |c: &Clip| c.source_in + c.duration;
+        let cut = |at: Time, media: MediaId, from: Time, to: Time| Cut { track: track.id, at, media, from, to };
+        if let Some(first) = clips.first()
+            && first.start == Time::ZERO
+            && first.source_in > Time::ZERO
+        {
+            out.push(cut(Time::ZERO, first.media, Time::ZERO, first.source_in));
+        }
+        for pair in clips.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            if a.media == b.media && a.end() == b.start && source_end(a) < b.source_in {
+                out.push(cut(b.start, a.media, source_end(a), b.source_in));
+            }
+        }
+        if let Some(last) = clips.last()
+            && let Some(media) = project.media.get(&last.media)
+            && source_end(last) < media.duration
+        {
+            out.push(cut(last.end(), last.media, source_end(last), media.duration));
+        }
+    }
+    out
+}
+
+/// Brings back `[from, to)` of `media` where a cut took it out, making
+/// room for it on every track so they stay in sync. A track cut at the same
+/// time gets the same stretch of its own back (the music under a cut talk,
+/// or the talk's detached sound). When it was cut in more than one place, the
+/// one nearest timeline time `near`. `None` when no cut holds that stretch.
+pub fn restore(project: &Project, media: MediaId, from: Time, to: Time, near: Time) -> Option<Vec<Op>> {
+    let all = cuts(project);
+    let first = all
+        .iter()
+        .filter(|c| c.media == media && c.from <= from && to <= c.to && from < to)
+        .min_by_key(|c| (c.at.0 - near.0).abs())?;
+    let (at, offset, len) = (first.at, from - first.from, to - from);
+
+    let mut removes = Vec::new();
+    let mut shifts = Vec::new();
+    let mut places = Vec::new();
+    for track in &project.tracks {
+        // What this track gets back, if it was cut here too.
+        let back = all
+            .iter()
+            .find(|c| c.track == track.id && c.at == at && c.to - c.from >= offset + len)
+            .map(|c| (c.media, c.from + offset, c.from + offset + len));
+        let side = |pick: &dyn Fn(&Clip) -> bool| back.and_then(|(m, _, _)| track.clips.iter().find(|c| c.media == m && pick(c)));
+        let before = side(&|c| c.end() == at);
+        let after = side(&|c| c.start == at);
+        // Joins the clips either side when it fills the cut.
+        let join_before = before.filter(|b| back.is_some_and(|(_, f, _)| b.source_in + b.duration == f));
+        let join_after = after.filter(|a| back.is_some_and(|(_, _, t)| a.source_in == t));
+        for c in track.clips.iter().rev() {
+            if c.start >= at && Some(c.id) != join_after.map(|a| a.id) {
+                shifts.push((c.start, Op::SetClip { track: track.id, clip: Clip { start: c.start + len, ..c.clone() } }));
+            }
+        }
+        let Some((media, from, _)) = back else { continue };
+        let extra = join_after.map_or(Time::ZERO, |a| a.duration);
+        if let Some(a) = join_after {
+            removes.push(Op::RemoveClip { id: a.id });
+        }
+        places.push(match join_before {
+            Some(b) => Op::SetClip { track: track.id, clip: Clip { duration: b.duration + len + extra, ..b.clone() } },
+            None => {
+                let sound = before.or(after).is_none_or(|c| c.sound);
+                let clip = Clip { id: ClipId(project.new_id()), media, start: at, source_in: from, duration: len + extra, sound };
+                Op::AddClip { track: track.id, clip }
+            }
+        });
+    }
+    // Latest first, so nothing lands on a clip that hasn't moved yet.
+    shifts.sort_by_key(|(start, _)| std::cmp::Reverse(*start));
+    Some(removes.into_iter().chain(shifts.into_iter().map(|(_, op)| op)).chain(places).collect())
+}
+
 /// Moves a clip's own sound to a clip of its own on `audio_track`, at the
 /// same time and source range, so it can be trimmed or moved separately
 /// (e.g. to let the sound start before the picture cuts).

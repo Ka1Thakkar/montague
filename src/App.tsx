@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ask, open, save } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
-import { duration as projectDuration, fps as rateFps, projectName, Snapshot, type Edit } from "./project";
+import { duration as projectDuration, fps as rateFps, projectName, Snapshot, type Cut, type Edit, type ScriptDoc } from "./project";
 import { Timeline } from "./Timeline";
+import { ReviewBar } from "./ReviewBar";
+import { SHOW_PROPOSAL, useReview, type Focus } from "./review";
 import { AgentPanel } from "./AgentPanel";
 import { SpeechStatus, useSpeech } from "./Speech";
 import { Settings, type Section } from "./Settings";
@@ -119,6 +121,13 @@ async function offerRecovery() {
   }
 }
 
+const NO_CUTS: Cut[] = [];
+
+const firstCutPrompt = (script: ScriptDoc) =>
+  `Build a first cut from the script “${script.name}” (id ${script.id}).
+
+Read it and say what each cue is. Line it up with the takes, choose the best take of every line, and assemble them in script order. Then tell me which lines have no good take, which shots I still need to supply, and anything else you weren't sure about.`;
+
 function App() {
   const holeRef = useRef<HTMLDivElement>(null);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
@@ -165,6 +174,30 @@ function App() {
   const duration = project ? projectDuration(project) : 0;
   const hasClips = duration > 0;
   const name = projectName(snapshot?.path ?? null);
+
+  /// What agents propose, shown on the timeline.
+  const { review, show: showReview, hide: hideReview } = useReview(project, changesets);
+  /// Which side the user picked, for the proposals it was picked for.
+  const [side, setSide] = useState<{ key: string; proposed: boolean } | null>(null);
+  const reviewKey = review ? `${review.focus.changeset}-${review.focus.proposal}` : "";
+  // Things removed show on the timeline as it is; things only added, on
+  // the timeline as it would be.
+  const proposedShown =
+    review !== null && (side?.key === reviewKey ? side.proposed : !review.removed.length && (review.added.length > 0 || review.rearranged));
+  const changes = useMemo(
+    () => review && (proposedShown ? { kind: "added" as const, spans: review.added } : { kind: "removed" as const, spans: review.removed }),
+    [review, proposedShown],
+  );
+  const timelineProject = proposedShown && review ? review.after : project;
+  useEffect(() => {
+    const asked = listen<Focus>(SHOW_PROPOSAL, (e) => {
+      setPage("edit");
+      showReview(e.payload);
+    });
+    return () => {
+      asked.then((f) => f());
+    };
+  }, [showReview]);
 
   const fail = useCallback((e: unknown) => setError(String(e)), []);
   useEffect(() => {
@@ -384,7 +417,14 @@ function App() {
     else latest.current.seekTo(t);
   };
 
-  const edit = useCallback((edit: Edit) => invoke("project_edit", { edit }).catch(fail), [fail]);
+  const edit = useCallback(
+    (edit: Edit) => {
+      // The clips to edit aren't on screen while the proposed timeline is.
+      if (latest.current.proposedShown) return;
+      invoke("project_edit", { edit }).catch(fail);
+    },
+    [fail],
+  );
   const selected = () => [...latest.current.selection];
   const split = () => edit({ kind: "split", at: latest.current.position.time, clips: selected() });
   const remove = (ripple: boolean) => {
@@ -445,8 +485,8 @@ function App() {
     settings: () => setSettings((s) => s ?? "Appearance"),
     toggle_safe_areas: () => setGuides((g) => !g),
   };
-  const latest = useRef({ snapshot, selection, position, duration, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, typedTime, page, useProxies, settings });
-  latest.current = { snapshot, selection, position, duration, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, typedTime, page, useProxies, settings };
+  const latest = useRef({ snapshot, selection, position, duration, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, typedTime, page, useProxies, settings, proposedShown });
+  latest.current = { snapshot, selection, position, duration, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, typedTime, page, useProxies, settings, proposedShown };
 
   useEffect(() => {
     const changes = listen<Snapshot>("project://changed", (e) => applySnapshot(e.payload));
@@ -629,6 +669,20 @@ function App() {
     );
   }, [project, selection]);
 
+  /// Has the agent build a first cut from a script, in a conversation of
+  /// its own, with the panel open on it.
+  const buildFirstCut = async (script: ScriptDoc) => {
+    try {
+      const conversation = await invoke<number>("agent_new_conversation");
+      await emit("agent://show", conversation);
+      if (agentDetached) detachAgent();
+      else setAgentShown(true);
+      await invoke("agent_start", { conversation, prompt: firstCutPrompt(script) });
+    } catch (e) {
+      fail(e);
+    }
+  };
+
   /// Steps from the exact frame start, as the arrow keys do.
   const step = (frames: number) => seekTo(Math.round(position.time * fps) / fps + frames / fps);
   const resolution = project && hasClips ? `${project.settings.width}×${project.settings.height} · ${Number(fps.toFixed(3))} fps · ${formatTime(duration, fps)}` : null;
@@ -680,7 +734,13 @@ function App() {
               project={project ?? null}
               cues={project?.cues ?? []}
               proposed={proposedCues}
-              session={snapshot?.session ?? null} onSave={saveProject} onError={fail} />
+              session={snapshot?.session ?? null} onSave={saveProject} onError={fail}
+              onFirstCut={buildFirstCut}
+              onJump={(time) => {
+                setPage("edit");
+                seekTo(time);
+              }}
+            />
           ) : (
             <>
               <div className="viewer">
@@ -789,16 +849,16 @@ function App() {
 
               <section className="timeline-pane">
                 <div className="tl-tools">
-                  <button className="ghost" onClick={split} disabled={!hasClips} title="Split at the playhead (S)">
+                  <button className="ghost" onClick={split} disabled={!hasClips || proposedShown} title="Split at the playhead (S)">
                     <Icon name="split" /> Split
                   </button>
-                  <button className="ghost" onClick={() => remove(false)} disabled={!selection.size} title="Delete, leaving a gap (⌫)">
+                  <button className="ghost" onClick={() => remove(false)} disabled={!selection.size || proposedShown} title="Delete, leaving a gap (⌫)">
                     Delete
                   </button>
-                  <button className="ghost" onClick={() => remove(true)} disabled={!selection.size} title="Delete and close the gap on every track (Shift+⌫)">
+                  <button className="ghost" onClick={() => remove(true)} disabled={!selection.size || proposedShown} title="Delete and close the gap on every track (Shift+⌫)">
                     Ripple delete
                   </button>
-                  <button className="ghost" onClick={detachSound} disabled={!selectedVideoWithSound} title="Move the clip's sound to an audio track">
+                  <button className="ghost" onClick={detachSound} disabled={!selectedVideoWithSound || proposedShown} title="Move the clip's sound to an audio track">
                     Detach sound
                   </button>
                   <span className="spacer" />
@@ -809,10 +869,20 @@ function App() {
                     <Icon name="redo" />
                   </button>
                 </div>
-                {project && (
+                {project && review && (
+                  <ReviewBar
+                    project={project}
+                    review={review}
+                    proposed={proposedShown}
+                    onProposed={(proposed) => setSide({ key: reviewKey, proposed })}
+                    onShow={showReview}
+                    onHide={() => hideReview(review.changeset.id)}
+                  />
+                )}
+                {timelineProject && (
                   <Timeline
-                    project={project ?? null}
-                    duration={duration}
+                    project={timelineProject}
+                    duration={proposedShown ? projectDuration(timelineProject) : duration}
                     fps={fps}
                     time={position.time}
                     playing={position.playing}
@@ -822,6 +892,9 @@ function App() {
                     onEdit={edit}
                     marks={marks}
                     fitKey={snapshot?.path ?? ""}
+                    cuts={proposedShown ? NO_CUTS : (snapshot?.cuts ?? NO_CUTS)}
+                    changes={changes}
+                    picture={proposedShown}
                   />
                 )}
               </section>

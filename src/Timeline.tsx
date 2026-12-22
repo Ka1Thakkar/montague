@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { baseName, Clip, type Edit, filled, markerTimes, Project, secs, Track } from "./project";
+import type { Span } from "./review";
+import { baseName, Clip, type Cut, type Edit, filled, markerTimes, Project, secs, Track } from "./project";
 
 /// Width of the track name column, px.
 const HEAD = 64;
@@ -35,6 +36,13 @@ type Props = {
   marks: { in: number | null; out: number | null };
   /// Changes when a different project is loaded, to zoom it to fit.
   fitKey: string;
+  /// What cuts took out, each marked where it was, to bring back.
+  cuts: Cut[];
+  /// What an agent's proposals would remove, or have added.
+  changes: { kind: "removed" | "added"; spans: Span[] } | null;
+  /// `project` is only a picture of how the timeline would be: nothing on
+  /// it can be moved, and the playhead isn't on it.
+  picture: boolean;
 };
 
 function rulerLabel(t: number, step: number) {
@@ -99,7 +107,7 @@ const ClipBlock = memo(function ClipBlock({
   );
 });
 
-export function Timeline({ project, duration, fps, time, playing, selection, onSelect, onSeek, onEdit, marks, fitKey }: Props) {
+export function Timeline({ project, duration, fps, time, playing, selection, onSelect, onSeek, onEdit, marks, fitKey, cuts, changes, picture }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const [pps, setPps] = useState(50);
@@ -200,6 +208,18 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
     }
   }, [time, playing, pps]);
 
+  // Bring the first change into view when others are shown.
+  const firstChange = changes?.spans.length ? Math.min(...changes.spans.map((s) => s.start)) : null;
+  const scale = useRef(pps);
+  scale.current = pps;
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || firstChange === null) return;
+    const x = firstChange * scale.current;
+    const visible = el.clientWidth - HEAD;
+    if (x < el.scrollLeft || x > el.scrollLeft + visible - 160) el.scrollLeft = Math.max(0, x - visible * 0.25);
+  }, [changes, firstChange]);
+
   const timeAt = (clientX: number) => {
     const rect = contentRef.current!.getBoundingClientRect();
     const t = (clientX - rect.left - HEAD) / pps;
@@ -209,7 +229,7 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
   // Press on the ruler or an empty part of a track: move the playhead there
   // and drag to scrub.
   const startScrub = (e: React.PointerEvent, clearSelection: boolean) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || picture) return;
     if (clearSelection && !(e.shiftKey || e.metaKey || e.ctrlKey)) onSelect(new Set());
     const target = e.currentTarget as HTMLElement;
     target.setPointerCapture(e.pointerId);
@@ -241,7 +261,7 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
   // pointer is released, so a drag is one undo step; Escape cancels it.
   const grab = useCallback(
     (e: React.PointerEvent, clip: Clip, trackId: number, part: Part) => {
-      if (e.button !== 0) return;
+      if (e.button !== 0 || picture) return;
       e.preventDefault();
       const additive = e.shiftKey || e.metaKey || e.ctrlKey;
       if (part === "body") {
@@ -362,7 +382,7 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
       window.addEventListener("pointercancel", cancel);
       window.addEventListener("keydown", key, true);
     },
-    [selection, pick, onSelect, project, pps, fps, onEdit],
+    [selection, pick, onSelect, project, pps, fps, onEdit, picture],
   );
 
   const width = Math.max(duration * pps + 200, view.width - HEAD);
@@ -399,6 +419,10 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
     const slots = project.markers
       .filter((m) => m.length != null && !filled(project, m))
       .flatMap((m) => markerTimes(project, m).map((t, i) => ({ key: `${m.id}-${i}`, start: secs(t), length: secs(m.length!), marker: m })));
+    // A cut through several tracks is brought back on all of them at once,
+    // so it's marked on the first.
+    const seen = new Set<number>();
+    const seams = cuts.filter((c) => !seen.has(c.at) && seen.add(c.at));
     return project.tracks.map((track) => {
       const shown: { clip: Clip; from: number }[] = [];
       for (const t of project.tracks)
@@ -456,16 +480,45 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
                 />
               );
             })}
+            {changes?.spans
+              .filter((s) => s.track === track.id)
+              .map((s) => (
+                <div
+                  key={`${s.start}-${s.end}`}
+                  className={`tl-change ${changes.kind}`}
+                  style={{ left: s.start * pps, width: Math.max(2, (s.end - s.start) * pps) }}
+                />
+              ))}
+            {!drag &&
+              seams
+                .filter((c) => c.track === track.id)
+                .map((c) => {
+                  const media = project.media[String(c.media)];
+                  const what = `Bring back ${secs(c.to - c.from).toFixed(1)} s cut from ${media ? baseName(media.path) : "the footage"}`;
+                  return (
+                    <button
+                      key={`cut-${c.at}`}
+                      className="tl-cut"
+                      style={{ left: secs(c.at) * pps }}
+                      title={what}
+                      aria-label={what}
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={() =>
+                        onEdit({ kind: "restore", media: c.media, from: secs(c.from), to: secs(c.to), at: secs(c.at) })
+                      }
+                    />
+                  );
+                })}
           </div>
         </div>
       );
     });
     // startScrub reads pps, fps, duration, onSeek and onSelect.
-  }, [project, pps, selection, width, grab, drag, fps, duration, onSeek, onSelect]);
+  }, [project, pps, selection, width, grab, drag, fps, duration, onSeek, onSelect, onEdit, cuts, changes, picture]);
 
   return (
     <div
-      className="timeline"
+      className={picture ? "timeline picture" : "timeline"}
       ref={scrollRef}
       onScroll={(e) => setView({ left: e.currentTarget.scrollLeft, width: e.currentTarget.clientWidth })}
     >
@@ -487,16 +540,16 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
                 aria-label={marker.cue ? `Cue ${marker.cue.number}: ${marker.label}` : marker.label}
                 onPointerDown={(e) => {
                   e.stopPropagation();
-                  onSeek(t);
+                  if (!picture) onSeek(t);
                 }}
               >
                 {marker.cue?.number}
               </button>
             ))}
-            <div className="tl-playhead-handle" style={{ left: time * pps }} />
+            {!picture && <div className="tl-playhead-handle" style={{ left: time * pps }} />}
           </div>
         </div>
-        {(marks.in !== null || marks.out !== null) && (
+        {!picture && (marks.in !== null || marks.out !== null) && (
           <div
             className="tl-range"
             style={{ left: HEAD + (marks.in ?? 0) * pps, width: Math.max(1, ((marks.out ?? duration) - (marks.in ?? 0)) * pps) }}
@@ -506,7 +559,7 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
           </div>
         )}
         {lanes}
-        <div className="tl-playhead" style={{ left: HEAD + time * pps }} />
+        {!picture && <div className="tl-playhead" style={{ left: HEAD + time * pps }} />}
         {drag?.snap != null && <div className="tl-snap" style={{ left: HEAD + drag.snap * pps }} />}
       </div>
     </div>

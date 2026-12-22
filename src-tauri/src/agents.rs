@@ -185,6 +185,13 @@ pub fn changeset_apply(app: AppHandle, workspace: State<'_, Workspace>, id: u64,
     inner.publish(&app, true)
 }
 
+/// The project as changeset `id` would leave it, with only the proposals in
+/// `only` when given, to show on the timeline before applying.
+#[tauri::command]
+pub fn changeset_preview(workspace: State<'_, Workspace>, id: u64, only: Option<Vec<u64>>) -> Result<crate::project::Project, String> {
+    workspace.lock().session.preview(id, only.as_deref()).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub fn changeset_reject(app: AppHandle, workspace: State<'_, Workspace>, id: u64) -> Result<(), String> {
     let mut inner = workspace.lock();

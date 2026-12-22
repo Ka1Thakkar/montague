@@ -50,6 +50,16 @@ pub enum Edit {
     /// Moves clips by `by` seconds (negative is earlier), and onto `track`
     /// when given; changing track needs all the clips on one track.
     Move { clips: Vec<ClipId>, by: f64, track: Option<TrackId> },
+    /// Brings back `from`–`to` seconds of `media`'s own time where a cut
+    /// took it out, making room on every track. `at` (timeline seconds)
+    /// says which cut, when the same stretch was cut in several places.
+    Restore {
+        media: MediaId,
+        from: f64,
+        to: f64,
+        #[serde(default)]
+        at: Option<f64>,
+    },
 }
 
 #[derive(Debug)]
@@ -103,6 +113,8 @@ pub struct Snapshot<'a> {
     pub redo: Option<&'a str>,
     /// Proposed changes waiting for the user.
     pub changesets: &'a [Changeset],
+    /// What cuts took out, to bring back.
+    pub cuts: Vec<edit::Cut>,
 }
 
 /// Ops built up against a scratch copy, so later steps of one edit see the
@@ -263,6 +275,7 @@ impl Session {
             undo: self.history.undo_label(),
             redo: self.history.redo_label(),
             changesets: &self.changesets,
+            cuts: edit::cuts(&self.project),
         }
     }
 
@@ -478,6 +491,23 @@ impl Session {
         Ok(&self.changeset(id)?.staged)
     }
 
+    /// The project as it would be with only the proposals in `only` from
+    /// changeset `id` (all of them when `None`), to show before applying.
+    /// An error when one of them doesn't fit without the ones left out.
+    pub fn preview(&self, id: u64, only: Option<&[u64]>) -> Result<Project, SessionError> {
+        let changeset = self.changeset(id)?;
+        let Some(only) = only else { return Ok(changeset.staged.clone()) };
+        let mut draft = Draft::new(&self.project);
+        for p in changeset.proposals.iter().filter(|p| only.contains(&p.id)) {
+            match intent_ops(&draft.project, &p.intent, &p.made) {
+                Ok(ops) => draft.apply(ops)?,
+                Err(SessionError::Nothing(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(draft.project)
+    }
+
     /// Adds a proposal to changeset `id`, checked against the project with
     /// the changeset's earlier proposals applied. Returns the proposal's id.
     pub fn propose(&mut self, id: u64, label: &str, intent: Intent) -> Result<u64, SessionError> {
@@ -553,6 +583,7 @@ pub(super) fn edit_ops(project: &Project, edit: &Edit) -> Result<(&'static str, 
         Edit::DetachSound { clips } => ("Detach Sound", detach_sound(project, clips)?),
         Edit::Trim { clip, edge, to } => ("Trim", trim(project, *clip, *edge, *to)?),
         Edit::Move { clips, by, track } => ("Move", move_clips(project, clips, *by, *track)?),
+        Edit::Restore { media, from, to, at } => ("Restore Cut", restore(project, *media, *from, *to, *at)?),
     })
 }
 
@@ -600,6 +631,23 @@ fn move_clips(project: &Project, clips: &[ClipId], by: f64, track: Option<TrackI
         return Err(SessionError::Nothing("the clips can't move there"));
     }
     Ok(ops)
+}
+
+fn restore(project: &Project, media: MediaId, from: f64, to: f64, at: Option<f64>) -> Result<Vec<Op>, SessionError> {
+    if !(from.is_finite() && to.is_finite() && from < to) {
+        return Err(SessionError::Nothing("say which stretch to bring back"));
+    }
+    let (mut from, mut to) = (Time::from_secs_f64(from), Time::from_secs_f64(to));
+    // A frame's slack, so a stretch read off the timeline finds its cut.
+    let slack = project.settings.rate.frame();
+    let near = Time::from_secs_f64(at.filter(|t| t.is_finite()).unwrap_or(0.0));
+    let holds = |c: &edit::Cut| c.media == media && c.from <= from + slack && to <= c.to + slack && from < c.to && c.from < to;
+    if let Some(c) = edit::cuts(project).into_iter().filter(holds).min_by_key(|c| (c.at.0 - near.0).abs()) {
+        // Close to the cut's edge means all the way to it.
+        from = if from - c.from < slack { c.from } else { from };
+        to = if c.to - to < slack { c.to } else { to };
+    }
+    edit::restore(project, media, from, to, near).ok_or(SessionError::Nothing("nothing was cut there"))
 }
 
 fn delete(project: &Project, clips: &[ClipId]) -> Result<Vec<Op>, SessionError> {

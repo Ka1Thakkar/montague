@@ -113,6 +113,14 @@ async fn an_agent_reads_finds_silences_and_proposes_cuts() {
         assert!((session.project().duration().as_secs_f64() - 3.5).abs() < 0.1);
     }
 
+    // What was cut is listed, and can be proposed back.
+    let cut = call(addr, "secret-a", "get_timeline", json!({})).await.unwrap()["cuts"][0].clone();
+    assert!((cut["from"].as_f64().unwrap() - 2.0).abs() < 0.05, "{cut}");
+    call(addr, "secret-a", "restore_cut", json!({"media": media, "from": cut["from"], "to": cut["to"], "at": cut["timeline"]})).await.unwrap();
+    let back = call(addr, "secret-a", "get_timeline", json!({})).await.unwrap();
+    assert!((back["duration"].as_f64().unwrap() - 5.0).abs() < 0.1, "{back}");
+    assert!(call(addr, "secret-a", "restore_cut", json!({"media": media, "from": 0.0, "to": 1.0})).await.is_err());
+
     // A revoked token stops working.
     callers.revoke("secret-a");
     assert_eq!(post(addr, Some("secret-a"), &[], json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})).await.0, 401);

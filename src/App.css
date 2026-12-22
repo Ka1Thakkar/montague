@@ -929,6 +929,111 @@ input.timecode {
   filter: brightness(1.15);
 }
 
+/* What proposals would take out, or have put in. */
+.tl-change {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  z-index: 1;
+  border-radius: 3px;
+  pointer-events: none;
+}
+
+.tl-change.removed {
+  border: 1px solid var(--remove);
+  background: repeating-linear-gradient(
+    -45deg,
+    color-mix(in srgb, var(--remove) 55%, transparent) 0 4px,
+    color-mix(in srgb, var(--remove) 25%, transparent) 4px 8px
+  );
+}
+
+.tl-change.added {
+  border: 1px solid var(--add);
+  background: color-mix(in srgb, var(--add) 28%, transparent);
+}
+
+.timeline.picture .tl-clip {
+  cursor: default;
+}
+
+.timeline.picture .tl-trim {
+  display: none;
+}
+
+/* Where something was cut: a notch between the clips that brings it back. */
+.tl-cut {
+  position: absolute;
+  top: 0;
+  z-index: 2;
+  width: 13px;
+  height: 13px;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  transform: translateX(-50%);
+}
+
+.tl-cut::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: var(--text-dim);
+  clip-path: polygon(15% 0, 85% 0, 50% 60%);
+}
+
+.tl-cut:hover {
+  background: transparent;
+}
+
+.tl-cut:hover::after,
+.tl-cut:focus-visible::after {
+  background: var(--accent);
+}
+
+.review-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  min-height: 32px;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--line);
+  background: var(--raised);
+}
+
+.review-step {
+  display: flex;
+}
+
+.review-what {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.review-bar .seg button[aria-checked="true"] {
+  background: var(--panel);
+}
+
+.cue-jump {
+  display: block;
+  height: 18px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.cue-jump:hover {
+  color: var(--accent);
+  background: transparent;
+}
+
 .tl-mark {
   position: absolute;
   top: 0;
@@ -1176,8 +1281,28 @@ input.timecode {
   background: var(--raised);
 }
 
+.changeset-title,
+.proposal button {
+  height: auto;
+  padding: 0;
+  border: none;
+  background: transparent;
+  text-align: left;
+}
+
 .changeset-title {
   font-weight: 600;
+}
+
+.proposal button {
+  flex: 1;
+  min-width: 0;
+}
+
+.changeset-title:hover,
+.proposal button:hover:not(:disabled) {
+  background: transparent;
+  color: var(--accent);
 }
 
 .proposal {
@@ -1186,7 +1311,6 @@ input.timecode {
   gap: 8px;
   padding: 6px 10px;
   border-top: 1px solid var(--line);
-  cursor: pointer;
 }
 
 .proposal input {
@@ -1194,7 +1318,7 @@ input.timecode {
   margin: 0;
 }
 
-.proposal.conflict span:first-of-type {
+.proposal.conflict button {
   color: var(--text-faint);
   text-decoration: line-through;
 }

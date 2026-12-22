@@ -9,7 +9,7 @@ import { ScriptEditor, revealInScript } from "./ScriptEditor";
 import { ScriptRead, revealInRead } from "./ScriptRead";
 import { usePaceFromTakes, useScriptView, useVim, useWpm } from "./prefs";
 import { listen } from "@tauri-apps/api/event";
-import { filled, type CueEntry, type Pace, type CueKind, type Parsed, type Project, type ScriptDoc } from "./project";
+import { filled, markerTimes, secs, type Cue, type CueEntry, type Pace, type CueKind, type Parsed, type Project, type ScriptDoc } from "./project";
 import { Icon } from "./Icon";
 
 const SCRIPT_KEY = "montague.script.current";
@@ -47,6 +47,8 @@ export function ScriptPage({
   session,
   onSave,
   onError,
+  onFirstCut,
+  onJump,
 }: {
   scripts: ScriptDoc[];
   /// For where cues' shots stand on the timeline.
@@ -59,6 +61,10 @@ export function ScriptPage({
   session: number | null;
   onSave: () => void;
   onError: (e: unknown) => void;
+  /// Has the agent build a first cut from a script.
+  onFirstCut: (script: ScriptDoc) => void;
+  /// Shows a moment (timeline seconds) on the Edit page.
+  onJump: (time: number) => void;
 }) {
   const [current, setCurrent] = useState<number | null>(() => {
     const saved = Number(localStorage.getItem(SCRIPT_KEY));
@@ -204,6 +210,26 @@ export function ScriptPage({
     );
   }
 
+  const hasFootage = Object.values(project?.media ?? {}).some((m) => m.hasAudio);
+  /// A link to where the cue is on the timeline, once the cut has it.
+  const jump = (cue: Cue) => {
+    const marker = project?.markers.find((m) => m.cue?.script === script.id && m.cue.number === cue.number && m.label === cue.text);
+    const at = marker && project ? markerTimes(project, marker)[0] : undefined;
+    if (at === undefined) return null;
+    return (
+      <button
+        className="cue-jump mono"
+        title="Show on the timeline"
+        onClick={(e) => {
+          e.stopPropagation();
+          onJump(secs(at));
+        }}
+      >
+        {clock(secs(at))} →
+      </button>
+    );
+  };
+
   const words = parsed?.words.length ?? 0;
   const total = (words / wpm) * 60;
   return (
@@ -329,6 +355,14 @@ export function ScriptPage({
           <button className="ghost" onClick={exportScript} title="Save a copy as a Markdown file">
             Export…
           </button>
+          <button
+            className="primary"
+            disabled={!hasFootage || !parsed?.words.length}
+            onClick={() => onFirstCut(script)}
+            title={hasFootage ? "The agent picks the best take of each line and proposes a cut" : "Import your takes first"}
+          >
+            Build first cut
+          </button>
         </div>
         {view === "read" && (
           <div className="scroll read-scroll" ref={readRef}>
@@ -392,6 +426,7 @@ export function ScriptPage({
                         <td className="dim">{entry!.length ? `${entry!.length} s` : "—"}</td>
                         <td className={stClass}>
                           {stText}
+                          {jump(cue)}
                           {pending && <div className="faint cue-proposed">proposed</div>}
                         </td>
                       </tr>
@@ -466,6 +501,7 @@ export function ScriptPage({
                       </td>
                       <td className={stClass}>
                         {stText}
+                        {jump(c)}
                         {pending && <div className="faint cue-proposed">proposed</div>}
                       </td>
                     </tr>

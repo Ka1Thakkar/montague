@@ -385,6 +385,21 @@ pub struct CutMedia {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct RestoreCut {
+    /// The media file's id.
+    media: u64,
+    /// The stretch to bring back, in seconds of the media file's own time:
+    /// a whole cut from get_timeline's `cuts`, or part of one.
+    from: f64,
+    to: f64,
+    /// Where on the timeline (seconds) the cut is, when the same stretch
+    /// was cut in more than one place.
+    at: Option<f64>,
+    /// A few words for the user's checklist.
+    label: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct Split {
     /// Timeline time, seconds.
     at: f64,
@@ -604,6 +619,13 @@ fn describe(project: &Project) -> serde_json::Value {
             "at": secs(m.at),
             "timeline": project.marker_times(m).into_iter().map(secs).collect::<Vec<_>>(),
             "placeholder": m.length.map(|l| json!({ "length": secs(l), "filled": project.filled(m) })),
+        })).collect::<Vec<_>>(),
+        "cuts": crate::project::edit::cuts(project).iter().map(|c| json!({
+            "track": c.track.0,
+            "timeline": secs(c.at),
+            "media": c.media.0,
+            "from": secs(c.from),
+            "to": secs(c.to),
         })).collect::<Vec<_>>(),
         "tracks": project.tracks.iter().map(|t| json!({
             "id": t.id.0,
@@ -1278,6 +1300,11 @@ impl Tools {
         let label = p.label.unwrap_or_else(|| format!("Cut {n} range{}", if n == 1 { "" } else { "s" }));
         let ranges = p.ranges.iter().map(|r| (r.start, r.end)).collect();
         self.propose(&caller(&context), label, Intent::CutSource { media: MediaId(p.media), ranges })
+    }
+
+    #[tool(description = "Propose bringing back something that was cut, whole or in part. get_timeline lists what was cut under `cuts`; to find what was said there, read the transcript for those times. Every track makes room, so they stay in sync.")]
+    fn restore_cut(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<RestoreCut>) -> Result<CallToolResult, ErrorData> {
+        self.propose_edit(&context, p.label, "Restore a cut", Edit::Restore { media: MediaId(p.media), from: p.from, to: p.to, at: p.at })
     }
 
     #[tool(description = "Propose splitting clips at a timeline time (seconds), or every clip under it when no clips are given.")]

@@ -174,6 +174,7 @@ fn named_clips(edit: &Edit) -> Vec<ClipId> {
             clips.clone()
         }
         Edit::Trim { clip, .. } => vec![*clip],
+        Edit::Restore { .. } => Vec::new(),
     }
 }
 

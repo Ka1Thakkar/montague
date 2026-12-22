@@ -753,3 +753,91 @@ fn a_placeholder_waits_above_the_footage_until_a_shot_fills_it() {
     assert_eq!((shot.start, shot.source_in, shot.duration, shot.sound), (secs(1.0), secs(2.0), secs(3.0), false));
     assert!(s.project().filled(&slot));
 }
+
+#[test]
+fn a_cut_can_be_brought_back_whole_or_in_part() {
+    use montague_lib::project::changeset::Intent;
+    use montague_lib::project::edit::cuts;
+    let mut s = Session::default();
+    s.import(&[video("talk", 10.0), music("song", 20.0)]).unwrap();
+    let original = s.project().clone();
+    let talk = media_id(&original, "talk");
+    let c = s.open_changeset("Cut the silences", "agent");
+    s.propose(c, "Cut", Intent::CutSource { media: talk, ranges: vec![(0.0, 1.0), (2.0, 3.0), (6.0, 8.0)] }).unwrap();
+    s.apply_changeset(c, None).unwrap();
+
+    // Each cut is still there to find, on the talk and on the music under it.
+    let found = cuts(s.project());
+    let talk_cuts: Vec<(f64, f64, f64)> = found
+        .iter()
+        .filter(|c| c.media == talk)
+        .map(|c| (c.at.as_secs_f64(), c.from.as_secs_f64(), c.to.as_secs_f64()))
+        .collect();
+    assert_eq!(talk_cuts, vec![(0.0, 0.0, 1.0), (1.0, 2.0, 3.0), (4.0, 6.0, 8.0)]);
+    assert!(found.iter().any(|c| c.media != talk && c.at == secs(4.0)), "the music was cut there too");
+
+    // Half of the last cut: its first second comes back, and everything
+    // after it moves along by a second on both tracks.
+    s.edit(&Edit::Restore { media: talk, from: 6.0, to: 7.0, at: None }).unwrap();
+    s.project().validate().unwrap();
+    let length = |p: &Project, kind| track(p, kind, 0).clips.iter().map(|c| c.duration.0).sum::<i64>();
+    assert_eq!(length(s.project(), TrackKind::Video), secs(7.0).0);
+    assert_eq!(length(s.project(), TrackKind::Audio), secs(17.0).0);
+    assert_eq!(s.undo().as_deref(), Some("Restore Cut"));
+
+    // All of them: the timeline is as it was before the cut, clip for clip.
+    for (from, to) in [(6.0, 8.0), (2.0, 3.0), (0.0, 1.0)] {
+        s.edit(&Edit::Restore { media: talk, from, to, at: None }).unwrap();
+        s.project().validate().unwrap();
+    }
+    let spans = |p: &Project| {
+        p.tracks.iter().map(|t| t.clips.iter().map(|c| (c.media, c.start, c.source_in, c.duration)).collect::<Vec<_>>()).collect::<Vec<_>>()
+    };
+    assert_eq!(spans(s.project()), spans(&original));
+    assert!(cuts(s.project()).iter().all(|c| c.media != talk), "nothing of the talk is cut now");
+
+    // Nothing to bring back where nothing was cut.
+    assert!(matches!(s.edit(&Edit::Restore { media: talk, from: 3.0, to: 4.0, at: None }), Err(SessionError::Nothing(_))));
+}
+
+#[test]
+fn one_proposal_can_be_previewed_without_the_others() {
+    use montague_lib::project::changeset::Intent;
+    let mut s = Session::default();
+    s.import(&[video("talk", 10.0)]).unwrap();
+    let before = s.project().clone();
+    let talk = media_id(&before, "talk");
+    let c = s.open_changeset("Tidy", "agent");
+    let one = s.propose(c, "Cut 2–3 s", Intent::CutSource { media: talk, ranges: vec![(2.0, 3.0)] }).unwrap();
+    let two = s.propose(c, "Cut 6–8 s", Intent::CutSource { media: talk, ranges: vec![(6.0, 8.0)] }).unwrap();
+    let staged = s.staged(c).unwrap().clone();
+    let tail = clip_ids(&staged, TrackKind::Video)[2];
+    let three = s.propose(c, "Drop the end", Intent::Edit { edit: Edit::Delete { clips: vec![tail], ripple: false } }).unwrap();
+
+    let length = |p: Project| track(&p, TrackKind::Video, 0).clips.iter().map(|c| c.duration.0).sum::<i64>();
+    assert_eq!(length(s.preview(c, Some(&[one])).unwrap()), secs(9.0).0);
+    assert_eq!(length(s.preview(c, Some(&[two])).unwrap()), secs(8.0).0);
+    assert_eq!(length(s.preview(c, None).unwrap()), secs(5.0).0);
+    // The third names a clip the second makes: alone, it says so.
+    assert!(s.preview(c, Some(&[three])).is_err());
+    assert_eq!(length(s.preview(c, Some(&[one, two, three])).unwrap()), secs(5.0).0);
+    assert_eq!(s.project(), &before, "looking changes nothing");
+}
+
+#[test]
+fn the_same_stretch_cut_twice_comes_back_where_asked() {
+    let mut s = Session::default();
+    s.import(&[video("talk", 10.0)]).unwrap();
+    s.import(&[video("talk", 10.0)]).unwrap();
+    // Cut 2–3 s out of both copies.
+    for at in [12.0, 2.0] {
+        s.edit(&Edit::Split { at, clips: vec![] }).unwrap();
+        s.edit(&Edit::Split { at: at + 1.0, clips: vec![] }).unwrap();
+        let clip = track(s.project(), TrackKind::Video, 0).clips.iter().find(|c| c.start == secs(at)).unwrap().id;
+        s.edit(&Edit::Delete { clips: vec![clip], ripple: true }).unwrap();
+    }
+    let second = track(s.project(), TrackKind::Video, 0).clips[2].media;
+    s.edit(&Edit::Restore { media: second, from: 2.0, to: 3.0, at: Some(11.0) }).unwrap();
+    let starts: Vec<f64> = track(s.project(), TrackKind::Video, 0).clips.iter().map(|c| c.start.as_secs_f64()).collect();
+    assert_eq!(starts, vec![0.0, 2.0, 9.0], "the second copy is whole again, the first still cut");
+}
