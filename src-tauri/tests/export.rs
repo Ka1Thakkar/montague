@@ -65,7 +65,7 @@ fn project(path: &Path) -> Project {
     p.apply(op).unwrap();
     for (start, source_in, duration) in [(0.0, 1.0, 1.0), (1.0, 3.0, 0.5), (2.0, 0.5, 0.5)] {
         let clip =
-            Clip { id: ClipId(p.new_id()), media, start: secs(start), source_in: secs(source_in), duration: secs(duration), sound: true, level: Default::default() };
+            Clip { id: ClipId(p.new_id()), media, start: secs(start), source_in: secs(source_in), duration: secs(duration), sound: true, level: Default::default(), placement: Default::default() };
         p.apply(Op::AddClip { track, clip }).unwrap();
     }
     p
@@ -220,7 +220,7 @@ fn an_sd_source_keeps_its_colours_in_the_bt709_export() {
     let Op::AddTrack { track: ref t, .. } = op else { unreachable!() };
     let track = t.id;
     p.apply(op).unwrap();
-    let clip = Clip { id: ClipId(p.new_id()), media, start: Time::ZERO, source_in: Time::ZERO, duration: secs(0.3), sound: true, level: Default::default() };
+    let clip = Clip { id: ClipId(p.new_id()), media, start: Time::ZERO, source_in: Time::ZERO, duration: secs(0.3), sound: true, level: Default::default(), placement: Default::default() };
     p.apply(Op::AddClip { track, clip }).unwrap();
 
     let out = dir().join("orange-export.mp4");
@@ -228,5 +228,91 @@ fn an_sd_source_keeps_its_colours_in_the_bt709_export() {
     let (before, after) = (middle_rgb(&sd, 320, 240), middle_rgb(&out, 320, 240));
     for (a, b) in before.iter().zip(&after) {
         assert!((a - b).abs() <= 6, "{before:?} became {after:?}");
+    }
+}
+
+/// Makes a one-frame file of a colour with the `ffmpeg` CLI.
+fn swatch(name: &str, colour: &str, format: &str) -> PathBuf {
+    let path = dir().join(name);
+    let status = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+        .arg(format!("color={colour}:size=640x240:rate=30,format=rgba"))
+        .args(["-frames:v", "1", "-update", "1", "-pix_fmt", format])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    path
+}
+
+#[test]
+fn stills_and_layers_export_as_previewed() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    use montague_lib::project::session::{Edit, PlacementChange, Session};
+    // Colours as stored by three kinds of image, laid over each other.
+    let orange = decode::probe(&swatch("orange.png", "0xff8000", "rgb24")).unwrap();
+    let teal = decode::probe(&swatch("teal.jpg", "0x008080", "yuvj444p")).unwrap();
+    let glass = decode::probe(&swatch("glass.png", "0xffffff@0.5", "rgba")).unwrap();
+    for probe in [&orange, &teal, &glass] {
+        assert!(probe.still && probe.has_video && !probe.has_audio);
+        assert_eq!((probe.width, probe.height, probe.duration), (640, 240, secs(5.0)));
+    }
+    let mut s = Session::default();
+    s.import(&[orange]).unwrap();
+    assert_eq!((s.project().settings.width, s.project().settings.height), (1920, 1080), "a still doesn't set the size");
+    s.import_on_top(&[teal], 0.0).unwrap();
+    s.import_on_top(&[glass], 0.0).unwrap();
+    assert_eq!(s.project().tracks.iter().filter(|t| t.kind == TrackKind::Video).count(), 3);
+    let clips: Vec<ClipId> = s.project().tracks.iter().filter_map(|t| t.clips.first()).map(|c| c.id).collect();
+    let place = |x: f64| PlacementChange { x: Some(x), scale: Some(0.5), ..Default::default() };
+    s.edit(&Edit::Place { clips: vec![clips[1]], change: place(-0.25), reset: false }).unwrap();
+    s.edit(&Edit::Place { clips: vec![clips[0]], change: place(0.25), reset: false }).unwrap();
+    let mut p = s.project().clone();
+    p.apply(Op::SetSettings { settings: Settings { width: 640, height: 240, ..p.settings.clone() } }).unwrap();
+    for id in clips {
+        let (track, clip) = p.clip(id).unwrap();
+        let op = Op::SetClip { track: track.id, clip: Clip { duration: secs(0.2), ..clip.clone() } };
+        p.apply(op).unwrap();
+    }
+    let out = dir().join("layers.mp4");
+    let exported = export(Arc::new(p), &out, &mut |_| true).unwrap();
+    assert_eq!((exported.frames, exported.width, exported.height), (6, 640, 240));
+
+    // Limited-range BT.709, as the file is tagged.
+    let yuv = |r: f64, g: f64, b: f64| {
+        let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        [16.0 + 219.0 * y, 128.0 + 224.0 * (b - y) / 1.8556, 128.0 + 224.0 * (r - y) / 1.5748]
+    };
+    let (mut frames, _) = FrameSource::open(&out).unwrap();
+    let frame = frames.seek(0.1).unwrap().unwrap().frame;
+    let check = |x: u32, y: u32, want: [f64; 3], what: &str| {
+        for (i, plane) in frame.planes.iter().enumerate() {
+            let shift = u32::from(i > 0);
+            let got = f64::from(plane.data[((y >> shift) * plane.stride + (x >> shift)) as usize]);
+            assert!((got - want[i]).abs() <= 3.0, "{what}: plane {i} is {got}, want {:.1}", want[i]);
+        }
+    };
+    check(320, 20, yuv(1.0, 0.502, 0.0), "the orange still");
+    check(160, 120, yuv(0.0, 0.502, 0.502), "the teal still, small on the left");
+    check(480, 120, yuv(1.0, 0.75, 0.5), "half white over orange on the right");
+}
+
+#[test]
+fn shades_of_grey_in_images_come_through() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    decode::init().unwrap();
+    for format in ["gray", "gray16be", "ya8", "monob", "pal8", "rgb24"] {
+        for (colour, want) in [("white", 1.0), ("black", 0.0)] {
+            let frame = decode::still(&swatch(&format!("{format}-{colour}.png"), colour, format)).unwrap();
+            let y = f64::from(frame.planes[0].data[1000]);
+            let got = if frame.full_range { y / 255.0 } else { (y - 16.0) / 219.0 };
+            assert!((got - want).abs() < 0.02, "{format} {colour} is {got} (luma {y}, full range {})", frame.full_range);
+        }
     }
 }

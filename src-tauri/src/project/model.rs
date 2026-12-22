@@ -174,12 +174,19 @@ pub struct Media {
     pub duration: Time,
     pub has_video: bool,
     pub has_audio: bool,
+    /// A picture that doesn't move, such as a photo or a logo. Clips of it
+    /// can be any length; `duration` is only what a new one starts with.
+    #[serde(default)]
+    pub still: bool,
+    /// Width over height as displayed, when it was read on import.
+    #[serde(default)]
+    pub aspect: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TrackKind {
-    /// Stacked: the top video track wins where clips overlap in time. A clip
+    /// Stacked: a clip is drawn over those on the tracks below it. A clip
     /// here also plays its media's own sound, unless that was detached.
     Video,
     /// Music, voice-over and detached sound, all mixed together.
@@ -226,6 +233,97 @@ pub struct Clip {
     /// How loud that sound is.
     #[serde(default)]
     pub level: Level,
+    /// Where and how its picture is drawn, on a video track.
+    #[serde(default)]
+    pub placement: Placement,
+}
+
+/// Where and how a clip's picture is drawn in the frame. The default fits
+/// the whole picture inside the frame, in the middle.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Placement {
+    /// How far the picture's middle is from the frame's: right by this many
+    /// frame widths, and down by this many frame heights.
+    pub x: f64,
+    pub y: f64,
+    /// Its size, where 1 fits it inside the frame.
+    pub scale: f64,
+    /// Degrees clockwise.
+    pub rotation: f64,
+    /// 1 is solid and 0 can't be seen.
+    pub opacity: f64,
+    pub crop: Crop,
+}
+
+/// How much of a picture is cut off at each side, as parts of its width or
+/// height. What is left stays where it was.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Crop {
+    pub left: f64,
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+}
+
+impl Default for Placement {
+    fn default() -> Self {
+        Self { x: 0.0, y: 0.0, scale: 1.0, rotation: 0.0, opacity: 1.0, crop: Crop::default() }
+    }
+}
+
+impl Placement {
+    pub const SMALLEST: f64 = 0.01;
+    pub const LARGEST: f64 = 20.0;
+    /// How far off the frame a picture's middle can go, in frames.
+    pub const FARTHEST: f64 = 10.0;
+    /// The most a crop leaves out across or down, so something is left.
+    pub const MOST_CROPPED: f64 = 0.99;
+
+    /// The nearest placement that is allowed. Expects finite numbers.
+    pub fn clamped(self) -> Self {
+        let side = |v: f64| v.clamp(0.0, Self::MOST_CROPPED);
+        // Of two sides that cross, the second gives way.
+        let pair = |a: f64, b: f64| (side(a), side(b).min(Self::MOST_CROPPED - side(a)));
+        let (left, right) = pair(self.crop.left, self.crop.right);
+        let (top, bottom) = pair(self.crop.top, self.crop.bottom);
+        // -180 to 180, so turning round and round doesn't add up.
+        let rotation = if self.rotation.abs() <= 180.0 { self.rotation } else { (self.rotation + 180.0).rem_euclid(360.0) - 180.0 };
+        Self {
+            x: self.x.clamp(-Self::FARTHEST, Self::FARTHEST),
+            y: self.y.clamp(-Self::FARTHEST, Self::FARTHEST),
+            scale: self.scale.clamp(Self::SMALLEST, Self::LARGEST),
+            rotation,
+            opacity: self.opacity.clamp(0.0, 1.0),
+            crop: Crop { left, top, right, bottom },
+        }
+    }
+
+    pub fn is_finite(&self) -> bool {
+        let Crop { left, top, right, bottom } = self.crop;
+        [self.x, self.y, self.scale, self.rotation, self.opacity, left, top, right, bottom].iter().all(|v| v.is_finite())
+    }
+
+    fn valid(&self) -> bool {
+        self.is_finite() && self.clamped() == *self
+    }
+
+    /// The picture's width and height as parts of the frame's, before it is
+    /// cropped or turned, for a picture and a frame of these shapes (width
+    /// over height).
+    pub fn size(&self, picture: f64, frame: f64) -> (f64, f64) {
+        let (w, h) = if picture > frame { (1.0, frame / picture) } else { (picture / frame, 1.0) };
+        (w * self.scale, h * self.scale)
+    }
+
+    /// Whether a solid picture placed like this fills the frame, so nothing
+    /// below it shows. Within about a pixel, as shapes are rarely exact.
+    pub fn covers(&self, picture: f64, frame: f64) -> bool {
+        let (w, h) = self.size(picture, frame);
+        let reaches = |size: f64, off: f64| size / 2.0 - off.abs() >= 0.499;
+        self.opacity >= 1.0 && self.rotation == 0.0 && self.crop == Crop::default() && reaches(w, self.x) && reaches(h, self.y)
+    }
 }
 
 /// How loud a clip's sound is: its volume, and how long it takes to fade in
@@ -572,8 +670,9 @@ impl Project {
             || clip.source_in < Time::ZERO
             || clip.start < Time::ZERO
             || end.is_none()
-            || source_end.is_none_or(|e| e > media.duration)
+            || source_end.is_none_or(|e| e > media.duration && !media.still)
             || !clip.level.valid()
+            || !clip.placement.valid()
         {
             return Err(EditError::BadRange(clip.id));
         }
@@ -866,13 +965,13 @@ mod tests {
     fn project_with_media() -> (Project, MediaId) {
         let mut p = Project::default();
         let id = MediaId(p.new_id());
-        let media = Media { id, path: "/a.mp4".into(), duration: Time(1000), has_video: true, has_audio: true };
+        let media = Media { id, path: "/a.mp4".into(), duration: Time(1000), has_video: true, has_audio: true, still: false, aspect: None };
         p.apply(Op::AddMedia { media }).unwrap();
         (p, id)
     }
 
     fn clip(id: u64, media: MediaId, start: i64, source_in: i64, duration: i64) -> Clip {
-        Clip { id: ClipId(id), media, start: Time(start), source_in: Time(source_in), duration: Time(duration), sound: true, level: Default::default() }
+        Clip { id: ClipId(id), media, start: Time(start), source_in: Time(source_in), duration: Time(duration), sound: true, level: Default::default(), placement: Default::default() }
     }
 
     #[test]

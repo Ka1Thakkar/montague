@@ -11,6 +11,10 @@ export type Media = {
   duration: number;
   hasVideo: boolean;
   hasAudio: boolean;
+  /// A picture that doesn't move; clips of it can be any length.
+  still: boolean;
+  /// Width over height as displayed, when known.
+  aspect: number | null;
 };
 export type Clip = {
   id: number;
@@ -20,7 +24,15 @@ export type Clip = {
   duration: number;
   sound: boolean;
   level: Level;
+  placement: Placement;
 };
+/// Where a clip's picture is drawn: its middle's distance from the frame's in
+/// frame widths and heights, its size where 1 fits the frame, degrees
+/// clockwise, how solid it is, and the parts cut off each side.
+export type Placement = { x: number; y: number; scale: number; rotation: number; opacity: number; crop: Crop };
+export type Crop = { left: number; top: number; right: number; bottom: number };
+/// Sides and values left out stay as they are.
+export type PlacementChange = Partial<Omit<Placement, "crop">> & { crop?: Partial<Crop> };
 /// How loud a clip is: decibels (-60 is silent), and fades in flicks.
 export type Level = { gain: number; fadeIn: number; fadeOut: number };
 export type TrackKind = "video" | "audio";
@@ -113,6 +125,9 @@ export type Edit =
   | { kind: "restore"; media: number; from: number; to: number; at: number | null }
   /// Decibels, and fades in seconds; what is left out stays as it is.
   | { kind: "setLevel"; clips: number[]; gain?: number; fadeIn?: number; fadeOut?: number }
+  /// What is left out of `change` stays as it is, or with `reset` goes back
+  /// to filling the frame.
+  | { kind: "place"; clips: number[]; change: PlacementChange; reset: boolean }
   | { kind: "paste"; clips: Copied[]; at: number; insert: boolean }
   | { kind: "addTrack"; track: TrackKind }
   | { kind: "removeTrack"; track: number }

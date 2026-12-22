@@ -21,7 +21,7 @@ export function ReviewBar({
   onShow: (focus: Focus) => void;
   onHide: () => void;
 }) {
-  const { changeset, focus, removed, added, rearranged, lengths, withEarlier } = review;
+  const { changeset, focus, removed, added, rearranged, adjusted, lengths, withEarlier } = review;
   const all = changeset.proposals;
   const index = all.findIndex((p) => p.id === focus.proposal);
   // All of them together, then each that still fits.
@@ -33,6 +33,7 @@ export function ReviewBar({
     removed.length && `${removed.length} ${removed.length === 1 ? "part" : "parts"} removed`,
     added.length && `${added.length} added`,
     rearranged && "clips rearranged",
+    adjusted && `${adjusted} ${adjusted === 1 ? "clip" : "clips"} adjusted`,
   ].filter(Boolean);
   return (
     <div className="review-bar">

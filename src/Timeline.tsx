@@ -361,7 +361,8 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
       const media = project.media[String(clip.media)];
       const prevEnd = index > 0 ? secs(track.clips[index - 1].start + track.clips[index - 1].duration) : 0;
       const nextStart = index + 1 < track.clips.length ? secs(track.clips[index + 1].start) : Infinity;
-      const mediaEnd = media ? start + secs(media.duration - clip.sourceIn) : end;
+      const mediaEnd = !media ? end : media.still ? Infinity : start + secs(media.duration - clip.sourceIn);
+      const mediaStart = media?.still ? 0 : start - secs(clip.sourceIn);
 
       const [x0, y0] = [e.clientX, e.clientY];
       const pointer = e.pointerId;
@@ -406,7 +407,7 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
           const minLen = 1 / fps;
           to =
             edge === "start"
-              ? Math.min(Math.max(to, prevEnd, start - secs(clip.sourceIn), 0), end - minLen)
+              ? Math.min(Math.max(to, prevEnd, mediaStart, 0), end - minLen)
               : Math.max(Math.min(to, nextStart, mediaEnd), start + minLen);
           latest = { kind: "trim", id: clip.id, edge, to, snap };
         }

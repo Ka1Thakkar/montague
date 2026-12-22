@@ -8,10 +8,10 @@ use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
 use montague_lib::preview::audio::AudioSource;
-use montague_lib::preview::decode;
+use montague_lib::preview::{Picture, decode};
 use montague_lib::preview::timeline_audio::TimelineAudio;
 use montague_lib::preview::timeline_video::TimelineVideo;
-use montague_lib::project::{Clip, ClipId, MediaId, Op, Project, Rate, Settings, Time, TrackId, TrackKind, edit};
+use montague_lib::project::{Clip, ClipId, MediaId, Op, Placement, Project, Rate, Settings, Time, TrackId, TrackKind, edit};
 
 const FRAME: f64 = 1.0 / 30.0;
 /// Where the tone starts in the generated clip's audio.
@@ -91,6 +91,7 @@ impl Fixture {
             duration: secs(duration),
             sound,
             level: Default::default(),
+            placement: Default::default(),
         };
         self.project.apply(Op::AddClip { track: self.tracks[track], clip }).unwrap();
         id
@@ -106,15 +107,12 @@ fn expected_source(project: &Project, index: i64) -> Option<f64> {
     Some(((source + 1e-6) / FRAME).floor() * FRAME)
 }
 
-fn is_black(frame: &montague_lib::preview::VideoFrame) -> bool {
-    frame.planes[0].width == 16 && frame.planes[0].data.iter().all(|&y| y == 16)
-}
-
-fn check_frame(project: &Project, index: i64, frame: &montague_lib::preview::VideoFrame, how: &str) {
+fn check_frame(project: &Project, index: i64, picture: &Picture, how: &str) {
     match expected_source(project, index) {
-        None => assert!(is_black(frame), "{how}: frame {index} should be black"),
+        None => assert!(picture.layers.is_empty(), "{how}: frame {index} should be black"),
         Some(want) => {
-            assert!(!is_black(frame), "{how}: frame {index} is black, want media {want:.4}");
+            assert_eq!(picture.layers.len(), 1, "{how}: frame {index}, want only media {want:.4}");
+            let frame = picture.top().unwrap();
             assert!((frame.pts - want).abs() < FRAME / 4.0, "{how}: frame {index} shows {:.4}, want {want:.4}", frame.pts);
         }
     }
@@ -141,12 +139,12 @@ fn playback_shows_the_right_frame_across_cuts_gaps_and_tracks() {
     let project = Arc::new(f.project);
     let mut video = TimelineVideo::new(project.clone());
     let first = video.seek(0.0, &|| false).unwrap().unwrap();
-    check_frame(&project, 0, &first.frame, "seek");
+    check_frame(&project, 0, &first.picture, "seek");
     let mut index = 0;
     while let Some(shown) = video.next(None).unwrap() {
         index += 1;
         assert!((shown.time - index as f64 * FRAME).abs() < 1e-9, "timeline time of frame {index}");
-        check_frame(&project, index, &shown.frame, "playback");
+        check_frame(&project, index, &shown.picture, "playback");
     }
     assert_eq!(index, 74, "2.5 s at 30 fps is frames 0–74");
 }
@@ -165,7 +163,7 @@ fn cuts_are_prepared_ahead_and_show_the_right_frame() {
     let mut prepared = Vec::new();
     while let Some(shown) = video.next(None).unwrap() {
         index += 1;
-        check_frame(&project, index, &shown.frame, "playback with preparation");
+        check_frame(&project, index, &shown.picture, "playback with preparation");
         if shown.prepared {
             prepared.push(index);
         }
@@ -191,10 +189,10 @@ fn seeking_anywhere_shows_the_right_frame() {
     for index in [0, 12, 13, 17, 18, 40, 29, 30, 44, 45, 50, 59, 60, 74, 3, 70, 31] {
         let t = index as f64 * FRAME + FRAME / 3.0;
         let shown = video.seek(t, &|| false).unwrap().unwrap();
-        check_frame(&project, index, &shown.frame, &format!("seek to {t:.4}"));
+        check_frame(&project, index, &shown.picture, &format!("seek to {t:.4}"));
         // Playing on from a seek continues correctly.
         if let Some(next) = video.next(None).unwrap() {
-            check_frame(&project, index + 1, &next.frame, "after seek");
+            check_frame(&project, index + 1, &next.picture, "after seek");
         }
     }
 }
@@ -211,7 +209,7 @@ fn dropping_frames_catches_up_with_the_clock() {
     video.seek(0.0, &|| false).unwrap();
     let shown = video.next(Some(1.2)).unwrap().unwrap();
     assert!((shown.time - 36.0 * FRAME).abs() < 1e-9, "jumped to {}", shown.time);
-    check_frame(&project, 36, &shown.frame, "after drop");
+    check_frame(&project, 36, &shown.picture, "after drop");
 }
 
 /// The whole mix, read from `from` seconds, as mono-ish peaks per 10 ms.
@@ -309,7 +307,7 @@ fn seeking_reaches_a_final_partial_frame() {
     let mut video = TimelineVideo::new(project.clone());
     let shown = video.seek(5.0, &|| false).unwrap().unwrap();
     assert!((shown.time - 1.0).abs() < 1e-9, "seek past the end shows {:.4}", shown.time);
-    check_frame(&project, 30, &shown.frame, "last frame");
+    check_frame(&project, 30, &shown.picture, "last frame");
     assert!(video.next(None).unwrap().is_none(), "nothing after the last frame");
 }
 
@@ -371,11 +369,64 @@ fn volume_fades_and_switched_off_tracks_are_heard_and_seen() {
     switch(&mut f.project, f.tracks[0], false, true);
     let mut video = TimelineVideo::new(Arc::new(f.project.clone()));
     let below = video.seek(0.5, &|| false).unwrap().unwrap();
-    assert!((below.frame.pts - 2.5).abs() < FRAME, "the lower clip's frame, not {}", below.frame.pts);
+    assert!((below.picture.top().unwrap().pts - 2.5).abs() < FRAME, "the lower clip's frame, not {}", below.picture.top().unwrap().pts);
     assert!(peak(&mix(&f.project), 0.9, 1.1) > 0.3);
     // Muting leaves the picture.
     switch(&mut f.project, f.tracks[1], true, false);
     assert_eq!(peak(&mix(&f.project), 0.0, 2.0), 0.0);
     let mut video = TimelineVideo::new(Arc::new(f.project));
-    assert!(!is_black(&video.seek(0.5, &|| false).unwrap().unwrap().frame));
+    assert!(video.seek(0.5, &|| false).unwrap().unwrap().picture.top().is_some());
+}
+
+/// The media times of a picture's layers, bottom to top.
+fn layer_times(shown: &montague_lib::preview::timeline_video::Shown) -> Vec<f64> {
+    shown.picture.layers.iter().map(|l| l.frame.pts).collect()
+}
+
+#[test]
+fn layers_of_one_file_play_side_by_side() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let mut f = fixture(&make_clip(), &[TrackKind::Video, TrackKind::Video]);
+    f.clip(1, 0.0, 0.0, 2.0, true);
+    let small = f.clip(0, 0.5, 3.0, 0.5, true);
+    f.clip(0, 1.5, 2.0, 0.2, true); // fills the frame
+    let mut clip = f.project.clip(small).unwrap().1.clone();
+    clip.placement = Placement { x: 0.3, y: 0.3, scale: 0.3, ..Default::default() };
+    f.project.apply(Op::SetClip { track: f.tracks[0], clip }).unwrap();
+    let want = |i: i64| -> Vec<f64> {
+        let at = i as f64 * FRAME;
+        match i {
+            15..30 => vec![at, at - 0.5 + 3.0],
+            45..51 => vec![at - 1.5 + 2.0],
+            _ => vec![at],
+        }
+    };
+    let check = |i: i64, shown: &montague_lib::preview::timeline_video::Shown, how: &str| {
+        let (got, want) = (layer_times(shown), want(i));
+        let same = got.len() == want.len() && got.iter().zip(&want).all(|(a, b)| (a - b).abs() < FRAME / 4.0);
+        assert!(same, "{how}: frame {i} shows {got:?}, want {want:?}");
+    };
+    let project = Arc::new(f.project);
+    let mut video = TimelineVideo::new(project.clone());
+    check(0, &video.seek(0.0, &|| false).unwrap().unwrap(), "seek");
+    let mut index = 0;
+    while let Some(shown) = video.next(None).unwrap() {
+        index += 1;
+        check(index, &shown, "playback");
+    }
+    assert_eq!(index, 59);
+    for index in [20, 46, 5, 29, 30, 16, 55] {
+        let shown = video.seek(index as f64 * FRAME + 0.001, &|| false).unwrap().unwrap();
+        check(index, &shown, "seek");
+        check(index + 1, &video.next(None).unwrap().unwrap(), "after a seek");
+    }
+    // Trying a placement shows what is below, without a new project.
+    let top = project.tracks[0].clips[1].id;
+    video.try_placement(Some((top, Placement { opacity: 0.5, ..Default::default() })));
+    assert_eq!(layer_times(&video.seek(1.55, &|| false).unwrap().unwrap()).len(), 2);
+    video.try_placement(Some((top, Placement { opacity: 0.0, ..Default::default() })));
+    assert_eq!(layer_times(&video.seek(1.55, &|| false).unwrap().unwrap()).len(), 1);
 }

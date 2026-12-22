@@ -19,6 +19,9 @@ import { useView } from "./view";
 import { Meters } from "./Meters";
 import { Menu } from "./Menu";
 import { SoundMenu } from "./SoundMenu";
+import { PictureMenu } from "./PictureMenu";
+import { Placer } from "./Placer";
+import { shapeOf, usePlacing } from "./placement";
 import { ScriptPage } from "./ScriptPage";
 import { editorUndo } from "./ScriptEditor";
 import { Icon } from "./Icon";
@@ -32,6 +35,7 @@ type Exported = { path: string; frames: number; width: number; height: number; e
 const MEDIA_EXTENSIONS = [
   "mp4", "mov", "m4v", "mkv", "webm", "avi", "mxf",
   "mp3", "wav", "m4a", "aac", "flac", "ogg", "opus", "aif", "aiff",
+  "png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff",
 ];
 
 /// A media file's proxy, as `proxy://status` reports it.
@@ -46,7 +50,7 @@ const PAGE_KEY = "montague.page";
 type Page = "script" | "edit";
 /// Menu actions that act on the timeline; on the Script page they'd change
 /// something out of sight, so they wait for the Edit page.
-const TIMELINE_ACTIONS = new Set(["split", "delete", "ripple_delete", "detach_sound", "paste_insert", "duplicate", "mark_in", "mark_out", "clear_marks", "go_in", "go_out", "toggle_loop", "toggle_safe_areas"]);
+const TIMELINE_ACTIONS = new Set(["import_on_top", "split", "delete", "ripple_delete", "detach_sound", "paste_insert", "duplicate", "mark_in", "mark_out", "clear_marks", "go_in", "go_out", "toggle_loop", "toggle_safe_areas"]);
 
 const DOCKS_KEY = "montague.docks";
 /// Whether the agent dock is open, for each page. Folded, it's a rail that
@@ -188,10 +192,11 @@ function App() {
   /// Which side the user picked, for the proposals it was picked for.
   const [side, setSide] = useState<{ key: string; proposed: boolean } | null>(null);
   const reviewKey = review ? `${session}-${review.focus.changeset}-${review.focus.proposal}` : "";
-  // Things removed show on the timeline as it is; things only added, on
+  // Things removed show on the timeline as it is; things only added or
+  // adjusted, on
   // the timeline as it would be. That one also plays, so it only comes up
   // unasked when there's nothing to interrupt.
-  const onlyAdds = review !== null && !review.removed.length && (review.added.length > 0 || review.rearranged);
+  const onlyAdds = review !== null && !review.removed.length && (review.added.length > 0 || review.rearranged || review.adjusted > 0);
   const proposedShown = review !== null && (side?.key === reviewKey ? side.proposed : onlyAdds && (review.asked || !hasClips));
   const changes = useMemo(
     () => review && (proposedShown ? { kind: "added" as const, spans: review.added } : { kind: "removed" as const, spans: review.removed }),
@@ -409,18 +414,26 @@ function App() {
   }, [saveAs, fail]);
 
   const importPaths = useCallback(
-    (paths: string[]) => invoke("project_import", { paths }).catch(fail),
+    (paths: string[], over?: number) => invoke("project_import", { paths, over: over ?? null }).catch(fail),
     [fail],
   );
 
+  const pickMedia = (title: string) =>
+    open({ multiple: true, title, filters: [{ name: "Video, audio and images", extensions: MEDIA_EXTENSIONS }] });
+
   const importMedia = useCallback(async () => {
-    const paths = await open({
-      multiple: true,
-      title: "Import Media",
-      filters: [{ name: "Video and audio", extensions: MEDIA_EXTENSIONS }],
-    });
+    const paths = await pickMedia("Import Media");
     if (paths && paths.length) await importPaths(paths);
   }, [importPaths]);
+
+  /// Imports over what is on the timeline at the playhead, moving nothing.
+  const importOnTop = async () => {
+    // The playhead may be on the timeline as proposed.
+    if (showCurrent()) return;
+    const at = latest.current.position.time;
+    const paths = await pickMedia("Add on Top");
+    if (paths && paths.length) await importPaths(paths, at);
+  };
 
   const exportVideo = useCallback(async () => {
     if (!latest.current.hasClips || latest.current.exporting !== null) return;
@@ -553,6 +566,7 @@ function App() {
     save: saveProject,
     save_as: saveAs,
     import: importMedia,
+    import_on_top: importOnTop,
     export: exportVideo,
     undo,
     redo,
@@ -795,6 +809,23 @@ function App() {
     [project, selection],
   );
 
+  /// The selected clips whose picture can be placed.
+  const withPicture = useMemo(
+    () =>
+      (project?.tracks ?? []).flatMap((t) => (t.kind !== "video" || t.locked ? [] : t.clips.filter((c) => selection.has(c.id)))),
+    [project, selection],
+  );
+  const { tried, attempt, place } = usePlacing(project, fail);
+  /// The clip with handles on the picture: the only one selected, when it
+  /// is on screen.
+  const placing = useMemo(() => {
+    if (withPicture.length !== 1 || position.playing || proposedShown) return null;
+    const [clip] = withPicture;
+    const [start, end] = [secs(clip.start), secs(clip.start + clip.duration)];
+    const seen = !project!.tracks.some((t) => t.hidden && t.clips.includes(clip));
+    return seen && position.time >= start - 1e-3 && position.time < end - 1e-3 ? clip : null;
+  }, [withPicture, position, proposedShown, project]);
+
   /// Opens the agent panel, wherever it is.
   const openAgent = () => (agentDetached ? detachAgent() : setAgentShown(true));
 
@@ -878,6 +909,17 @@ function App() {
                   {playable && previewHost === "main" && project && (
                     <Guides width={project.settings.width} height={project.settings.height} view={view} />
                   )}
+                  {placing && previewHost === "main" && project && (
+                    <Placer
+                      key={placing.id}
+                      frame={project.settings}
+                      shape={shapeOf(project, placing)}
+                      view={view}
+                      placement={tried?.clip === placing.id ? tried.placement : placing.placement}
+                      onTry={(placement) => attempt(placing.id, placement)}
+                      onPlace={(change) => place([placing.id], change)}
+                    />
+                  )}
                   {previewHost !== "main" && (
                     <div className="away">
                       <p>The preview is in its own window.</p>
@@ -886,7 +928,7 @@ function App() {
                   )}
                   {snapshot && !playable && (
                     <div className="empty">
-                      <p>Drop video or audio here, or import it.</p>
+                      <p>Drop video, audio or images here, or import them.</p>
                       <p className="hint">
                         <kbd>Space</kbd> play · <kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd> shuttle · <kbd>S</kbd> split ·{" "}
                         <kbd>⌫</kbd> delete · <kbd>I</kbd> <kbd>O</kbd> mark · <kbd>⌘L</kbd> loop
@@ -1009,6 +1051,16 @@ function App() {
                     Detach sound
                   </button>
                   <SoundMenu clips={proposedShown ? [] : withSound} onEdit={edit} />
+                  {project && (
+                    <PictureMenu
+                      clips={proposedShown ? [] : withPicture}
+                      frame={project.settings}
+                      shape={withPicture[0] ? shapeOf(project, withPicture[0]) : 1}
+                      tried={tried && tried.clip === withPicture[0]?.id ? tried.placement : null}
+                      onTry={(placement) => attempt(withPicture[0].id, placement)}
+                      onPlace={(change, reset) => place(withPicture.map((c) => c.id), change, reset)}
+                    />
+                  )}
                   <span className="divider" />
                   <Menu
                     label={
@@ -1032,6 +1084,15 @@ function App() {
                           </button>
                           <button role="menuitem" onClick={() => run({ kind: "addTrack", track: "audio" })}>
                             Add audio track <small>At the bottom</small>
+                          </button>
+                          <button
+                            role="menuitem"
+                            onClick={() => {
+                              close();
+                              importOnTop();
+                            }}
+                          >
+                            Add files on top… <small>At the playhead</small>
                           </button>
                           <hr />
                           {project!.tracks.map((t) => (

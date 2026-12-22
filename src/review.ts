@@ -56,6 +56,8 @@ export type Review = {
   added: Span[];
   /// Clips differ in some way the stretches don't show, such as a move.
   rearranged: boolean;
+  /// Clips whose picture or volume changes.
+  adjusted: number;
   /// How long the timeline is now, and would be, seconds.
   lengths: [number, number];
   /// The proposal needs earlier ones, so those are shown with it.
@@ -63,6 +65,13 @@ export type Review = {
 };
 
 const layout = (p: Project) => JSON.stringify(p.tracks.map((t) => [t.id, t.clips.map((c) => [c.media, c.start, c.sourceIn, c.duration, c.sound])]));
+
+/// How many clips in both look or sound different.
+function adjustments(a: Project, b: Project) {
+  const looks = (p: Project) => new Map(p.tracks.flatMap((t) => t.clips.map((c) => [c.id, JSON.stringify([c.placement, c.level])])));
+  const after = looks(b);
+  return [...looks(a)].filter(([id, look]) => after.has(id) && after.get(id) !== look).length;
+}
 
 /// Where the moment at timeline time `t` of `from` is in `to`, so switching
 /// between them stays on the same words. When it was cut, where the talk
@@ -112,7 +121,8 @@ export function useReview(session: number | null, project: Project | undefined, 
       const [removed, added] = [onlyIn(project, after), onlyIn(after, project)];
       const rearranged = !removed.length && !added.length && layout(project) !== layout(after);
       const lengths: [number, number] = [duration(project), duration(after)];
-      setReview({ changeset, focus: { changeset: changeset.id, proposal }, asked, after, removed, added, rearranged, lengths, withEarlier });
+      const adjusted = adjustments(project, after);
+      setReview({ changeset, focus: { changeset: changeset.id, proposal }, asked, after, removed, added, rearranged, adjusted, lengths, withEarlier });
     };
     // A proposal that no longer fits has nothing to show; the panel says why.
     load().catch(() => alive && setReview(null));

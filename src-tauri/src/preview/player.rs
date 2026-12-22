@@ -15,8 +15,8 @@ use super::audio::{Audio, Volume};
 use super::decode;
 use super::timeline_audio::TimelineAudio;
 use super::timeline_video::{MediaPaths, TimelineVideo};
-use super::{FrameSlot, RenderMsg, VideoFrame};
-use crate::project::Project;
+use super::{FrameSlot, Picture, RenderMsg};
+use crate::project::{ClipId, Placement, Project};
 
 pub enum PlayerCmd {
     /// The project to play from now on, playing on if it was: from timeline time `at` when given; otherwise
@@ -36,6 +36,9 @@ pub enum PlayerCmd {
     /// Decodes the files this picks, such as proxies, instead of the media
     /// files. Sent again when a proxy becomes ready.
     SetMediaPaths(Option<MediaPaths>),
+    /// Draws a clip as if it were placed like this, until the project next
+    /// changes; `None` goes back to how it is.
+    TryPlacement(Option<(ClipId, Placement)>),
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -96,7 +99,7 @@ struct Player<R: tauri::Runtime> {
     /// there is no audio clock.
     anchor: (Instant, f64),
     /// Decoded and converted, waiting for its timeline time.
-    pending: Option<(Arc<VideoFrame>, f64)>,
+    pending: Option<(Arc<Picture>, f64)>,
     shown: Option<f64>,
     /// Where the playhead is meant to be: the frame on screen, or where the
     /// last seek was going if it was cut short.
@@ -116,14 +119,16 @@ struct Player<R: tauri::Runtime> {
     /// Decodes the original files for those redraws. Kept only while
     /// paused, as its frame caches are large.
     originals: Option<TimelineVideo>,
+    /// A placement being tried on a clip, until the project changes.
+    tried: Option<(ClipId, Placement)>,
 }
 
 impl<R: tauri::Runtime> Player<R> {
-    fn show(&mut self, frame: Arc<VideoFrame>, time: f64, report: bool) {
+    fn show(&mut self, picture: Arc<Picture>, time: f64, report: bool) {
         self.shown = Some(time);
         self.wanted = time;
         self.upgrade = self.video.as_ref().is_some_and(|v| v.substituted_at(time)).then_some(time);
-        self.slot.put(frame);
+        self.slot.put(picture);
         let _ = self.render.send(RenderMsg::FrameReady);
         if report || self.last_position_event.elapsed() >= POSITION_INTERVAL {
             self.report_position();
@@ -279,13 +284,37 @@ impl<R: tauri::Runtime> Player<R> {
             PlayerCmd::SetLoop(range) => {
                 self.looping = range.filter(|(start, end)| end > start);
             }
+            PlayerCmd::TryPlacement(mut tried) => {
+                // Only the latest of a drag's matters.
+                self.backlog.extend(rx.try_iter());
+                while let Some(PlayerCmd::TryPlacement(next)) = self.backlog.front() {
+                    tried = *next;
+                    self.backlog.pop_front();
+                }
+                if tried == self.tried {
+                    return;
+                }
+                self.tried = tried;
+                if let Some(video) = self.video.as_mut() {
+                    video.try_placement(tried);
+                    // Playing, the next frame shows it.
+                    if !self.playing {
+                        let t = self.at();
+                        self.pending = None;
+                        self.shown = None;
+                        self.seek_to(t, false);
+                    }
+                }
+            }
             PlayerCmd::SetMediaPaths(paths) => {
                 self.paths = paths;
                 // Reopen the media whose file changed, keeping the rest. The
                 // sound doesn't change, so it plays on undisturbed.
                 if let Some(video) = self.video.take() {
                     let t = self.at();
-                    self.video = Some(TimelineVideo::reusing(video.project().clone(), Some(video), self.paths.clone()));
+                    let mut video = TimelineVideo::reusing(video.project().clone(), Some(video), self.paths.clone());
+                    video.try_placement(self.tried);
+                    self.video = Some(video);
                     self.pending = None;
                     self.shown = None;
                     self.seek_to(t, false);
@@ -326,6 +355,7 @@ impl<R: tauri::Runtime> Player<R> {
         });
         self.audio.load(audio, t);
         self.video = Some(TimelineVideo::reusing(project, self.video.take(), self.paths.clone()));
+        self.tried = None;
         // What was on screen or decoded ahead may have changed.
         self.pending = None;
         self.shown = None;
@@ -363,7 +393,7 @@ impl<R: tauri::Runtime> Player<R> {
             SeekTiming { target: t, ms, decoded_frames: seek.decoded, exact: seek.exact, cached: seek.cached },
         );
         let pts = seek.time;
-        self.show(seek.frame, pts, true);
+        self.show(seek.picture, pts, true);
         self.anchor = (Instant::now(), pts);
         // Audio picks up from the frame on screen, so they start together.
         // Going backwards it stays put until normal speed resumes.
@@ -401,9 +431,10 @@ impl<R: tauri::Runtime> Player<R> {
         };
         let generation = self.generation.load(Ordering::Acquire);
         let cancelled = || self.generation.load(Ordering::Acquire) != generation;
+        originals.try_placement(self.tried);
         match originals.seek(t, &cancelled) {
             Ok(Some(shown)) if !cancelled() => {
-                self.slot.put(shown.frame);
+                self.slot.put(shown.picture);
                 let _ = self.render.send(RenderMsg::FrameReady);
             }
             Ok(_) => {}
@@ -482,7 +513,7 @@ impl<R: tauri::Runtime> Player<R> {
                     // not straight away, so a short range still takes its
                     // time.
                     Some(Ok(Some(shown))) if self.loops_back(shown.time) => self.loop_due = Some(shown.time),
-                    Some(Ok(Some(shown))) => self.pending = Some((shown.frame, shown.time)),
+                    Some(Ok(Some(shown))) => self.pending = Some((shown.picture, shown.time)),
                     Some(Ok(None)) if self.looping.is_some() && self.shown.is_some() => {
                         self.loop_due = Some(self.video.as_ref().map_or(0.0, TimelineVideo::duration));
                     }
@@ -575,6 +606,7 @@ pub fn run(
         paths: None,
         upgrade: None,
         originals: None,
+        tried: None,
     };
     player.run(rx);
 }
@@ -609,6 +641,7 @@ mod tests {
             paths: None,
             upgrade: None,
             originals: None,
+            tried: None,
         }
     }
 
@@ -638,15 +671,7 @@ mod tests {
         let mut player = player();
         player.playing = true;
         player.anchor = (Instant::now() - Duration::from_secs(10), 0.0);
-        player.pending = Some((Arc::new(VideoFrame {
-            planes: std::array::from_fn(|_| super::super::Plane {
-                data: vec![0], stride: 1, width: 1, height: 1,
-            }),
-            pts: 0.0,
-            display_aspect: 1.0,
-            matrix: 0,
-            full_range: false,
-        }), 0.0));
+        player.pending = Some((Arc::new(Picture { layers: Vec::new(), aspect: 1.0 }), 0.0));
         let slot = player.slot.clone();
         let (tx, rx) = mpsc::channel();
         tx.send(PlayerCmd::Pause).unwrap();
@@ -688,7 +713,7 @@ mod tests {
         let Op::AddTrack { track: ref t, .. } = op else { unreachable!() };
         let track = t.id;
         p.apply(op).unwrap();
-        let clip = Clip { id: ClipId(p.new_id()), media, start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_secs_f64(1.0), sound: false, level: Default::default() };
+        let clip = Clip { id: ClipId(p.new_id()), media, start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_secs_f64(1.0), sound: false, level: Default::default(), placement: Default::default() };
         p.apply(Op::AddClip { track, clip }).unwrap();
 
         let mut player = player();
@@ -698,7 +723,7 @@ mod tests {
         player.handle(PlayerCmd::SetMediaPaths(Some(paths)), &rx);
         player.handle(PlayerCmd::SetProject { project: Arc::new(p.clone()), at: None }, &rx);
         player.handle(PlayerCmd::Seek(0.4), &rx);
-        let width = |player: &Player<_>| player.slot.take().map(|f| f.planes[0].width);
+        let width = |player: &Player<_>| player.slot.take().and_then(|p| p.top().map(|f| f.planes[0].width));
         assert_eq!(width(&player), Some(960));
         assert_eq!(player.upgrade, Some(0.4));
 
@@ -755,7 +780,7 @@ mod tests {
         let Op::AddTrack { track: ref t, .. } = op else { unreachable!() };
         let track = t.id;
         p.apply(op).unwrap();
-        let clip = Clip { id: ClipId(p.new_id()), media, start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_secs_f64(1.0), sound: false, level: Default::default() };
+        let clip = Clip { id: ClipId(p.new_id()), media, start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_secs_f64(1.0), sound: false, level: Default::default(), placement: Default::default() };
         p.apply(Op::AddClip { track, clip }).unwrap();
 
         let mut player = player();
@@ -819,7 +844,7 @@ mod tests {
         let Op::AddTrack { track: ref t, .. } = op else { unreachable!() };
         let track = t.id;
         p.apply(op).unwrap();
-        let clip = Clip { id: ClipId(p.new_id()), media, start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_secs_f64(1.0), sound: false, level: Default::default() };
+        let clip = Clip { id: ClipId(p.new_id()), media, start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_secs_f64(1.0), sound: false, level: Default::default(), placement: Default::default() };
         p.apply(Op::AddClip { track, clip }).unwrap();
 
         let mut player = player();

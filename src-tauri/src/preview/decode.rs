@@ -31,6 +31,8 @@ pub struct MediaInfo {
     pub duration: f64,
     pub width: u32,
     pub height: u32,
+    /// Width over height as displayed.
+    pub aspect: f64,
     pub fps: f64,
     pub codec: String,
     pub pixel_format: String,
@@ -101,6 +103,11 @@ pub struct Media {
 }
 
 impl Media {
+    /// Whether it is a still image rather than a video.
+    pub fn is_still(&self) -> bool {
+        is_still(&self.input)
+    }
+
     pub fn open(path: &Path) -> Result<(Self, MediaInfo), Error> {
         let input = ffmpeg::format::input(path)?;
         let stream = input
@@ -140,6 +147,7 @@ impl Media {
             duration,
             width: decoder.width(),
             height: decoder.height(),
+            aspect: display_aspect(decoder.width(), decoder.height(), decoder.aspect_ratio()),
             fps,
             codec: decoder.codec().map(|c| c.name().to_string()).unwrap_or_default(),
             pixel_format: format!("{:?}", decoder.format()),
@@ -320,39 +328,86 @@ pub struct Converter {
     scaler: Option<(Pixel, u32, u32, scaling::Context)>,
 }
 
+/// Width over height as displayed, for a picture whose pixels are `sar` wide
+/// for each one high.
+fn display_aspect(width: u32, height: u32, sar: ffmpeg::Rational) -> f64 {
+    let sar = if sar.numerator() > 0 && sar.denominator() > 0 {
+        f64::from(sar.numerator()) / f64::from(sar.denominator())
+    } else {
+        1.0
+    };
+    f64::from(width) * sar / f64::from(height.max(1))
+}
+
+/// Whether pictures in this format carry how see-through each pixel is.
+fn has_alpha(format: Pixel) -> bool {
+    use ffmpeg::ffi::{AV_PIX_FMT_FLAG_ALPHA, AV_PIX_FMT_FLAG_PAL};
+    // SAFETY: descriptors are FFmpeg's own statics.
+    let flags = unsafe { ffmpeg::ffi::av_pix_fmt_desc_get(format.into()).as_ref() }.map_or(0, |d| d.flags);
+    flags & (AV_PIX_FMT_FLAG_ALPHA as u64 | AV_PIX_FMT_FLAG_PAL as u64) != 0
+}
+
+/// One bit a pixel, which the scaler makes all the way black or white.
+fn is_mono(format: Pixel) -> bool {
+    matches!(format, Pixel::MonoBlack | Pixel::MonoWhite)
+}
+
+/// Whether the scaler takes this format as full range whatever it says, and
+/// so turns it into limited range: the "J" formats, and shades of grey.
+fn scaled_from_full(format: Pixel) -> bool {
+    // SAFETY: as above.
+    let grey = unsafe { ffmpeg::ffi::av_pix_fmt_desc_get(format.into()).as_ref() }.is_some_and(|d| d.nb_components <= 2);
+    (grey && !is_mono(format)) || matches!(format, Pixel::YUVJ422P | Pixel::YUVJ444P | Pixel::YUVJ440P | Pixel::YUVJ411P)
+}
+
+fn is_rgb(format: Pixel) -> bool {
+    use ffmpeg::ffi::{AV_PIX_FMT_FLAG_PAL, AV_PIX_FMT_FLAG_RGB};
+    // SAFETY: as above.
+    let flags = unsafe { ffmpeg::ffi::av_pix_fmt_desc_get(format.into()).as_ref() }.map_or(0, |d| d.flags);
+    flags & (AV_PIX_FMT_FLAG_RGB as u64 | AV_PIX_FMT_FLAG_PAL as u64) != 0
+}
+
 impl Converter {
     pub fn convert(&mut self, decoded: &Decoded) -> Result<VideoFrame, Error> {
         let frame = &decoded.frame;
         let (w, h) = (frame.width(), frame.height());
-        let converted;
+        let mut converted = None;
         let src = match frame.format() {
             Pixel::YUV420P | Pixel::YUVJ420P => frame,
             format => {
                 let stale = !matches!(&self.scaler, Some((f, sw, sh, _)) if *f == format && *sw == w && *sh == h);
                 if stale {
-                    let ctx = scaling::Context::get(format, w, h, Pixel::YUV420P, w, h, scaling::Flags::BILINEAR)?;
+                    let to = if has_alpha(format) { Pixel::YUVA420P } else { Pixel::YUV420P };
+                    let ctx = scaling::Context::get(format, w, h, to, w, h, scaling::Flags::BILINEAR)?;
                     self.scaler = Some((format, w, h, ctx));
                 }
                 let mut out = ffmpeg::frame::Video::empty();
                 self.scaler.as_mut().unwrap().3.run(frame, &mut out)?;
-                converted = out;
-                &converted
+                converted.insert(out)
             }
         };
-        let planes = std::array::from_fn(|i| Plane {
+        let plane = |i: usize| Plane {
             data: src.data(i).to_vec(),
             stride: src.stride(i) as u32,
             width: src.plane_width(i),
             height: src.plane_height(i),
-        });
-        let sar = frame.aspect_ratio();
-        let sar = if sar.numerator() > 0 && sar.denominator() > 0 {
-            sar.numerator() as f64 / sar.denominator() as f64
-        } else {
-            1.0
         };
-        let full_range = frame.color_range() == ffmpeg::color::Range::JPEG || frame.format() == Pixel::YUVJ420P;
+        let planes = std::array::from_fn(plane);
+        // A picture that says it could be see-through but nowhere is, as
+        // screenshots do, is solid.
+        let alpha = (src.format() == Pixel::YUVA420P).then(|| plane(3)).filter(|p| {
+            p.data.chunks(p.stride.max(1) as usize).take(p.height as usize).any(|row| row[..p.width as usize].iter().any(|&a| a < 255))
+        });
+        // The scaler turns RGB and these into limited range, and RGB into
+        // BT.601; other formats keep the range they had.
+        let rgb = is_rgb(frame.format());
+        let full_range = match frame.format() {
+            f if is_mono(f) || f == Pixel::YUVJ420P => true,
+            f if rgb || scaled_from_full(f) => false,
+            _ => frame.color_range() == ffmpeg::color::Range::JPEG,
+        };
         let matrix = match frame.color_space() {
+            _ if rgb => 1,
             ffmpeg::color::Space::BT709 => 0,
             ffmpeg::color::Space::BT470BG | ffmpeg::color::Space::SMPTE170M => 1,
             // Unspecified: guess from size, as players do.
@@ -361,11 +416,34 @@ impl Converter {
         Ok(VideoFrame {
             planes,
             pts: decoded.time,
-            display_aspect: w as f64 * sar / h as f64,
+            display_aspect: display_aspect(w, h, frame.aspect_ratio()),
             matrix,
             full_range,
+            alpha,
         })
     }
+}
+
+/// How long a new clip of a still is, seconds.
+const STILL_SECS: f64 = 5.0;
+
+/// Whether FFmpeg opened a picture file rather than a video.
+fn is_still(input: &ffmpeg::format::context::Input) -> bool {
+    let format = input.format();
+    let name = format.name();
+    name == "image2" || name.ends_with("_pipe")
+}
+
+/// The picture in a still image file.
+pub fn still(path: &Path) -> Result<VideoFrame, Error> {
+    let (mut media, _) = Media::open(path)?;
+    let decoded = media.next_frame()?.ok_or(Error::StreamNotFound)?;
+    let mut frame = Converter::default().convert(&decoded)?;
+    // Image files use BT.601 whatever their size, unless they say otherwise.
+    if decoded.frame.color_space() == ffmpeg::color::Space::Unspecified {
+        frame.matrix = 1;
+    }
+    Ok(frame)
 }
 
 /// What a file holds, for import: its picture if it has one (cover art in a
@@ -380,14 +458,17 @@ pub fn probe(path: &Path) -> Result<crate::project::session::Probe, Error> {
     });
     if has_picture {
         let (_, info) = Media::open(path)?;
+        let still = is_still(&input);
         return Ok(crate::project::session::Probe {
             path: path.to_path_buf(),
-            duration: Time::from_secs_f64(info.duration),
+            duration: Time::from_secs_f64(if still { STILL_SECS } else { info.duration }),
             has_video: true,
             has_audio: info.audio_codec.is_some(),
             width: info.width,
             height: info.height,
             fps: info.fps,
+            still,
+            aspect: info.aspect,
         });
     }
     let stream = input.streams().best(ffmpeg::media::Type::Audio).ok_or(Error::StreamNotFound)?;
@@ -404,5 +485,7 @@ pub fn probe(path: &Path) -> Result<crate::project::session::Probe, Error> {
         width: 0,
         height: 0,
         fps: 0.0,
+        still: false,
+        aspect: 0.0,
     })
 }

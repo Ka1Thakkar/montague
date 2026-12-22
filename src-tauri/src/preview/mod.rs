@@ -33,6 +33,8 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use audio::Volume;
 use player::PlayerCmd;
 
+use crate::project::{ClipId, Placement};
+
 pub struct Plane {
     pub data: Vec<u8>,
     pub stride: u32,
@@ -50,6 +52,48 @@ pub struct VideoFrame {
     /// 0 = BT.709, 1 = BT.601.
     pub matrix: u32,
     pub full_range: bool,
+    /// How solid each pixel is, for a picture with see-through parts: the
+    /// same size as the first plane, 255 solid.
+    pub alpha: Option<Plane>,
+}
+
+impl VideoFrame {
+    /// A small black frame, to be scaled to wherever it is shown.
+    pub fn black(display_aspect: f64) -> VideoFrame {
+        let plane = |value: u8, size: u32| Plane { data: vec![value; (size * size) as usize], stride: size, width: size, height: size };
+        VideoFrame { planes: [plane(16, 16), plane(128, 8), plane(128, 8)], pts: 0.0, display_aspect, matrix: 0, full_range: false, alpha: None }
+    }
+}
+
+/// One clip's frame, and how it is placed.
+#[derive(Clone)]
+pub struct Layer {
+    pub frame: Arc<VideoFrame>,
+    pub placement: Placement,
+}
+
+/// What a frame of the timeline shows: the layers that can be seen, bottom
+/// to top, over black.
+pub struct Picture {
+    pub layers: Vec<Layer>,
+    /// The frame's width over its height.
+    pub aspect: f64,
+}
+
+impl Picture {
+    /// The topmost layer's frame, or `None` where it is all black.
+    pub fn top(&self) -> Option<&Arc<VideoFrame>> {
+        self.layers.last().map(|l| &l.frame)
+    }
+
+    /// The only frame there is to draw, when it is just fitted in the frame
+    /// with nothing to blend: then it needs no compositing.
+    pub fn plain(&self) -> Option<&Arc<VideoFrame>> {
+        match &self.layers[..] {
+            [only] if only.placement == Placement::default() && only.frame.alpha.is_none() => Some(&only.frame),
+            _ => None,
+        }
+    }
 }
 
 pub enum RenderMsg {
@@ -59,18 +103,18 @@ pub enum RenderMsg {
     FrameReady,
 }
 
-/// Latest-frame mailbox between the player and the renderer. A new frame
+/// Latest-picture mailbox between the player and the renderer. A new frame
 /// replaces one the renderer hasn't picked up yet, so a stalled renderer holds
 /// at most one frame instead of a growing queue.
 #[derive(Default)]
-pub struct FrameSlot(Mutex<Option<Arc<VideoFrame>>>);
+pub struct FrameSlot(Mutex<Option<Arc<Picture>>>);
 
 impl FrameSlot {
-    pub fn put(&self, frame: Arc<VideoFrame>) {
-        *self.0.lock().unwrap() = Some(frame);
+    pub fn put(&self, picture: Arc<Picture>) {
+        *self.0.lock().unwrap() = Some(picture);
     }
 
-    pub fn take(&self) -> Option<Arc<VideoFrame>> {
+    pub fn take(&self) -> Option<Arc<Picture>> {
         self.0.lock().unwrap().take()
     }
 }
@@ -426,6 +470,18 @@ pub fn preview_set_volume(preview: State<'_, Preview>, volume: f32) {
 #[tauri::command]
 pub fn preview_seek(preview: State<'_, Preview>, time: f64) -> Result<(), String> {
     preview.player(PlayerCmd::Seek(time))
+}
+
+/// Draws `clip` as if it were placed like this, until the project next
+/// changes, so the picture follows a drag before it becomes an edit; `None`
+/// goes back to how it is.
+#[tauri::command]
+pub fn preview_try_placement(preview: State<'_, Preview>, clip: ClipId, placement: Option<Placement>) -> Result<(), String> {
+    if placement.is_some_and(|p| !p.is_finite()) {
+        return Err("a placement must be made of numbers".into());
+    }
+    // Left to finish what it's drawing, so the clips below don't come and go.
+    preview.send(PlayerCmd::TryPlacement(placement.map(|p| (clip, p.clamped()))))
 }
 
 /// Loops playback over `[start, end]` timeline seconds; `None` stops.

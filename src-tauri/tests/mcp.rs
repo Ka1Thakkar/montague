@@ -442,3 +442,48 @@ async fn an_agent_lines_the_script_up_with_its_takes() {
     transcripts.stop();
     let _ = std::fs::remove_dir_all(&cache);
 }
+
+#[tokio::test]
+async fn an_agent_lays_a_picture_on_top_and_places_it() {
+    if !ffmpeg_available() {
+        return;
+    }
+    decode::init().unwrap();
+    let path = footage();
+    let logo = path.with_file_name("logo.png");
+    let status = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=white:size=64x64", "-frames:v", "1", "-update", "1"])
+        .arg(&logo)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let desk = Arc::new(TestDesk::default());
+    desk.session.lock().unwrap().import(&[decode::probe(&path).unwrap(), decode::probe(&logo).unwrap()]).unwrap();
+    let callers = Arc::new(Callers::default());
+    callers.allow("secret", "Agent");
+    let server = mcp::serve(desk.clone(), callers, 0).await.unwrap();
+    let addr = server.addr;
+    let timeline = call(addr, "secret", "get_timeline", json!({})).await.unwrap();
+    let still = timeline["media"].as_array().unwrap().iter().find(|m| m["still"] == true).unwrap().clone();
+    assert_eq!(still["aspect"], 1.0, "{still}");
+    let looks = |content: &Value| content["content"][1]["data"].as_str().unwrap().to_string();
+    let bare = looks(&call_raw(addr, "secret", "get_frames", json!({"times": [1.0], "width": 160})).await);
+
+    call(addr, "secret", "place_on_top", json!({"media": still["id"], "at": 0.5, "length": 2.0})).await.unwrap();
+    let timeline = call(addr, "secret", "get_timeline", json!({})).await.unwrap();
+    let clip = timeline["tracks"][0]["clips"][0].clone();
+    assert_eq!((clip["start"].clone(), clip["end"].clone(), clip["picture"].clone()), (json!(0.52), json!(2.52), Value::Null), "{timeline}");
+    let placed = json!({"clips": [clip["id"]], "x": 0.35, "y": -0.3, "scale": 0.25, "crop": {"left": 0.1}});
+    call(addr, "secret", "set_picture", placed).await.unwrap();
+    let timeline = call(addr, "secret", "get_timeline", json!({})).await.unwrap();
+    let picture = &timeline["tracks"][0]["clips"][0]["picture"];
+    assert_eq!((picture["x"].clone(), picture["scale"].clone(), picture["crop"]["left"].clone()), (json!(0.35), json!(0.25), json!(0.1)), "{picture}");
+    // The agent sees the two together.
+    let both = call_raw(addr, "secret", "get_frames", json!({"times": [1.0], "width": 160})).await;
+    assert_ne!(both["isError"], json!(true), "{both}");
+    assert_ne!(looks(&both), bare);
+    // A clip that isn't there is refused; nothing is applied yet.
+    assert!(call(addr, "secret", "set_picture", json!({"clips": [999], "x": 0.1})).await.is_err());
+    assert_eq!(desk.session.lock().unwrap().project().tracks.iter().filter(|t| t.name.starts_with('V')).count(), 1);
+    server.stop();
+}

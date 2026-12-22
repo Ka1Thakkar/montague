@@ -29,6 +29,12 @@ const PATHS = {
       <rect x="4.5" y="5.5" width="7" height="5" rx=".5" strokeDasharray="1.5 1.5" />
     </>
   ),
+  picture: (
+    <>
+      <rect x="2" y="3" width="12" height="10" rx="1" />
+      <rect x="8" y="8" width="4.5" height="3.5" rx=".5" fill="currentColor" stroke="none" />
+    </>
+  ),
   sound: <path d="M2.5 6h2.5l3.5-3v10L5 10H2.5zM11 5.5a3.5 3.5 0 0 1 0 5" />,
   muted: <path d="M2.5 6h2.5l3.5-3v10L5 10H2.5zM11 6l3 4M14 6l-3 4" />,
   eye: (

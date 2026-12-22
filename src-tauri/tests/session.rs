@@ -5,8 +5,8 @@
 use std::path::PathBuf;
 
 use montague_lib::project::edit::Edge;
-use montague_lib::project::session::{Copied, Edit, Probe, Session, SessionError, project_dir};
-use montague_lib::project::{ClipId, EditError, Project, Rate, Time, TrackKind};
+use montague_lib::project::session::{Copied, CropChange, Edit, PlacementChange, Probe, Session, SessionError, project_dir};
+use montague_lib::project::{ClipId, EditError, Placement, Project, Rate, Time, TrackKind};
 
 fn video(name: &str, secs: f64) -> Probe {
     Probe {
@@ -17,6 +17,8 @@ fn video(name: &str, secs: f64) -> Probe {
         width: 1280,
         height: 720,
         fps: 25.0,
+        still: false,
+        aspect: 1280.0 / 720.0,
     }
 }
 
@@ -29,6 +31,8 @@ fn music(name: &str, secs: f64) -> Probe {
         width: 0,
         height: 0,
         fps: 0.0,
+        still: false,
+        aspect: 0.0,
     }
 }
 
@@ -1031,4 +1035,87 @@ fn edits_read_as_the_ui_writes_them() {
     let old = r#"{"id":1,"kind":"audio","name":"A1","clips":[{"id":2,"media":3,"start":0,"sourceIn":0,"duration":5}]}"#;
     let track: montague_lib::project::Track = serde_json::from_str(old).unwrap();
     assert!(!track.muted && !track.locked && track.clips[0].level == Default::default());
+}
+
+fn photo(name: &str) -> Probe {
+    Probe { path: PathBuf::from(format!("/media/{name}.jpg")), has_audio: false, width: 4000, height: 3000, fps: 25.0, still: true, aspect: 4.0 / 3.0, ..video(name, 5.0) }
+}
+
+#[test]
+fn placing_a_picture_changes_only_what_is_given() {
+    let mut s = Session::default();
+    s.import(&[video("a", 4.0), music("song", 4.0)]).unwrap();
+    let id = clip_ids(s.project(), TrackKind::Video)[0];
+    let song = clip_ids(s.project(), TrackKind::Audio)[0];
+    let placement = |s: &Session| s.project().clip(id).unwrap().1.placement;
+    let place = |change| Edit::Place { clips: vec![id, song], change, reset: false };
+    s.edit(&place(PlacementChange { x: Some(0.25), scale: Some(0.5), ..Default::default() })).unwrap();
+    s.edit(&place(PlacementChange { opacity: Some(0.5), rotation: Some(270.0), ..Default::default() })).unwrap();
+    assert_eq!(placement(&s), Placement { x: 0.25, scale: 0.5, opacity: 0.5, rotation: -90.0, ..Default::default() });
+    // Out of range is brought in; crops that would leave nothing leave some.
+    let crop = |left, right| CropChange { left, right, ..Default::default() };
+    s.edit(&place(PlacementChange { scale: Some(1e9), crop: crop(Some(0.8), None), ..Default::default() })).unwrap();
+    s.edit(&place(PlacementChange { crop: crop(None, Some(0.8)), ..Default::default() })).unwrap();
+    assert_eq!(placement(&s).crop.left, 0.8, "the other side stays");
+    assert_eq!(placement(&s).scale, Placement::LARGEST);
+    assert!(placement(&s).crop.left + placement(&s).crop.right < 1.0);
+    assert!(s.edit(&place(PlacementChange { x: Some(f64::NAN), ..Default::default() })).is_err());
+    // A split keeps it on both sides, and bringing a cut back does too.
+    s.edit(&Edit::Split { at: 1.0, clips: vec![] }).unwrap();
+    s.edit(&Edit::Split { at: 2.0, clips: vec![] }).unwrap();
+    let middle = clip_ids(s.project(), TrackKind::Video)[1];
+    s.edit(&Edit::Delete { clips: vec![middle], ripple: true }).unwrap();
+    let media = s.project().clip(id).unwrap().1.media;
+    s.edit(&Edit::Restore { media, from: 1.0, to: 2.0, at: None }).unwrap();
+    let whole = track(s.project(), TrackKind::Video, 0);
+    assert_eq!(whole.clips.len(), 1);
+    assert_eq!(whole.clips[0].placement.opacity, 0.5);
+    s.edit(&Edit::Place { clips: vec![id], change: Default::default(), reset: true }).unwrap();
+    assert_eq!(placement(&s), Placement::default());
+    let only_sound = Edit::Place { clips: vec![song], change: Default::default(), reset: true };
+    assert!(matches!(s.edit(&only_sound), Err(SessionError::Nothing(_))));
+    s.project().validate().unwrap();
+}
+
+#[test]
+fn stills_are_as_long_as_they_are_dragged() {
+    let mut s = Session::default();
+    s.import(&[video("a", 4.0), photo("p")]).unwrap();
+    assert_eq!(s.project().settings.width, 1280);
+    let id = clip_ids(s.project(), TrackKind::Video)[1];
+    let clip = |s: &Session| s.project().clip(id).unwrap().1.clone();
+    assert_eq!((clip(&s).start.as_secs_f64(), clip(&s).end().as_secs_f64()), (4.0, 9.0));
+    s.edit(&Edit::Trim { clip: id, edge: Edge::End, to: 60.0 }).unwrap();
+    s.edit(&Edit::Trim { clip: id, edge: Edge::Start, to: 10.0 }).unwrap();
+    s.edit(&Edit::Trim { clip: id, edge: Edge::Start, to: 4.0 }).unwrap();
+    assert_eq!((clip(&s).start.as_secs_f64(), clip(&s).end().as_secs_f64()), (4.0, 60.0));
+    s.edit(&Edit::Move { clips: vec![id], by: 5.0, track: None }).unwrap();
+    s.edit(&Edit::Trim { clip: id, edge: Edge::Start, to: 5.0 }).unwrap();
+    assert_eq!(clip(&s).start.as_secs_f64(), 5.0, "further back than it started");
+    // What is trimmed off a still isn't a cut to bring back.
+    s.edit(&Edit::Trim { clip: id, edge: Edge::End, to: 6.0 }).unwrap();
+    assert!(s.snapshot().cuts.iter().all(|c| c.media != clip(&s).media));
+    s.project().validate().unwrap();
+}
+
+#[test]
+fn laying_on_top_uses_the_lowest_free_track_above() {
+    let mut s = Session::default();
+    s.import(&[video("a", 10.0)]).unwrap();
+    s.import_on_top(&[photo("p"), photo("q")], 1.0).unwrap();
+    // One after the other on one new track; nothing else moves.
+    let video = |s: &Session| -> Vec<Vec<(f64, f64)>> {
+        let tracks = s.project().tracks.iter().filter(|t| t.kind == TrackKind::Video);
+        tracks.map(|t| t.clips.iter().map(|c| (c.start.as_secs_f64(), c.end().as_secs_f64())).collect()).collect()
+    };
+    assert_eq!(video(&s), [vec![(1.0, 6.0), (6.0, 11.0)], vec![(0.0, 10.0)]]);
+    let media = s.project().media.values().find(|m| !m.still).unwrap().id;
+    s.edit(&Edit::Overlay { media, at: 0.0, from: Some(2.0), length: Some(1.0) }).unwrap();
+    assert_eq!(video(&s)[0][0], (0.0, 1.0));
+    s.edit(&Edit::Overlay { media, at: 5.0, from: Some(9.0), length: None }).unwrap();
+    assert_eq!(video(&s)[0], [(5.0, 6.0)], "a track of its own over a busy one");
+    assert!(s.edit(&Edit::Overlay { media, at: 5.0, from: Some(10.0), length: None }).is_err());
+    assert!(s.edit(&Edit::Overlay { media, at: 5.0, from: None, length: Some(1e12) }).is_err());
+    assert_eq!(s.undo().as_deref(), Some("Add on Top"));
+    s.project().validate().unwrap();
 }

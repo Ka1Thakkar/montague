@@ -1,5 +1,6 @@
-//! Render thread: owns the wgpu device, uploads YUV planes as three R8
-//! textures and draws them with a YUV→RGB shader.
+//! Draws the picture with wgpu: each layer's YUV planes are uploaded as R8
+//! textures and drawn, bottom to top, with a YUV→RGB shader. The preview has
+//! a thread for it; export and the pictures agents see use a [`Compositor`].
 //!
 //! On macOS it draws into a surface on the native view under the webview. On
 //! Linux it draws offscreen and hands each picture to a GTK widget under the
@@ -11,15 +12,19 @@ use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter};
 
-use super::{FrameSlot, RenderMsg, VideoFrame};
+use super::{FrameSlot, Layer, Picture, Plane, RenderMsg, VideoFrame};
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Params {
-    scale: [f32; 2],
+    basis: [f32; 4],
+    part: [f32; 4],
     offset: [f32; 2],
+    opacity: f32,
     matrix: u32,
     full_range: u32,
+    soften: u32,
+    _pad: [u32; 2],
 }
 
 /// A drawn picture: BGRA, 8 bits a channel, rows `width * 4` bytes apart.
@@ -28,6 +33,16 @@ pub struct Image {
     pub width: u32,
     pub height: u32,
     pub data: Vec<u8>,
+}
+
+impl Image {
+    /// Copies it into a BGRA frame of the same size.
+    pub fn copy_into(&self, frame: &mut ffmpeg_next::frame::Video) {
+        let (stride, row) = (frame.stride(0), self.width as usize * 4);
+        for (to, from) in frame.data_mut(0).chunks_mut(stride).zip(self.data.chunks(row)) {
+            to[..row].copy_from_slice(from);
+        }
+    }
 }
 
 /// How the picture sits in the space it is drawn in: `zoom` times its fitted
@@ -67,10 +82,23 @@ enum Target {
 /// Offscreen pictures are BGRA so they need no swizzle on the way to Cairo.
 const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 
+/// The textures of one layer: the three planes and how solid it is.
 struct Planes {
-    size: (u32, u32),
-    textures: [wgpu::Texture; 3],
+    /// Each texture's size; frames of the same sizes can use them again.
+    sizes: [(u32, u32); 4],
+    textures: [wgpu::Texture; 4],
+    params: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    /// What they hold, so a frame that stays on screen isn't uploaded again.
+    frame: Option<Arc<VideoFrame>>,
+}
+
+/// Solid all over.
+static SOLID: Plane = Plane { data: Vec::new(), stride: 1, width: 1, height: 1 };
+
+fn planes_of(frame: &VideoFrame) -> [&Plane; 4] {
+    let [y, u, v] = &frame.planes;
+    [y, u, v, frame.alpha.as_ref().unwrap_or(&SOLID)]
 }
 
 pub struct Renderer {
@@ -83,9 +111,9 @@ pub struct Renderer {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    params: wgpu::Buffer,
-    planes: Option<Planes>,
-    frame: Option<Arc<VideoFrame>>,
+    /// One for each layer of the picture.
+    planes: Vec<Planes>,
+    picture: Option<Arc<Picture>>,
     view: View,
     /// Nothing can be drawn until the UI has sent its first size.
     configured: bool,
@@ -191,6 +219,7 @@ impl Renderer {
                     },
                     count: None,
                 },
+                tex_entry(5),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -219,7 +248,7 @@ impl Renderer {
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
-                    blend: None,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
@@ -232,12 +261,6 @@ impl Renderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let params = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("params"),
-            size: std::mem::size_of::<Params>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
 
         Ok(Self {
             target,
@@ -248,9 +271,8 @@ impl Renderer {
             pipeline,
             layout,
             sampler,
-            params,
-            planes: None,
-            frame: None,
+            planes: Vec::new(),
+            picture: None,
             view: View::default(),
             configured: false,
         })
@@ -298,15 +320,11 @@ impl Renderer {
         }
     }
 
-    fn ensure_planes(&mut self, frame: &VideoFrame) {
-        let size = (frame.planes[0].width, frame.planes[0].height);
-        if self.planes.as_ref().is_some_and(|p| p.size == size) {
-            return;
-        }
-        let textures = frame.planes.each_ref().map(|plane| {
+    fn make_planes(&self, sizes: [(u32, u32); 4]) -> Planes {
+        let textures = sizes.map(|(width, height)| {
             self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("plane"),
-                size: wgpu::Extent3d { width: plane.width, height: plane.height, depth_or_array_layers: 1 },
+                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
@@ -315,6 +333,12 @@ impl Renderer {
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             })
+        });
+        let params = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("params"),
+            size: std::mem::size_of::<Params>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
         let views = textures.each_ref().map(|t| t.create_view(&Default::default()));
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -325,21 +349,15 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&views[1]) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&views[2]) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                wgpu::BindGroupEntry { binding: 4, resource: self.params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&views[3]) },
             ],
         });
-        self.planes = Some(Planes { size, textures, bind_group });
+        Planes { sizes, textures, params, bind_group, frame: None }
     }
 
-    fn upload(&mut self, frame: &VideoFrame) -> Result<(), String> {
-        let max = self.device.limits().max_texture_dimension_2d;
-        let (w, h) = (frame.planes[0].width, frame.planes[0].height);
-        if w > max || h > max {
-            return Err(format!("{w}x{h} video is larger than this GPU's {max}px texture limit"));
-        }
-        self.ensure_planes(frame);
-        let planes = self.planes.as_ref().unwrap();
-        for (plane, texture) in frame.planes.iter().zip(&planes.textures) {
+    fn upload(&self, frame: &Arc<VideoFrame>, planes: &mut Planes) {
+        for (plane, texture) in planes_of(frame).into_iter().zip(&planes.textures) {
             self.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture,
@@ -347,7 +365,7 @@ impl Renderer {
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                &plane.data,
+                if std::ptr::eq(plane, &SOLID) { &[255] } else { &plane.data },
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(plane.stride),
@@ -356,33 +374,101 @@ impl Renderer {
                 wgpu::Extent3d { width: plane.width, height: plane.height, depth_or_array_layers: 1 },
             );
         }
+        planes.frame = Some(frame.clone());
+    }
+
+    /// Shows `picture` from the next draw on. Uploads it first.
+    pub fn show(&mut self, picture: Arc<Picture>) -> Result<(), String> {
+        let max = self.device.limits().max_texture_dimension_2d;
+        for layer in &picture.layers {
+            let (w, h) = (layer.frame.planes[0].width, layer.frame.planes[0].height);
+            if w > max || h > max {
+                return Err(format!("{w}x{h} video is larger than this GPU's {max}px texture limit"));
+            }
+        }
+        // Textures already holding a layer's frame stay with it; the other
+        // layers use what is left over that fits them.
+        let mut spare = std::mem::take(&mut self.planes);
+        let mut held: Vec<Option<Planes>> = picture
+            .layers
+            .iter()
+            .map(|l| {
+                let i = spare.iter().position(|p| p.frame.as_ref().is_some_and(|f| Arc::ptr_eq(f, &l.frame)))?;
+                Some(spare.swap_remove(i))
+            })
+            .collect();
+        for (layer, held) in picture.layers.iter().zip(&mut held) {
+            if held.is_none() {
+                let sizes = planes_of(&layer.frame).map(|p| (p.width, p.height));
+                let mut planes = match spare.iter().position(|p| p.sizes == sizes) {
+                    Some(i) => spare.swap_remove(i),
+                    None => self.make_planes(sizes),
+                };
+                self.upload(&layer.frame, &mut planes);
+                *held = Some(planes);
+            }
+        }
+        self.planes = held.into_iter().flatten().collect();
+        self.picture = Some(picture);
         Ok(())
     }
 
-    /// Shows `frame` from the next draw on. Uploads it first.
-    pub fn show(&mut self, frame: Arc<VideoFrame>) -> Result<(), String> {
-        self.upload(&frame)?;
-        self.frame = Some(frame);
-        Ok(())
+    /// How much of the target the frame of a picture of this shape takes up,
+    /// across and down.
+    fn fit(&self, aspect: f64) -> (f64, f64) {
+        // Letterbox: fit the frame inside the target.
+        let target = f64::from(self.size.0) / f64::from(self.size.1);
+        let (w, h) = if aspect > target { (1.0, target / aspect) } else { (aspect / target, 1.0) };
+        let zoom = f64::from(self.view.zoom);
+        (w * zoom, h * zoom)
     }
 
-    /// Records drawing the current frame (or black) into `view`.
+    /// Where `layer` goes in a frame of this shape.
+    fn params(&self, layer: &Layer, aspect: f64) -> Params {
+        let Layer { frame, placement: p } = layer;
+        let (w, h) = p.size(frame.display_aspect, aspect);
+        let (fit_w, fit_h) = self.fit(aspect);
+        let (sin, cos) = p.rotation.to_radians().sin_cos();
+        // Turned in units of half the frame's height, where both ways are
+        // alike, then stretched to the frame.
+        let (half_w, half_h) = (w * aspect, h);
+        let (x, y) = (fit_w / aspect, fit_h);
+        // Clip space is two wide and points up.
+        let offset = [p.x * 2.0 * fit_w + f64::from(self.view.x) * 2.0, -p.y * 2.0 * fit_h - f64::from(self.view.y) * 2.0];
+        Params {
+            basis: [half_w * cos * x, -half_w * sin * y, half_h * sin * x, half_h * cos * y].map(|v| v as f32),
+            part: [p.crop.left, p.crop.top, 1.0 - p.crop.right, 1.0 - p.crop.bottom].map(|v| v as f32),
+            offset: offset.map(|v| v as f32),
+            opacity: p.opacity as f32,
+            matrix: frame.matrix,
+            full_range: u32::from(frame.full_range),
+            soften: u32::from(p.rotation % 90.0 != 0.0),
+            _pad: [0; 2],
+        }
+    }
+
+    /// The frame's rectangle on the target, in pixels: left, top, width and
+    /// height. What a layer has outside it isn't drawn. `None` when it is
+    /// all off the target.
+    fn frame_rect(&self, aspect: f64) -> Option<(u32, u32, u32, u32)> {
+        let (fit_w, fit_h) = self.fit(aspect);
+        let span = |size: u32, fit: f64, off: f32| {
+            let (size, middle) = (f64::from(size), 0.5 + f64::from(off));
+            let from = ((middle - fit / 2.0) * size).round().clamp(0.0, size);
+            let to = ((middle + fit / 2.0) * size).round().clamp(0.0, size);
+            (from as u32, (to - from) as u32)
+        };
+        let ((x, w), (y, h)) = (span(self.size.0, fit_w, self.view.x), span(self.size.1, fit_h, self.view.y));
+        (w > 0 && h > 0).then_some((x, y, w, h))
+    }
+
+    /// Records drawing the current picture (or black) into `view`.
     fn encode(&self, view: &wgpu::TextureView) -> wgpu::CommandEncoder {
-        if let Some(frame) = &self.frame {
-            // Letterbox: fit the display aspect inside the target.
-            let video_aspect = frame.display_aspect;
-            let target_aspect = self.size.0 as f64 / self.size.1 as f64;
-            let scale = if video_aspect > target_aspect {
-                [1.0, (target_aspect / video_aspect) as f32]
-            } else {
-                [(video_aspect / target_aspect) as f32, 1.0]
-            };
-            let View { zoom, x, y } = self.view;
-            let scale = scale.map(|s| s * zoom);
-            // Clip space is two wide and points up.
-            let offset = [x * 2.0, y * -2.0];
-            let params = Params { scale, offset, matrix: frame.matrix, full_range: frame.full_range as u32 };
-            self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
+        let shown = self.picture.as_ref().and_then(|p| Some((p, self.frame_rect(p.aspect)?)));
+        if let Some((picture, _)) = shown {
+            for (layer, planes) in picture.layers.iter().zip(&self.planes) {
+                self.queue.write_buffer(&planes.params, 0, bytemuck::bytes_of(&self.params(layer, picture.aspect)));
+            }
         }
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -400,10 +486,13 @@ impl Renderer {
                 })],
                 ..Default::default()
             });
-            if let (Some(_), Some(planes)) = (&self.frame, &self.planes) {
+            if let Some((_, (x, y, w, h))) = shown {
                 pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &planes.bind_group, &[]);
-                pass.draw(0..4, 0..1);
+                pass.set_scissor_rect(x, y, w, h);
+                for planes in &self.planes {
+                    pass.set_bind_group(0, &planes.bind_group, &[]);
+                    pass.draw(0..4, 0..1);
+                }
             }
         }
         encoder
@@ -487,6 +576,29 @@ impl Renderer {
     }
 }
 
+/// Draws pictures at one size, off screen: for export and for agents.
+pub struct Compositor(Renderer);
+
+impl Compositor {
+    pub fn new(width: u32, height: u32) -> Result<Self, String> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let mut renderer = Renderer::new(instance, Output::Offscreen(Box::new(|_| {})))?;
+        renderer.resize(width, height);
+        if renderer.size != (width, height) {
+            return Err(format!("{width}x{height} is larger than this GPU can draw"));
+        }
+        Ok(Self(renderer))
+    }
+
+    pub fn draw(&mut self, picture: Arc<Picture>) -> Result<Image, String> {
+        self.0.show(picture)?;
+        match &self.0.target {
+            Target::Offscreen { texture: Some((drawn, readback)), .. } => self.0.draw_offscreen(drawn, readback),
+            _ => Err("nothing to draw into".into()),
+        }
+    }
+}
+
 /// Bytes per row in a readback buffer: wgpu copies whole rows of 256 bytes.
 fn padded_row(width: u32) -> u32 {
     (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
@@ -538,9 +650,9 @@ pub fn run(
             renderer.resize(width, height);
             dirty = true;
         }
-        if let Some(frame) = slot.take() {
+        if let Some(picture) = slot.take() {
             let t = Instant::now();
-            match renderer.show(frame) {
+            match renderer.show(picture) {
                 Ok(()) => {
                     upload_total += t.elapsed();
                     uploads += 1;

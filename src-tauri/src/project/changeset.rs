@@ -174,8 +174,8 @@ fn named_clips(edit: &Edit) -> Vec<ClipId> {
             clips.clone()
         }
         Edit::Trim { clip, .. } => vec![*clip],
-        Edit::SetLevel { clips, .. } => clips.clone(),
-        Edit::Restore { .. } | Edit::Paste { .. } | Edit::AddTrack { .. } | Edit::RemoveTrack { .. } | Edit::SetTrack { .. } => Vec::new(),
+        Edit::SetLevel { clips, .. } | Edit::Place { clips, .. } => clips.clone(),
+        Edit::Restore { .. } | Edit::Paste { .. } | Edit::Overlay { .. } | Edit::AddTrack { .. } | Edit::RemoveTrack { .. } | Edit::SetTrack { .. } => Vec::new(),
     }
 }
 
@@ -221,11 +221,11 @@ fn fill(project: &Project, marker: MarkerId, media: MediaId, from: f64) -> Resul
     }
     let rate = project.settings.rate;
     let source_in = snap(from, rate);
-    let duration = length.min(m.duration - source_in);
+    let duration = if m.still { length } else { length.min(m.duration - source_in) };
     if duration <= Time::ZERO {
         return Err(SessionError::Nothing("the file ends before then"));
     }
-    let clip = Clip { id: ClipId(project.new_id()), media, start: at, source_in, duration, sound: false, level: Default::default() };
+    let clip = Clip { id: ClipId(project.new_id()), media, start: at, source_in, duration, sound: false, level: Default::default(), placement: Default::default() };
     Ok(vec![Op::AddClip { track: video[0].id, clip }])
 }
 
@@ -243,7 +243,8 @@ fn place(project: &Project, media: MediaId, ranges: &[(f64, f64)], marks: &[Mark
     let mut scratch = project.clone();
     let mut ops = Vec::new();
     for &(a, b) in ranges {
-        let (from, to) = (snap(a, rate), snap(b, rate).min(m.duration));
+        let to = snap(b, rate);
+        let (from, to) = (snap(a, rate), if m.still { to } else { to.min(m.duration) });
         if to <= from {
             continue;
         }
@@ -264,7 +265,7 @@ fn place(project: &Project, media: MediaId, ranges: &[(f64, f64)], marks: &[Mark
                 Op::SetClip { track, clip: Clip { duration: to - c.source_in, ..c } }
             }
             _ => {
-                let clip = Clip { id: ClipId(scratch.new_id()), media, start: at, source_in: from, duration: to - from, sound: true, level: Default::default() };
+                let clip = Clip { id: ClipId(scratch.new_id()), media, start: at, source_in: from, duration: to - from, sound: true, level: Default::default(), placement: Default::default() };
                 at += to - from;
                 Op::AddClip { track, clip }
             }

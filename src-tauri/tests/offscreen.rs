@@ -4,8 +4,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use montague_lib::preview::renderer::{Image, Output, Renderer, View};
-use montague_lib::preview::{Plane, VideoFrame};
+use montague_lib::preview::renderer::{Compositor, Image, Output, Renderer, View};
+use montague_lib::preview::{Layer, Picture, Plane, VideoFrame};
+use montague_lib::project::{Crop, Placement};
 
 /// A 64×36 limited-range BT.709 frame: the left half is pure red and the
 /// right half white.
@@ -23,6 +24,7 @@ fn red_and_white() -> VideoFrame {
         display_aspect: w as f64 / h as f64,
         matrix: 0,
         full_range: false,
+        alpha: None,
     }
 }
 
@@ -42,7 +44,8 @@ fn draw_view(frame: Option<VideoFrame>, width: u32, height: u32, view: View) -> 
     renderer.resize(width, height);
     renderer.set_view(view);
     if let Some(frame) = frame {
-        renderer.show(Arc::new(frame)).unwrap();
+        let layers = vec![Layer { frame: Arc::new(frame), placement: Placement::default() }];
+        renderer.show(Arc::new(Picture { layers, aspect: 16.0 / 9.0 })).unwrap();
     }
     assert!(renderer.draw(), "the draw handed nothing over");
     drawn.lock().unwrap().take().expect("a picture")
@@ -99,4 +102,118 @@ fn zooms_and_moves_the_picture() {
     let image = draw_view(Some(red_and_white()), 128, 72, View { zoom: 0.5, x: 0.0, y: -0.25 });
     near(rgb(&image, 40, 2), (255, 0, 0), "at the top");
     near(rgb(&image, 40, 40), (0, 0, 0), "below the picture");
+}
+
+/// A `w`×`h` frame of one colour, white or black.
+fn flat(w: u32, h: u32, luma: u8) -> VideoFrame {
+    let plane = |value: u8, w: u32, h: u32| Plane { data: vec![value; (w * h) as usize], stride: w, width: w, height: h };
+    VideoFrame {
+        planes: [plane(luma, w, h), plane(128, w / 2, h / 2), plane(128, w / 2, h / 2)],
+        display_aspect: f64::from(w) / f64::from(h),
+        ..red_and_white()
+    }
+}
+
+/// Draws layers, bottom to top, in a 16:9 frame 160 wide.
+fn compose(layers: Vec<(VideoFrame, Placement)>) -> Image {
+    let layers = layers.into_iter().map(|(frame, placement)| Layer { frame: Arc::new(frame), placement }).collect();
+    let mut compositor = Compositor::new(160, 90).expect("a GPU adapter, or a software one");
+    compositor.draw(Arc::new(Picture { layers, aspect: 16.0 / 9.0 })).unwrap()
+}
+
+const WHITE: (u8, u8, u8) = (255, 255, 255);
+const BLACK: (u8, u8, u8) = (0, 0, 0);
+const RED: (u8, u8, u8) = (255, 0, 0);
+
+#[test]
+fn layers_are_placed_sized_and_blended() {
+    // A quarter-size picture in the lower right corner over red and white.
+    let corner = Placement { x: 0.25, y: 0.25, scale: 0.5, ..Default::default() };
+    let image = compose(vec![(red_and_white(), Placement::default()), (flat(64, 36, 16), corner)]);
+    near(rgb(&image, 120, 67), BLACK, "the middle of the small picture");
+    near(rgb(&image, 81, 46), BLACK, "its top left");
+    near(rgb(&image, 158, 88), BLACK, "its bottom right");
+    near(rgb(&image, 120, 43), WHITE, "above it");
+    near(rgb(&image, 70, 67), RED, "left of it");
+
+    let half = Placement { opacity: 0.5, ..Default::default() };
+    let image = compose(vec![(red_and_white(), Placement::default()), (flat(64, 36, 16), half)]);
+    near(rgb(&image, 40, 45), (128, 0, 0), "half see-through over red");
+    near(rgb(&image, 120, 45), (128, 128, 128), "and over white");
+}
+
+#[test]
+fn a_picture_of_another_shape_is_fitted_and_shows_what_is_below() {
+    // Square in 16:9: 90 wide in the middle.
+    let image = compose(vec![(red_and_white(), Placement::default()), (flat(64, 64, 16), Placement::default())]);
+    near(rgb(&image, 30, 45), RED, "left of the square");
+    near(rgb(&image, 40, 45), BLACK, "in the square");
+    near(rgb(&image, 128, 45), WHITE, "right of it");
+}
+
+#[test]
+fn pictures_turn_clockwise_without_changing_shape() {
+    // Half size is 80x45; a quarter turn makes it 45x80, red side up.
+    let turned = Placement { scale: 0.5, rotation: 90.0, ..Default::default() };
+    let image = compose(vec![(red_and_white(), turned)]);
+    near(rgb(&image, 80, 15), RED, "the left side is on top");
+    near(rgb(&image, 80, 75), WHITE, "the right side is below");
+    near(rgb(&image, 60, 15), RED, "as wide as it was high");
+    near(rgb(&image, 54, 45), BLACK, "and no wider");
+    near(rgb(&image, 80, 2), BLACK, "nor higher than it was wide");
+}
+
+#[test]
+fn a_crop_leaves_the_rest_where_it_was() {
+    let crop = Crop { left: 0.25, top: 0.5, ..Default::default() };
+    let image = compose(vec![(red_and_white(), Placement { crop, ..Default::default() })]);
+    near(rgb(&image, 36, 70), BLACK, "left of the crop");
+    near(rgb(&image, 60, 40), BLACK, "above it");
+    near(rgb(&image, 60, 70), RED, "what is left of the red half");
+    near(rgb(&image, 120, 70), WHITE, "the white half");
+}
+
+#[test]
+fn see_through_parts_show_what_is_below() {
+    // White, solid on its left half only.
+    let alpha = Plane { data: (0..36).flat_map(|_| (0..64).map(|x| if x < 32 { 255 } else { 0 })).collect(), stride: 64, width: 64, height: 36 };
+    let logo = VideoFrame { alpha: Some(alpha), ..flat(64, 36, 235) };
+    let image = compose(vec![(flat(64, 36, 16), Placement::default()), (logo, Placement::default())]);
+    near(rgb(&image, 40, 45), WHITE, "the solid half");
+    near(rgb(&image, 120, 45), BLACK, "the see-through half");
+}
+
+#[test]
+fn pictures_are_cut_off_at_the_frame() {
+    // A 16:9 frame in a square target has bars above and below; a picture
+    // bigger than the frame doesn't spill into them.
+    let layers = vec![Layer { frame: Arc::new(flat(64, 36, 235)), placement: Placement { scale: 3.0, ..Default::default() } }];
+    let mut compositor = Compositor::new(160, 160).unwrap();
+    let image = compositor.draw(Arc::new(Picture { layers, aspect: 16.0 / 9.0 })).unwrap();
+    near(rgb(&image, 80, 80), WHITE, "in the frame");
+    near(rgb(&image, 80, 30), BLACK, "above it");
+    near(rgb(&image, 80, 130), BLACK, "below it");
+}
+
+#[test]
+fn a_picture_drawn_very_small_is_averaged() {
+    // One-pixel black and white columns, 16 times too fine to draw: grey,
+    // rather than whichever columns the samples land on.
+    let (w, h) = (640u32, 360u32);
+    let luma = (0..h).flat_map(|_| (0..w).map(|x| if x % 8 < 4 { 16 } else { 235 })).collect();
+    let fine = VideoFrame { planes: { let [_, u, v] = flat(w, h, 16).planes; [Plane { data: luma, stride: w, width: w, height: h }, u, v] }, ..flat(w, h, 16) };
+    let image = compose(vec![(fine, Placement { scale: 0.5, ..Default::default() })]);
+    let (r, _, _) = rgb(&image, 80, 45);
+    assert!((100..156).contains(&r), "grey, not {r}");
+}
+
+#[test]
+fn a_frame_a_hair_off_its_target_has_no_dark_edges() {
+    // An odd-sized project drawn at the even size nearest it.
+    let layers = vec![Layer { frame: Arc::new(flat(64, 36, 235)), placement: Placement::default() }];
+    let mut compositor = Compositor::new(160, 90).unwrap();
+    let image = compositor.draw(Arc::new(Picture { layers, aspect: 161.0 / 90.9 })).unwrap();
+    for (x, y) in [(0, 45), (159, 45), (80, 0), (80, 89)] {
+        near(rgb(&image, x, y), WHITE, "an edge");
+    }
 }

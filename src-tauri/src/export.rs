@@ -1,7 +1,10 @@
-//! Renders the timeline to an MP4 file: the same picture the preview shows
-//! (the top video clip at each frame, black in gaps), scaled to the project's
-//! size, and the same sound mix, encoded as H.264 and AAC. Independent of
-//! Tauri, so it is tested headless.
+//! Renders the timeline to an MP4 file: the same picture the preview shows,
+//! at the project's size, and the same sound mix, encoded as H.264 and AAC.
+//! Independent of Tauri, so it is tested headless.
+//!
+//! A timeline with clips to blend, move or resize is drawn by the preview's
+//! own renderer. One where every frame is a single clip fitted in the frame
+//! only needs scaling, which works without a GPU.
 //!
 //! The file is written under a temporary name next to the destination and
 //! renamed only once it is complete, so a cancelled or failed export never
@@ -19,9 +22,10 @@ use ffmpeg::{ChannelLayout, Dictionary, Packet, Rational, codec, encoder, format
 use crate::preview::audio::AudioSource;
 use crate::preview::timeline_audio::TimelineAudio;
 use crate::preview::timeline_video::TimelineVideo;
-use crate::preview::{VideoFrame, decode};
+use crate::preview::renderer::Compositor;
+use crate::preview::{Picture, VideoFrame, decode};
 use crate::project::time::FLICKS_PER_SECOND;
-use crate::project::Project;
+use crate::project::{Placement, Project, TrackKind};
 
 const SAMPLE_RATE: u32 = 48_000;
 const CHANNELS: u16 = 2;
@@ -36,6 +40,8 @@ pub enum ExportError {
     /// The output is one of the project's own media files.
     WouldOverwriteSource(PathBuf),
     Cancelled,
+    /// The layers couldn't be drawn.
+    Draw(String),
     Ffmpeg(ffmpeg::Error),
     Io(std::io::Error),
 }
@@ -49,6 +55,7 @@ impl fmt::Display for ExportError {
                 write!(f, "{} is used in the project, so the export can't replace it", p.display())
             }
             ExportError::Cancelled => f.write_str("export cancelled"),
+            ExportError::Draw(e) => write!(f, "couldn't draw the picture: {e}"),
             ExportError::Ffmpeg(e) => write!(f, "FFmpeg: {e}"),
             ExportError::Io(e) => e.fmt(f),
         }
@@ -182,10 +189,10 @@ fn write(project: Arc<Project>, path: &Path, progress: &mut dyn FnMut(f64) -> bo
     let video_stream_tb = octx.stream(video_index).ok_or(ffmpeg::Error::StreamNotFound)?.time_base();
     let audio_stream_tb = octx.stream(audio_index).ok_or(ffmpeg::Error::StreamNotFound)?.time_base();
 
+    let mut painter = Painter::new(&project, width, height);
     let mut pictures = TimelineVideo::new(project.clone());
     let mut sound = TimelineAudio::new(project, SAMPLE_RATE, CHANNELS);
     sound.seek(0.0)?;
-    let mut scaler = Scaler::default();
     let mut pending: Vec<f32> = Vec::new();
     let mut samples_written: i64 = 0;
     let mut sound_ended = false;
@@ -261,7 +268,7 @@ fn write(project: Arc<Project>, path: &Path, progress: &mut dyn FnMut(f64) -> bo
         if index >= frames {
             break;
         }
-        scaler.render(&s.frame, &mut out)?;
+        painter.paint(s.picture, &mut out)?;
         out.set_pts(Some(index as i64));
         video.send_frame(&out)?;
         drain_video(&mut video, &mut octx)?;
@@ -283,6 +290,70 @@ fn write(project: Arc<Project>, path: &Path, progress: &mut dyn FnMut(f64) -> bo
     drain_audio(&mut audio, &mut octx)?;
     octx.write_trailer()?;
     Ok(Exported { path: path.to_path_buf(), frames: index, width, height, encoder: encoder_name })
+}
+
+/// Whether some frame of `project` may take blending, moving or resizing
+/// clips, as far as can be told without decoding them.
+fn needs_compositing(project: &Project) -> bool {
+    let tracks = || project.tracks.iter().filter(|t| t.kind == TrackKind::Video && !t.hidden);
+    let placed = tracks().flat_map(|t| &t.clips).any(|c| c.placement != Placement::default());
+    let stills = tracks().flat_map(|t| &t.clips).any(|c| project.media.get(&c.media).is_some_and(|m| m.still));
+    let mut spans: Vec<_> = tracks().flat_map(|t| &t.clips).map(|c| (c.start, c.end())).collect();
+    spans.sort();
+    placed || stills || spans.windows(2).any(|w| w[1].0 < w[0].1)
+}
+
+/// Draws the timeline's pictures into the encoder's frames. One way for the
+/// whole file where that can be told ahead, so nothing about the picture
+/// shifts part way through.
+struct Painter {
+    compositor: Option<Compositor>,
+    scaler: Scaler,
+    from_rgb: Option<scaling::Context>,
+    drawn: Option<frame::Video>,
+}
+
+impl Painter {
+    fn new(project: &Project, width: u32, height: u32) -> Self {
+        // Without a GPU, it may still turn out that nothing needs one.
+        let compositor = needs_compositing(project).then(|| Compositor::new(width, height).ok()).flatten();
+        Self { compositor, scaler: Scaler::default(), from_rgb: None, drawn: None }
+    }
+
+    fn paint(&mut self, picture: Arc<Picture>, out: &mut frame::Video) -> Result<(), ExportError> {
+        let (width, height) = (out.width(), out.height());
+        if self.compositor.is_none() {
+            if picture.layers.is_empty() {
+                return Ok(self.scaler.render(&VideoFrame::black(picture.aspect), out)?);
+            }
+            if let Some(frame) = picture.plain() {
+                return Ok(self.scaler.render(frame, out)?);
+            }
+            // A video turned out to have see-through parts.
+            self.compositor = Some(Compositor::new(width, height).map_err(ExportError::Draw)?);
+        }
+        let image = self.compositor.as_mut().expect("made above").draw(picture).map_err(ExportError::Draw)?;
+        let drawn = self.drawn.get_or_insert_with(|| frame::Video::new(Pixel::BGRA, width, height));
+        image.copy_into(drawn);
+        if self.from_rgb.is_none() {
+            self.from_rgb = Some(rgb_scaler((width, height), Pixel::YUV420P, (width, height), true, false)?);
+        }
+        Ok(self.from_rgb.as_mut().expect("set above").run(drawn, out)?)
+    }
+}
+
+/// A scaler from drawn pictures to YUV, with the colours of BT.709 or else
+/// BT.601, in full or limited range.
+pub(crate) fn rgb_scaler(from: (u32, u32), to: Pixel, size: (u32, u32), bt709: bool, full_range: bool) -> Result<scaling::Context, ffmpeg::Error> {
+    let mut scaler = scaling::Context::get(Pixel::BGRA, from.0, from.1, to, size.0, size.1, scaling::Flags::BICUBIC)?;
+    // SAFETY: the context is valid for the call, and the coefficient tables
+    // are FFmpeg's own statics.
+    unsafe {
+        use ffmpeg::ffi::{SWS_CS_ITU601, SWS_CS_ITU709, sws_getCoefficients, sws_setColorspaceDetails};
+        let matrix = sws_getCoefficients(if bt709 { SWS_CS_ITU709 } else { SWS_CS_ITU601 });
+        sws_setColorspaceDetails(scaler.as_mut_ptr(), matrix, 1, matrix, i32::from(full_range), 0, 1 << 16, 1 << 16);
+    }
+    Ok(scaler)
 }
 
 /// Scales each timeline frame into the output frame, keeping its displayed

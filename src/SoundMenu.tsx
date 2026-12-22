@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Icon } from "./Icon";
 import { Menu } from "./Menu";
+import { NumberField } from "./NumberField";
 import { secs, type Clip, type Edit } from "./project";
 
 /// Decibels: silence, and as loud as it goes (see `Level` in the backend).
@@ -31,8 +32,8 @@ export function SoundMenu({ clips, onEdit }: { clips: Clip[]; onEdit: (edit: Edi
         level && (
           <div className="sound-panel">
             <Gain key={ids.join()} gain={level.gain} onSet={(gain) => set({ gain })} />
-            <Seconds label="Fade in" value={secs(level.fadeIn)} onSet={(fadeIn) => set({ fadeIn })} />
-            <Seconds label="Fade out" value={secs(level.fadeOut)} onSet={(fadeOut) => set({ fadeOut })} />
+            <NumberField label="Fade in" unit="s" digits={2} step={0.1} min={0} value={secs(level.fadeIn)} onSet={(fadeIn) => set({ fadeIn })} />
+            <NumberField label="Fade out" unit="s" digits={2} step={0.1} min={0} value={secs(level.fadeOut)} onSet={(fadeOut) => set({ fadeOut })} />
             {clips.length > 1 && <p className="faint">For {clips.length} clips</p>}
           </div>
         )
@@ -64,32 +65,6 @@ function Gain({ gain, onSet }: { gain: number; onSet: (gain: number) => void }) 
         title="Double-click for 0 dB, as recorded"
       />
       <output className="mono">{shown(draft)} dB</output>
-    </label>
-  );
-}
-
-function Seconds({ label, value, onSet }: { label: string; value: number; onSet: (secs: number) => void }) {
-  const text = String(Number(value.toFixed(2)));
-  const [draft, setDraft] = useState(text);
-  useEffect(() => setDraft(text), [text]);
-  const send = () => {
-    const secs = Number(draft);
-    if (draft.trim() === "" || !Number.isFinite(secs) || secs < 0) setDraft(text);
-    else if (secs !== Number(text)) onSet(secs);
-  };
-  return (
-    <label>
-      <span>{label}</span>
-      <input
-        type="number"
-        min={0}
-        step={0.1}
-        value={draft}
-        onChange={(e) => setDraft(e.currentTarget.value)}
-        onBlur={send}
-        onKeyDown={(e) => e.key === "Enter" && send()}
-      />
-      <output className="faint">s</output>
     </label>
   );
 }

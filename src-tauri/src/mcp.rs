@@ -34,8 +34,8 @@ use crate::index::{Index, stills};
 use crate::index::transcript::{Status as TranscriptStatus, Transcripts};
 use crate::project::changeset::{Intent, Mark};
 use crate::project::edit::Edge;
-use crate::project::session::{Edit, Session};
-use crate::project::{ClipId, CueClass, CueEntry, CueKey, CueKind, CueRef, MediaId, Project, TrackId, TrackKind};
+use crate::project::session::{CropChange, Edit, PlacementChange, Session};
+use crate::project::{ClipId, CueClass, CueEntry, CueKey, CueKind, CueRef, MediaId, Placement, Project, TrackId, TrackKind};
 
 /// What a call to [`Desk::with_session`] changed, so the app can tell the UI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -458,6 +458,55 @@ pub struct SetVolume {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SetPicture {
+    clips: Vec<u64>,
+    /// How far right of the frame's middle the picture's middle is, in frame
+    /// widths: 0 is centred, 0.5 is on the right edge, negative is left.
+    /// Anything not given stays as it is.
+    x: Option<f64>,
+    /// How far below the frame's middle, in frame heights; negative is up.
+    y: Option<f64>,
+    /// Size, where 1 just fits the whole picture inside the frame: 0.3 for a
+    /// small picture in a corner, 1.2 to punch in.
+    scale: Option<f64>,
+    /// Degrees clockwise.
+    rotation: Option<f64>,
+    /// From 0, unseen, to 1, solid.
+    opacity: Option<f64>,
+    #[serde(default)]
+    crop: CropParam,
+    /// Go back to just filling the frame first.
+    #[serde(default)]
+    reset: bool,
+    label: Option<String>,
+}
+
+/// How much to cut off each side, as a part of the picture's own width or
+/// height from 0 to 1. What is left stays where it was, and sides not given
+/// stay as they are.
+#[derive(Default, Deserialize, JsonSchema)]
+pub struct CropParam {
+    left: Option<f64>,
+    top: Option<f64>,
+    right: Option<f64>,
+    bottom: Option<f64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct PlaceOnTop {
+    media: u64,
+    /// Timeline seconds where it starts.
+    at: f64,
+    /// Seconds into the file to start from; 0 when not given.
+    from: Option<f64>,
+    /// How many seconds it shows for. A video plays to its end when not
+    /// given, and a still shows for 5 seconds.
+    length: Option<f64>,
+    label: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct SetTrack {
     track: u64,
     name: Option<String>,
@@ -635,6 +684,8 @@ fn describe(project: &Project) -> serde_json::Value {
             "duration": secs(m.duration),
             "hasVideo": m.has_video,
             "hasAudio": m.has_audio,
+            "still": m.still,
+            "aspect": m.aspect,
         })).collect::<Vec<_>>(),
         "markers": project.markers.iter().map(|m| json!({
             "id": m.id.0,
@@ -670,6 +721,7 @@ fn describe(project: &Project) -> serde_json::Value {
                 "volume": c.level.gain,
                 "fadeIn": secs(c.level.fade_in),
                 "fadeOut": secs(c.level.fade_out),
+                "picture": (t.kind == TrackKind::Video && c.placement != Placement::default()).then_some(c.placement),
             })).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
     })
@@ -917,15 +969,16 @@ impl Tools {
         };
         let times = p.times.clone();
         let made = tokio::task::spawn_blocking(move || -> Result<Vec<Vec<u8>>, String> {
-            let frames: Vec<Arc<crate::preview::VideoFrame>> = match source {
+            match source {
                 Ok(path) => times
                     .iter()
-                    .map(|&t| stills::media_frame(&path, t).map(Arc::new))
-                    .collect::<Result<_, _>>()
-                    .map_err(|e| e.to_string())?,
-                Err(project) => stills::timeline_frames(project, &times).map_err(|e| e.to_string())?,
-            };
-            frames.iter().map(|f| stills::jpeg(f, width).map_err(|e| e.to_string())).collect()
+                    .map(|&t| stills::media_frame(&path, t).and_then(|f| stills::jpeg(&f, width)).map_err(|e| e.to_string()))
+                    .collect(),
+                Err(project) => {
+                    let pictures = stills::timeline_pictures(project, &times).map_err(|e| e.to_string())?;
+                    stills::picture_jpegs(&pictures, width)
+                }
+            }
         })
         .await
         .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
@@ -1373,6 +1426,20 @@ impl Tools {
         self.propose_edit(&context, p.label, "Change volume", Edit::SetLevel { clips, gain: p.volume, fade_in: p.fade_in, fade_out: p.fade_out })
     }
 
+    #[tool(description = "Propose changing where and how clips' pictures are drawn: position, size, turn, opacity and crop. For picture in picture, punch-ins, split screens and see-through overlays. Clips on tracks listed first in get_timeline are drawn over those on later ones. Check the result with get_frames.")]
+    fn set_picture(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<SetPicture>) -> Result<CallToolResult, ErrorData> {
+        let clips = p.clips.into_iter().map(ClipId).collect();
+        let crop = CropChange { left: p.crop.left, top: p.crop.top, right: p.crop.right, bottom: p.crop.bottom };
+        let change = PlacementChange { x: p.x, y: p.y, scale: p.scale, rotation: p.rotation, opacity: p.opacity, crop };
+        self.propose_edit(&context, p.label, "Change the picture", Edit::Place { clips, change, reset: p.reset })
+    }
+
+    #[tool(description = "Propose laying a video or still image from the project over what is on the timeline at a time, on a track above it, moving nothing. It fills the frame at first: get_timeline shows the new clip, and set_picture makes it smaller or moves it. A video's sound plays too; set_volume turns it down.")]
+    fn place_on_top(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<PlaceOnTop>) -> Result<CallToolResult, ErrorData> {
+        let edit = Edit::Overlay { media: MediaId(p.media), at: p.at, from: p.from, length: p.length };
+        self.propose_edit(&context, p.label, "Add on top", edit)
+    }
+
     #[tool(description = "Propose renaming a track, muting its sound or hiding its picture. Only the user locks and unlocks tracks; what is on a locked track can't be changed.")]
     fn set_track(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<SetTrack>) -> Result<CallToolResult, ErrorData> {
         let edit = Edit::SetTrack { track: TrackId(p.track), name: p.name, muted: p.muted, hidden: p.hidden, locked: None };
@@ -1403,6 +1470,7 @@ impl ServerHandler for Tools {
                  For a cut from the user's script: read_script, say what each cue is with set_cues, then align_script to find every take of each sentence, \
                  choose one per sentence (check doubtful ones with get_frames), and assemble them. \
                  Screen and asset cues leave placeholders: get_shot_list says what the user must supply, and fill_shot places the files they bring. \
+                 Lay pictures over others with place_on_top, and place, size and crop them with set_picture. \
                  Changes you ask for are proposals: they go into your changeset, which the user reviews and applies in \
                  Montague. Prefer cut_media_ranges for removing material, since media time stays right as the timeline changes.",
             )

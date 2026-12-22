@@ -99,7 +99,7 @@ export function useView(hole: RefObject<HTMLElement | null>, picture: Size | nul
       change((v) => zoomAt(v, from * g.scale, at(g)));
     };
     const drag = (e: PointerEvent) => {
-      if (e.button !== 0 || now.current.view.zoom === 1 || (e.target as Element).closest("button, textarea, input")) return;
+      if (e.button !== 0 || now.current.view.zoom === 1 || (e.target as Element).closest("button, textarea, input, .place-box")) return;
       const r = el.getBoundingClientRect();
       let last = e;
       const move = (m: PointerEvent) => {

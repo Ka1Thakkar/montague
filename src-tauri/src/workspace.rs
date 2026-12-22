@@ -93,7 +93,7 @@ impl Inner {
         if project_changed {
             let project = self.session.project();
             if let Some(proxies) = app.try_state::<ProxyState>() {
-                for media in project.media.values().filter(|m| m.has_video) {
+                for media in project.media.values().filter(|m| m.has_video && !m.still) {
                     proxies.proxies.request(&media.path);
                 }
             }
@@ -170,7 +170,7 @@ pub fn setup(app: &AppHandle) -> Result<(), String> {
         std::thread::spawn(move || {
             // Give the render thread a moment to come up and size the surface.
             std::thread::sleep(std::time::Duration::from_millis(1500));
-            if let Err(e) = import(&app, vec![path.into()]) {
+            if let Err(e) = import(&app, vec![path.into()], None) {
                 eprintln!("[workspace] {e}");
             }
         });
@@ -178,7 +178,9 @@ pub fn setup(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-fn import(app: &AppHandle, paths: Vec<PathBuf>) -> Result<(), String> {
+/// Imports files to the end of the timeline, or with `over`, on top of what
+/// is there at that time.
+fn import(app: &AppHandle, paths: Vec<PathBuf>, over: Option<f64>) -> Result<(), String> {
     let workspace = app.state::<Workspace>();
     // Probing can be slow, so it runs unlocked; the files go into the
     // project that asked for them or nowhere.
@@ -196,7 +198,11 @@ fn import(app: &AppHandle, paths: Vec<PathBuf>) -> Result<(), String> {
         return Err("another project was opened while importing, so nothing was imported".into());
     }
     if !probes.is_empty() {
-        inner.session.import(&probes).map_err(|e| e.to_string())?;
+        match over {
+            Some(at) => inner.session.import_on_top(&probes, at),
+            None => inner.session.import(&probes),
+        }
+        .map_err(|e| e.to_string())?;
         inner.publish(app, true)?;
     }
     if failures.is_empty() { Ok(()) } else { Err(format!("could not import {}", failures.join("; "))) }
@@ -255,7 +261,8 @@ pub async fn project_open(app: AppHandle, workspace: State<'_, Workspace>, path:
     // The page asked about unsaved changes just before this; anything
     // changed while loading wasn't covered by that answer.
     let asked = workspace.lock().session.version();
-    let opened = Session::open(&path).map_err(|e| format!("could not open {}: {e}", path.display()))?;
+    let mut opened = Session::open(&path).map_err(|e| format!("could not open {}: {e}", path.display()))?;
+    opened.fill_shapes(|path| decode::probe(path).ok().map(|p| p.aspect).filter(|a| *a > 0.0));
     let mut inner = workspace.lock();
     if inner.session.version() != asked {
         return Err("the project changed while opening another; open it again to replace it".into());
@@ -330,8 +337,11 @@ pub fn export_cancel(exports: State<'_, Exports>) {
 }
 
 #[tauri::command]
-pub async fn project_import(app: AppHandle, paths: Vec<PathBuf>) -> Result<(), String> {
-    import(&app, paths)
+pub async fn project_import(app: AppHandle, paths: Vec<PathBuf>, over: Option<f64>) -> Result<(), String> {
+    if over.is_some_and(|t| !t.is_finite()) {
+        return Err("the time must be a number".into());
+    }
+    import(&app, paths, over)
 }
 
 #[tauri::command]
@@ -400,6 +410,7 @@ pub fn menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         .item(&item("save_as", "Save As…", Some("CmdOrCtrl+Shift+S"))?)
         .separator()
         .item(&item("import", "Import Media…", Some("CmdOrCtrl+I"))?)
+        .item(&item("import_on_top", "Add on Top at Playhead…", Some("CmdOrCtrl+Shift+I"))?)
         .item(&item("export", "Export…", Some("CmdOrCtrl+E"))?)
         .separator()
         .close_window();
@@ -479,6 +490,8 @@ mod tests {
             width: 1280,
             height: 720,
             fps: 25.0,
+            still: false,
+            aspect: 16.0 / 9.0,
         };
         inner.session.import(&[probe]).unwrap();
         let media = *inner.session.project().media.keys().next().unwrap();

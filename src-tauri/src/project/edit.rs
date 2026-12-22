@@ -12,7 +12,7 @@ use super::time::Time;
 /// Registers a source file.
 pub fn add_media(project: &Project, path: PathBuf, duration: Time, has_video: bool, has_audio: bool) -> Op {
     let id = MediaId(project.new_id());
-    Op::AddMedia { media: Media { id, path, duration, has_video, has_audio } }
+    Op::AddMedia { media: Media { id, path, duration, has_video, has_audio, still: false, aspect: None } }
 }
 
 pub fn add_track(project: &Project, kind: TrackKind, name: impl Into<String>, index: usize) -> Op {
@@ -25,7 +25,7 @@ pub fn append(project: &Project, track: TrackId, media: MediaId) -> Result<Op, E
     let start = project.track(track).ok_or(EditError::UnknownTrack(track))?.end();
     let duration = project.media.get(&media).ok_or(EditError::UnknownMedia(media))?.duration;
     let id = ClipId(project.new_id());
-    Ok(Op::AddClip { track, clip: Clip { id, media, start, source_in: Time::ZERO, duration, sound: true, level: Default::default() } })
+    Ok(Op::AddClip { track, clip: Clip { id, media, start, source_in: Time::ZERO, duration, sound: true, level: Default::default(), placement: Default::default() } })
 }
 
 /// `c` as two clips meeting at `at`, which is inside it. The first keeps its
@@ -161,6 +161,8 @@ pub struct Cut {
 /// Every cut in the project, track by track, in timeline order.
 pub fn cuts(project: &Project) -> Vec<Cut> {
     let mut out = Vec::new();
+    // A still has nothing more to it than what shows.
+    let still = |id: MediaId| project.media.get(&id).is_some_and(|m| m.still);
     for track in &project.tracks {
         let clips = &track.clips;
         let source_end = |c: &Clip| c.source_in + c.duration;
@@ -168,18 +170,20 @@ pub fn cuts(project: &Project) -> Vec<Cut> {
         if let Some(first) = clips.first()
             && first.start == Time::ZERO
             && first.source_in > Time::ZERO
+            && !still(first.media)
         {
             out.push(cut(Time::ZERO, first.media, Time::ZERO, first.source_in));
         }
         for pair in clips.windows(2) {
             let (a, b) = (&pair[0], &pair[1]);
-            if a.media == b.media && a.end() == b.start && source_end(a) < b.source_in {
+            if a.media == b.media && a.end() == b.start && source_end(a) < b.source_in && !still(a.media) {
                 out.push(cut(b.start, a.media, source_end(a), b.source_in));
             }
         }
         if let Some(last) = clips.last()
             && let Some(media) = project.media.get(&last.media)
             && source_end(last) < media.duration
+            && !media.still
         {
             out.push(cut(last.end(), last.media, source_end(last), media.duration));
         }
@@ -218,9 +222,12 @@ pub fn restore(project: &Project, cut: &Cut, from: Time, to: Time) -> Vec<Op> {
         // As loud as the clip it was cut from; that clip's fades stay at its
         // ends.
         let gain = before.or(after).map_or(0.0, |c| c.level.gain);
+        let placement = before.or(after).map(|c| c.placement).unwrap_or_default();
         // It joins the clips either side when it reaches them.
         let join_before = before.filter(|b| back.is_some_and(|(_, from, _)| b.source_in + b.duration == from));
-        let join_after = after.filter(|a| a.sound == sound && a.level.gain == gain && back.is_some_and(|(_, _, to)| a.source_in == to));
+        let join_after = after
+            .filter(|a| a.sound == sound && a.level.gain == gain && a.placement == placement)
+            .filter(|a| back.is_some_and(|(_, _, to)| a.source_in == to));
         for c in track.clips.iter().filter(|_| ripple) {
             if c.start >= at && Some(c.id) != join_after.map(|a| a.id) {
                 shifts.push((c.start, Op::SetClip { track: track.id, clip: Clip { start: c.start + len, ..c.clone() } }));
@@ -243,7 +250,7 @@ pub fn restore(project: &Project, cut: &Cut, from: Time, to: Time) -> Vec<Op> {
             }
             None => {
                 let level = Level { gain, fade_in: Time::ZERO, fade_out: join_after.map_or(Time::ZERO, |a| a.level.fade_out) };
-                let clip = Clip { id: ClipId(project.new_id()), media, start: at, source_in: from, duration, sound, level };
+                let clip = Clip { id: ClipId(project.new_id()), media, start: at, source_in: from, duration, sound, level, placement };
                 Op::AddClip { track: track.id, clip }
             }
         });
@@ -270,6 +277,9 @@ pub fn detach_sound(project: &Project, clip: ClipId, audio_track: TrackId) -> Re
     ])
 }
 
+/// How long a clip of a still can be trimmed to: a day.
+const LONGEST_STILL: Time = Time(24 * 3600 * super::time::FLICKS_PER_SECOND);
+
 /// Which end of a clip a trim moves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -291,9 +301,9 @@ pub fn trim(project: &Project, clip: ClipId, edge: Edge, to: Time, min_length: T
     let prev_end = ci.checked_sub(1).map_or(Time::ZERO, |i| track.clips[i].end());
     let next_start = track.clips.get(ci + 1).map(|n| n.start);
     let (lo, hi) = match edge {
-        Edge::Start => ((c.start - c.source_in).max(prev_end), c.end() - min_length),
+        Edge::Start => (if media.still { prev_end } else { (c.start - c.source_in).max(prev_end) }, c.end() - min_length),
         Edge::End => {
-            let media_end = c.start + (media.duration - c.source_in);
+            let media_end = c.start + if media.still { LONGEST_STILL } else { media.duration - c.source_in };
             (c.start + min_length, next_start.map_or(media_end, |n| n.min(media_end)))
         }
     };
@@ -302,7 +312,7 @@ pub fn trim(project: &Project, clip: ClipId, edge: Edge, to: Time, min_length: T
     }
     let to = to.clamp(lo, hi);
     let new = match edge {
-        Edge::Start => Clip { start: to, source_in: c.source_in + (to - c.start), duration: c.end() - to, ..c.clone() },
+        Edge::Start => Clip { start: to, source_in: (c.source_in + (to - c.start)).max(Time::ZERO), duration: c.end() - to, ..c.clone() },
         Edge::End => Clip { duration: to - c.start, ..c.clone() },
     };
     Ok((new != *c).then_some(Op::SetClip { track: track.id, clip: new }))

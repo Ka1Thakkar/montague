@@ -1,6 +1,7 @@
 //! The timeline's picture: for each frame at the project's frame rate, the
-//! top video clip at that time, mapped into its media and decoded through
-//! that media's [`FrameSource`] (and its frame cache). Gaps are black.
+//! video clips at that time that can be seen, each mapped into its media and
+//! decoded through a [`FrameSource`] of its own (and its frame cache). Clips
+//! hidden behind one that fills the frame aren't decoded. Gaps are black.
 //! Media at a different frame rate is shown frame-on-screen style: each
 //! timeline frame shows the media frame covering its time.
 
@@ -10,16 +11,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 
-use super::decode::Error;
+use super::decode::{self, Error};
 use super::frames::{FrameSource, Prepared};
-use super::{Plane, VideoFrame};
-use crate::project::{Clip, ClipId, MediaId, Project, Rate, Time, TrackKind};
+use super::{Layer, Picture, VideoFrame};
+use crate::project::{Clip, ClipId, MediaId, Placement, Project, Rate, Time, TrackKind};
 
-/// Media files kept open at once. Each holds a decoder and a frame cache.
+/// Media files kept open at once, unless more are on screen together. Each
+/// holds a decoder and a frame cache.
 const MAX_OPEN_SOURCES: usize = 4;
 
+/// Decoded still pictures kept, unless more are on screen together. A large
+/// photo is tens of megabytes.
+const MAX_STILLS: usize = 8;
+
 /// How far ahead playback looks for the next cut, to open and position the
-/// incoming clip's media before it is needed, seconds.
+/// incoming clips' media before it is needed, seconds.
 const PREPARE_AHEAD_SECS: f64 = 1.0;
 
 /// Picks the file to decode for a media file, such as its proxy. `None`
@@ -28,18 +34,32 @@ pub type MediaPaths = Arc<dyn Fn(&Path) -> Option<PathBuf> + Send + Sync>;
 
 /// One timeline frame, ready to show.
 pub struct Shown {
-    pub frame: Arc<VideoFrame>,
+    pub picture: Arc<Picture>,
     /// Timeline time, seconds.
     pub time: f64,
     pub exact: bool,
-    /// Frames decoded to produce it; 0 when it came from a cache.
+    /// Frames decoded to produce it; 0 when it all came from caches.
     pub decoded: u32,
     pub cached: bool,
-    /// The frame starts a clip that was opened and positioned ahead of time.
+    /// It starts a clip that was opened and positioned ahead of time.
     pub prepared: bool,
 }
 
-struct Current {
+/// An open media file.
+struct Source {
+    media: MediaId,
+    /// The file it decodes.
+    path: PathBuf,
+    /// The clip that last used it. Two clips on screen together never share
+    /// one, even of the same file: each is at a place of its own in it.
+    clip: ClipId,
+    /// When it was last used.
+    used: u64,
+    frames: FrameSource,
+}
+
+/// A clip on screen, played on from where it is.
+struct Playing {
     clip: ClipId,
     /// The media frame on screen, and the next one decoded but not yet due.
     frame: Arc<VideoFrame>,
@@ -47,23 +67,43 @@ struct Current {
     ended: bool,
 }
 
+/// A clip's frame, and how it was come by.
+struct Got {
+    playing: Playing,
+    exact: bool,
+    decoded: u32,
+    cached: bool,
+    prepared: bool,
+}
+
+/// What is known of a file's picture once a frame of it has been seen.
+#[derive(Clone, Copy)]
+struct Shape {
+    aspect: f64,
+    solid: bool,
+}
+
 pub struct TimelineVideo {
     project: Arc<Project>,
     rate: Rate,
-    /// Open media: the source, the file it decodes, and when it was last used.
-    sources: HashMap<MediaId, (FrameSource, PathBuf, u64)>,
+    aspect: f64,
+    sources: Vec<Source>,
+    /// Still pictures, kept once decoded.
+    stills: HashMap<MediaId, (PathBuf, Arc<VideoFrame>)>,
+    shapes: HashMap<MediaId, Shape>,
     paths: Option<MediaPaths>,
     tick: u64,
-    current: Option<Current>,
+    playing: Vec<Playing>,
     /// Index of the timeline frame last shown.
     index: Option<i64>,
-    black: Arc<VideoFrame>,
+    /// A placement being tried on a clip, not (yet) the project's.
+    tried: Option<(ClipId, Placement)>,
     preparer: Preparer,
-    /// The cut last asked of the preparer.
-    wanted: Option<Cut>,
+    /// The clips last asked of the preparer.
+    wanted: Vec<Cut>,
 }
 
-/// A cut coming up in playback: the timeline frame where `clip` takes over,
+/// A clip coming on screen in playback: the timeline frame where it does,
 /// and where in its media that frame is. The whole clip is part of it, so an
 /// edit to the clip makes an earlier preparation not match.
 #[derive(Clone, Debug, PartialEq)]
@@ -72,36 +112,52 @@ struct Cut {
     clip: Clip,
     path: PathBuf,
     source_time: f64,
+    still: bool,
+}
+
+enum Ready {
+    Video(Prepared),
+    Still(Arc<VideoFrame>),
 }
 
 /// A thread that opens and positions upcoming clips. Only the latest request
 /// matters: a newer one cancels the one in progress.
 struct Preparer {
-    requests: Sender<Cut>,
+    requests: Sender<Vec<Cut>>,
     latest: Arc<AtomicU64>,
-    ready: Arc<Mutex<Option<(Cut, Prepared)>>>,
+    ready: Arc<Mutex<Vec<(Cut, Ready)>>>,
 }
 
 impl Preparer {
     fn new() -> Self {
-        let (requests, rx) = mpsc::channel::<Cut>();
+        let (requests, rx) = mpsc::channel::<Vec<Cut>>();
         let latest = Arc::new(AtomicU64::new(0));
-        let ready = Arc::new(Mutex::new(None));
+        let ready = Arc::new(Mutex::new(Vec::new()));
         let (latest_t, ready_t) = (latest.clone(), ready.clone());
         std::thread::Builder::new()
             .name("montague-prepare".into())
             .spawn(move || {
                 // Ends when the TimelineVideo (and its sender) is dropped.
-                while let Ok(mut cut) = rx.recv() {
+                while let Ok(mut cuts) = rx.recv() {
                     while let Ok(newer) = rx.try_recv() {
-                        cut = newer;
+                        cuts = newer;
                     }
                     let mine = latest_t.load(Ordering::Acquire);
                     let cancelled = || latest_t.load(Ordering::Acquire) != mine;
-                    if let Ok(Some(p)) = Prepared::open(&cut.path, cut.source_time, &cancelled)
-                        && !cancelled()
-                    {
-                        *ready_t.lock().unwrap_or_else(|e| e.into_inner()) = Some((cut, p));
+                    // Whatever an earlier request left wasn't used.
+                    ready_t.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                    for cut in cuts {
+                        let made = if cut.still {
+                            decode::still(&cut.path).ok().map(|f| Ready::Still(Arc::new(f)))
+                        } else {
+                            Prepared::open(&cut.path, cut.source_time, &cancelled).ok().flatten().map(Ready::Video)
+                        };
+                        if cancelled() {
+                            break;
+                        }
+                        if let Some(made) = made {
+                            ready_t.lock().unwrap_or_else(|e| e.into_inner()).push((cut, made));
+                        }
                     }
                 }
             })
@@ -109,15 +165,16 @@ impl Preparer {
         Self { requests, latest, ready }
     }
 
-    fn request(&self, cut: Cut) {
+    fn request(&self, cuts: Vec<Cut>) {
         self.latest.fetch_add(1, Ordering::AcqRel);
-        let _ = self.requests.send(cut);
+        let _ = self.requests.send(cuts);
     }
 
     /// The prepared media for `cut`, if it is ready.
-    fn take(&self, cut: &Cut) -> Option<Prepared> {
+    fn take(&self, cut: &Cut) -> Option<Ready> {
         let mut ready = self.ready.lock().unwrap_or_else(|e| e.into_inner());
-        if ready.as_ref().is_some_and(|(c, _)| c == cut) { ready.take().map(|(_, p)| p) } else { None }
+        let i = ready.iter().position(|(c, _)| c == cut)?;
+        Some(ready.swap_remove(i).1)
     }
 }
 
@@ -133,28 +190,33 @@ impl TimelineVideo {
     pub fn reusing(project: Arc<Project>, previous: Option<TimelineVideo>, paths: Option<MediaPaths>) -> Self {
         let rate = project.settings.rate;
         let aspect = f64::from(project.settings.width) / f64::from(project.settings.height);
-        let mut sources = HashMap::new();
+        let (mut sources, mut stills, mut shapes) = (Vec::new(), HashMap::new(), HashMap::new());
         let mut preparer = None;
         if let Some(previous) = previous {
             preparer = Some(previous.preparer);
-            for (id, (source, path, used)) in previous.sources {
-                let same_file = project.media.get(&id).is_some_and(|m| decode_path(paths.as_ref(), &m.path) == path);
-                if same_file {
-                    sources.insert(id, (source, path, used));
-                }
-            }
+            let same_file = |id: MediaId, path: &Path| project.media.get(&id).is_some_and(|m| decode_path(paths.as_ref(), &m.path) == path);
+            sources = previous.sources;
+            sources.retain(|s| same_file(s.media, &s.path));
+            stills = previous.stills;
+            stills.retain(|id, (path, _)| same_file(*id, path));
+            // A proxy has the shape of the file it stands for.
+            shapes = previous.shapes;
+            shapes.retain(|id, _| project.media.contains_key(id));
         }
         Self {
             project,
             rate,
+            aspect,
             sources,
+            stills,
+            shapes,
             paths,
             tick: 0,
-            current: None,
+            playing: Vec::new(),
             index: None,
-            black: Arc::new(black_frame(aspect)),
+            tried: None,
             preparer: preparer.unwrap_or_else(Preparer::new),
-            wanted: None,
+            wanted: Vec::new(),
         }
     }
 
@@ -170,53 +232,90 @@ impl TimelineVideo {
         self.project.duration().as_secs_f64()
     }
 
-    fn top_clip(&self, t: Time) -> Option<Clip> {
+    /// Draws a clip as if it were placed like this, from the next frame on.
+    pub fn try_placement(&mut self, tried: Option<(ClipId, Placement)>) {
+        self.tried = tried;
+    }
+
+    /// The clips at `t` on the tracks that aren't hidden, top to bottom,
+    /// leaving out any too see-through to matter.
+    fn clips_at(&self, t: Time) -> Vec<Clip> {
         self.project
             .tracks
             .iter()
             .filter(|tr| tr.kind == TrackKind::Video && !tr.hidden)
-            .find_map(|tr| tr.clip_at(t))
-            .cloned()
+            .filter_map(|tr| tr.clip_at(t))
+            .map(|c| match self.tried {
+                Some((id, placement)) if id == c.id => Clip { placement, ..c.clone() },
+                _ => c.clone(),
+            })
+            .filter(|c| c.placement.opacity > 0.0)
+            .collect()
     }
 
-    /// Whether the frame at timeline time `t` (seconds) comes from a file
-    /// other than its media file, such as a proxy.
+    /// Whether `clip` fills the frame, as far as is known before decoding it.
+    fn likely_covers(&self, clip: &Clip) -> bool {
+        let imported = || self.project.media.get(&clip.media).and_then(|m| m.aspect).map(|aspect| Shape { aspect, solid: true });
+        let shape = self.shapes.get(&clip.media).copied().or_else(imported).unwrap_or(Shape { aspect: self.aspect, solid: true });
+        shape.solid && clip.placement.covers(shape.aspect, self.aspect)
+    }
+
+    /// The clips at `t` likely to be seen, top to bottom.
+    fn seen_at(&self, t: Time) -> Vec<Clip> {
+        let mut clips = self.clips_at(t);
+        if let Some(i) = clips.iter().position(|c| self.likely_covers(c)) {
+            clips.truncate(i + 1);
+        }
+        clips
+    }
+
+    fn is_still(&self, media: MediaId) -> bool {
+        self.project.media.get(&media).is_some_and(|m| m.still)
+    }
+
+    fn path_of(&self, media: MediaId) -> Result<PathBuf, Error> {
+        let original = &self.project.media.get(&media).ok_or(Error::StreamNotFound)?.path;
+        Ok(decode_path(self.paths.as_ref(), original))
+    }
+
+    /// Whether the frame at timeline time `t` (seconds) comes in part from
+    /// files other than its media files, such as proxies.
     pub fn substituted_at(&self, t: f64) -> bool {
         let Some(paths) = &self.paths else { return false };
         let t = Time::from_frames(Time::from_secs_f64(t + 1e-6).frames(self.rate), self.rate);
-        self.top_clip(t).and_then(|c| self.project.media.get(&c.media)).is_some_and(|m| paths(&m.path).is_some())
+        self.seen_at(t).iter().filter_map(|c| self.project.media.get(&c.media)).any(|m| paths(&m.path).is_some())
     }
 
-    /// Closes the least recently used media (other than the one on screen)
-    /// when as many are open as allowed.
-    fn make_room(&mut self) {
-        if self.sources.len() < MAX_OPEN_SOURCES {
-            return;
-        }
-        let current = self.current.as_ref().and_then(|c| self.project.clip(c.clip).map(|(_, clip)| clip.media));
-        let oldest = self
-            .sources
-            .iter()
-            .filter(|(id, _)| Some(**id) != current)
-            .min_by_key(|(_, (_, _, used))| *used)
-            .map(|(id, _)| *id);
-        if let Some(id) = oldest {
-            self.sources.remove(&id);
+    /// Closes the least recently used media, other than those of the clips
+    /// `on_screen`, until there is room for one more.
+    fn make_room(&mut self, on_screen: &[ClipId]) {
+        while self.sources.len() >= MAX_OPEN_SOURCES {
+            let free = self.sources.iter().enumerate().filter(|(_, s)| !on_screen.contains(&s.clip));
+            let Some((oldest, _)) = free.min_by_key(|(_, s)| s.used) else { return };
+            self.sources.swap_remove(oldest);
         }
     }
 
-    fn source(&mut self, media: MediaId) -> Result<&mut FrameSource, Error> {
+    /// The open media for `clip`: the one it used before, else one no clip
+    /// `on_screen` is using, else newly opened.
+    fn source(&mut self, clip: &Clip, on_screen: &[ClipId]) -> Result<&mut FrameSource, Error> {
         self.tick += 1;
-        if !self.sources.contains_key(&media) {
-            self.make_room();
-            let original = &self.project.media.get(&media).ok_or(Error::StreamNotFound)?.path;
-            let path = decode_path(self.paths.as_ref(), original);
-            let (source, _) = FrameSource::open(&path)?;
-            self.sources.insert(media, (source, path, 0));
-        }
-        let entry = self.sources.get_mut(&media).expect("inserted above");
-        entry.2 = self.tick;
-        Ok(&mut entry.0)
+        let own = |s: &Source| s.media == clip.media && s.clip == clip.id;
+        let free = |s: &Source| s.media == clip.media && !on_screen.contains(&s.clip);
+        let i = match self.sources.iter().position(own).or_else(|| self.sources.iter().position(free)) {
+            Some(i) => i,
+            None => {
+                self.make_room(on_screen);
+                let path = self.path_of(clip.media)?;
+                let (frames, _) = FrameSource::open(&path)?;
+                self.sources.push(Source { media: clip.media, path, clip: clip.id, used: 0, frames });
+                self.sources.len() - 1
+            }
+        };
+        let source = &mut self.sources[i];
+        source.clip = clip.id;
+        source.used = self.tick;
+        Ok(&mut source.frames)
     }
 
     /// Shows the frame at timeline time `t` (seconds).
@@ -225,8 +324,8 @@ impl TimelineVideo {
         let duration = self.project.duration();
         let last = if duration > Time::ZERO { (duration - Time(1)).frames(self.rate) } else { 0 };
         let index = Time::from_secs_f64(t.max(0.0)).frames(self.rate).min(last);
-        self.current = None;
-        self.frame_at(index, false, cancelled)
+        self.playing.clear();
+        self.frame_at(index, false, cancelled).map(Some)
     }
 
     /// The next timeline frame for playback, or `None` at the end. Frames
@@ -241,22 +340,21 @@ impl TimelineVideo {
         }
         let shown = self.frame_at(index, true, &|| false)?;
         self.prepare_next_cut(index);
-        Ok(shown)
+        Ok(Some(shown))
     }
 
-    /// The first cut within [`PREPARE_AHEAD_SECS`] after timeline frame
-    /// `index` where a different clip comes on screen, if any.
-    fn next_cut(&self, index: i64) -> Option<Cut> {
+    /// The clips that come on screen at the first cut within
+    /// [`PREPARE_AHEAD_SECS`] after timeline frame `index`.
+    fn next_cut(&self, index: i64) -> Vec<Cut> {
         let frame = self.rate.frame();
         let now = Time::from_frames(index, self.rate);
         let horizon = now + Time::from_secs_f64(PREPARE_AHEAD_SECS);
-        let on_screen = self.current.as_ref().map(|c| c.clip);
         // Where the picture can change: any video clip's start or end.
         let mut edges: Vec<Time> = self
             .project
             .tracks
             .iter()
-            .filter(|t| t.kind == TrackKind::Video)
+            .filter(|t| t.kind == TrackKind::Video && !t.hidden)
             .flat_map(|t| t.clips.iter().flat_map(|c| [c.start, c.end()]))
             .filter(|&e| e > now && e <= horizon)
             .collect();
@@ -266,89 +364,158 @@ impl TimelineVideo {
             // The first timeline frame at or after the edge.
             let at = (edge.0 + frame.0 - 1).div_euclid(frame.0);
             let t = Time::from_frames(at, self.rate);
-            let Some(clip) = self.top_clip(t) else { continue };
-            if Some(clip.id) == on_screen {
+            let mut coming = self.seen_at(t);
+            coming.retain(|c| !self.playing.iter().any(|p| p.clip == c.id) && !self.stills.contains_key(&c.media));
+            if coming.is_empty() {
                 continue;
             }
-            let path = decode_path(self.paths.as_ref(), &self.project.media.get(&clip.media)?.path);
-            let source_time = (clip.source_in + (t - clip.start)).as_secs_f64();
-            return Some(Cut { index: at, clip, path, source_time });
+            return coming
+                .into_iter()
+                .filter_map(|clip| {
+                    let path = self.path_of(clip.media).ok()?;
+                    let source_time = (clip.source_in + (t - clip.start)).as_secs_f64();
+                    Some(Cut { index: at, still: self.is_still(clip.media), clip, path, source_time })
+                })
+                .collect();
         }
-        None
+        Vec::new()
     }
 
     fn prepare_next_cut(&mut self, index: i64) {
-        let Some(cut) = self.next_cut(index) else { return };
-        if self.wanted.as_ref() != Some(&cut) {
-            self.preparer.request(cut.clone());
-            self.wanted = Some(cut);
+        let cuts = self.next_cut(index);
+        if !cuts.is_empty() && self.wanted != cuts {
+            self.preparer.request(cuts.clone());
+            self.wanted = cuts;
         }
     }
 
-    fn frame_at(&mut self, index: i64, playback: bool, cancelled: &dyn Fn() -> bool) -> Result<Option<Shown>, Error> {
+    fn frame_at(&mut self, index: i64, playback: bool, cancelled: &dyn Fn() -> bool) -> Result<Shown, Error> {
         let t = Time::from_frames(index, self.rate);
-        let time = t.as_secs_f64();
         self.index = Some(index);
-        let Some(clip) = self.top_clip(t) else {
-            self.current = None;
-            return Ok(Some(Shown { frame: self.black.clone(), time, exact: true, decoded: 0, cached: true, prepared: false }));
-        };
-        let source_time = (clip.source_in + (t - clip.start)).as_secs_f64();
-
-        // Playing on through the same clip: decode forward from where it is.
-        if playback && self.current.as_ref().is_some_and(|c| c.clip == clip.id) {
-            let mut current = self.current.take().expect("checked above");
-            let eps = self.source(clip.media)?.frame_duration() * 0.01;
-            loop {
-                if current.ahead.is_none() && !current.ended {
-                    // No frame dropping here: with variable frame rate a
-                    // nominal-duration drop could skip the frame covering
-                    // `source_time`. The loop keeps the last frame at or
-                    // before it, converting a few extra when behind.
-                    current.ahead = self.source(clip.media)?.next(None)?;
-                    current.ended = current.ahead.is_none();
+        let clips = self.clips_at(t);
+        let on_screen: Vec<ClipId> = clips.iter().map(|c| c.id).collect();
+        let mut before = std::mem::take(&mut self.playing);
+        let mut layers = Vec::new();
+        let (mut exact, mut decoded, mut cached, mut prepared) = (true, 0, true, false);
+        // From the top, down to the first that fills the frame.
+        for clip in &clips {
+            let was = before.iter().position(|p| p.clip == clip.id).map(|i| before.swap_remove(i));
+            let got = if self.is_still(clip.media) {
+                self.still_frame(clip, index, &clips)?
+            } else {
+                match was {
+                    Some(playing) if playback => self.play_on(clip, t, playing, &on_screen)?,
+                    _ => match self.start(clip, index, playback, &on_screen, cancelled)? {
+                        Some(got) => got,
+                        None => continue,
+                    },
                 }
-                match current.ahead.take() {
-                    Some(a) if a.pts <= source_time + eps => current.frame = a,
-                    other => {
-                        current.ahead = other;
-                        break;
-                    }
+            };
+            exact &= got.exact;
+            decoded += got.decoded;
+            cached &= got.cached;
+            prepared |= got.prepared;
+            let frame = got.playing.frame.clone();
+            self.playing.push(got.playing);
+            let shape = Shape { aspect: frame.display_aspect, solid: frame.alpha.is_none() };
+            self.shapes.insert(clip.media, shape);
+            layers.push(Layer { frame, placement: clip.placement });
+            if shape.solid && clip.placement.covers(shape.aspect, self.aspect) {
+                break;
+            }
+        }
+        layers.reverse();
+        let picture = Arc::new(Picture { layers, aspect: self.aspect });
+        Ok(Shown { picture, time: t.as_secs_f64(), exact, decoded, cached, prepared })
+    }
+
+    /// Playing on through the same clip: decodes forward from where it is.
+    fn play_on(&mut self, clip: &Clip, t: Time, mut playing: Playing, on_screen: &[ClipId]) -> Result<Got, Error> {
+        let source_time = (clip.source_in + (t - clip.start)).as_secs_f64();
+        let source = self.source(clip, on_screen)?;
+        let eps = source.frame_duration() * 0.01;
+        loop {
+            if playing.ahead.is_none() && !playing.ended {
+                // No frame dropping here: with variable frame rate a
+                // nominal-duration drop could skip the frame covering
+                // `source_time`. The loop keeps the last frame at or
+                // before it, converting a few extra when behind.
+                playing.ahead = source.next(None)?;
+                playing.ended = playing.ahead.is_none();
+            }
+            match playing.ahead.take() {
+                Some(a) if a.pts <= source_time + eps => playing.frame = a,
+                other => {
+                    playing.ahead = other;
+                    break;
                 }
             }
-            let frame = current.frame.clone();
-            self.current = Some(current);
-            return Ok(Some(Shown { frame, time, exact: true, decoded: 0, cached: false, prepared: false }));
         }
-
-        // A cut that was prepared ahead: take over its decoder.
-        if playback
-            && let Some(cut) = self.wanted.take_if(|c| c.index == index && c.clip == clip)
-            && let Some(prepared) = self.preparer.take(&cut)
-        {
-            let (source, seek) = FrameSource::prepared(prepared);
-            self.sources.remove(&clip.media);
-            self.make_room();
-            self.tick += 1;
-            self.sources.insert(clip.media, (source, cut.path, self.tick));
-            self.current = Some(Current { clip: clip.id, frame: seek.frame.clone(), ahead: None, ended: false });
-            return Ok(Some(Shown { frame: seek.frame, time, exact: true, decoded: seek.decoded, cached: false, prepared: true }));
-        }
-
-        // A new clip (a cut), or a seek: position its media.
-        let Some(seek) = self.source(clip.media)?.seek_cancellable(source_time, cancelled)? else {
-            self.current = None;
-            return Ok(Some(Shown { frame: self.black.clone(), time, exact: true, decoded: 0, cached: true, prepared: false }));
-        };
-        self.current = Some(Current { clip: clip.id, frame: seek.frame.clone(), ahead: None, ended: false });
-        Ok(Some(Shown { frame: seek.frame, time, exact: seek.exact, decoded: seek.decoded, cached: seek.cached, prepared: false }))
+        Ok(Got { playing, exact: true, decoded: 0, cached: false, prepared: false })
     }
-}
 
-/// A small black frame; the renderer scales it to the preview.
-fn black_frame(display_aspect: f64) -> VideoFrame {
-    let plane = |value: u8, size: u32| Plane { data: vec![value; (size * size) as usize], stride: size, width: size, height: size };
-    VideoFrame { planes: [plane(16, 16), plane(128, 8), plane(128, 8)], pts: 0.0, display_aspect, matrix: 0, full_range: false }
+    /// What was prepared for `clip` coming on screen at frame `index`.
+    fn take_prepared(&mut self, clip: &Clip, index: i64) -> Option<(Cut, Ready)> {
+        let i = self.wanted.iter().position(|c| c.index == index && c.clip == *clip)?;
+        let cut = self.wanted.swap_remove(i);
+        self.preparer.take(&cut).map(|ready| (cut, ready))
+    }
+
+    fn still_frame(&mut self, clip: &Clip, index: i64, on_screen: &[Clip]) -> Result<Got, Error> {
+        let got = |frame, cached: bool, prepared| Got {
+            playing: Playing { clip: clip.id, frame, ahead: None, ended: true },
+            exact: true,
+            decoded: u32::from(!cached),
+            cached,
+            prepared,
+        };
+        if let Some((_, frame)) = self.stills.get(&clip.media) {
+            return Ok(got(frame.clone(), true, false));
+        }
+        let path = self.path_of(clip.media)?;
+        let (frame, prepared) = match self.take_prepared(clip, index) {
+            Some((_, Ready::Still(frame))) => (frame, true),
+            _ => (Arc::new(decode::still(&path)?), false),
+        };
+        if self.stills.len() >= MAX_STILLS {
+            self.stills.retain(|id, _| on_screen.iter().any(|c| c.media == *id));
+        }
+        self.stills.insert(clip.media, (path, frame.clone()));
+        Ok(got(frame, false, prepared))
+    }
+
+    /// A clip coming on screen, or a seek into it: positions its media.
+    /// `None` when there is nothing to show.
+    fn start(
+        &mut self,
+        clip: &Clip,
+        index: i64,
+        playback: bool,
+        on_screen: &[ClipId],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<Got>, Error> {
+        let got = |frame, exact, decoded, cached, prepared| Got {
+            playing: Playing { clip: clip.id, frame, ahead: None, ended: false },
+            exact,
+            decoded,
+            cached,
+            prepared,
+        };
+        // A cut that was prepared ahead: take over its decoder, in place of
+        // one already open that this clip would have used.
+        if playback && let Some((cut, Ready::Video(prepared))) = self.take_prepared(clip, index) {
+            let (frames, seek) = FrameSource::prepared(prepared);
+            self.sources.retain(|s| s.media != clip.media || (s.clip != clip.id && on_screen.contains(&s.clip)));
+            self.make_room(on_screen);
+            self.tick += 1;
+            self.sources.push(Source { media: clip.media, path: cut.path, clip: clip.id, used: self.tick, frames });
+            return Ok(Some(got(seek.frame, true, seek.decoded, false, true)));
+        }
+        let t = Time::from_frames(index, self.rate);
+        let source_time = (clip.source_in + (t - clip.start)).as_secs_f64();
+        let seek = self.source(clip, on_screen)?.seek_cancellable(source_time, cancelled)?;
+        Ok(seek.map(|s| got(s.frame, s.exact, s.decoded, s.cached, false)))
+    }
 }
 
 fn decode_path(paths: Option<&MediaPaths>, original: &Path) -> PathBuf {

@@ -3136,3 +3136,105 @@ table.sheet {
   right: 0;
   clip-path: polygon(0 0, 100% 0, 100% 100%);
 }
+
+/* The selected clip's picture: its outline and handles, over the preview */
+.placer .guide-frame {
+  position: relative;
+  /* Handles stay in reach when the picture goes past the frame. */
+  overflow: visible;
+}
+
+.place-picture {
+  position: absolute;
+  pointer-events: none;
+}
+
+.place-box {
+  position: absolute;
+  outline: 1.5px solid var(--accent);
+  cursor: move;
+  pointer-events: auto;
+  touch-action: none;
+}
+
+.place-corner,
+.place-turn {
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  background: var(--panel);
+  border: 1.5px solid var(--accent);
+}
+
+/* More to press than there is to see. */
+.place-corner::after,
+.place-turn::after {
+  content: "";
+  position: absolute;
+  inset: -6px;
+}
+
+.place-corner {
+  border-radius: 2px;
+}
+
+.place-corner.nw {
+  left: -5px;
+  top: -5px;
+  cursor: nwse-resize;
+}
+
+.place-corner.ne {
+  right: -5px;
+  top: -5px;
+  cursor: nesw-resize;
+}
+
+.place-corner.se {
+  right: -5px;
+  bottom: -5px;
+  cursor: nwse-resize;
+}
+
+.place-corner.sw {
+  left: -5px;
+  bottom: -5px;
+  cursor: nesw-resize;
+}
+
+.place-turn {
+  left: calc(50% - 5px);
+  top: 14px;
+  border-radius: 50%;
+  cursor: grab;
+}
+
+.sound-panel.picture-panel {
+  width: 330px;
+}
+
+.picture-panel .pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px 14px;
+}
+
+.picture-panel .pair label {
+  grid-template-columns: minmax(0, 1fr) 64px 16px;
+  gap: 6px;
+}
+
+.picture-panel .pair input[type="number"] {
+  width: 100%;
+}
+
+.picture-panel hr {
+  width: 100%;
+  margin: 2px 0;
+}
+
+.picture-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}

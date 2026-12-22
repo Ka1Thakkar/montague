@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use ffmpeg_next as ffmpeg;
 use montague_lib::preview::decode::{self, Media};
-use montague_lib::preview::timeline_video::{MediaPaths, TimelineVideo};
+use montague_lib::preview::timeline_video::{MediaPaths, Shown, TimelineVideo};
 use montague_lib::project::{Clip, ClipId, Op, Project, Time, TrackKind, edit};
 use montague_lib::proxy::{self, Proxies, ProxyError, Status};
 
@@ -175,15 +175,20 @@ fn the_timeline_shows_the_proxy_with_the_original_timing() {
         duration: Time::from_secs_f64(0.5),
         sound: false,
         level: Default::default(),
+        placement: Default::default(),
     };
     p.apply(Op::AddClip { track, clip }).unwrap();
     let project = Arc::new(p);
 
+    let at = |shown: &Shown| {
+        let frame = shown.picture.top().unwrap();
+        (frame.planes[0].width, frame.pts)
+    };
     let frames = |video: &mut TimelineVideo| -> Vec<(u32, f64)> {
         let first = video.seek(0.0, &|| false).unwrap().unwrap();
-        let mut out = vec![(first.frame.planes[0].width, first.frame.pts)];
+        let mut out = vec![at(&first)];
         while let Some(shown) = video.next(None).unwrap() {
-            out.push((shown.frame.planes[0].width, shown.frame.pts));
+            out.push(at(&shown));
         }
         out
     };
@@ -202,7 +207,7 @@ fn the_timeline_shows_the_proxy_with_the_original_timing() {
 
     // Turning proxies off reopens the original.
     let mut back = TimelineVideo::reusing(project, Some(with_proxy), None);
-    assert_eq!(back.seek(0.25, &|| false).unwrap().unwrap().frame.planes[0].width, 1280);
+    assert_eq!(at(&back.seek(0.25, &|| false).unwrap().unwrap()).0, 1280);
 }
 
 /// How the preview would show `path`'s first frame: its colour matrix (0 is

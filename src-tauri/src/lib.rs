@@ -88,6 +88,7 @@ pub fn run() {
             preview::preview_seek,
             preview::preview_set_loop,
             preview::preview_set_volume,
+            preview::preview_try_placement,
             workspace::project_snapshot,
             workspace::project_play,
             workspace::project_new,
