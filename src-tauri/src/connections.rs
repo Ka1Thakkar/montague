@@ -50,32 +50,6 @@ impl Cli {
         }
     }
 
-    /// Models to offer, as (id, name). Antigravity's come from the CLI
-    /// itself once a session has run (see [`Connection::models`]).
-    pub fn models(self) -> &'static [(&'static str, &'static str)] {
-        match self {
-            Cli::Claude => &[
-                (DEFAULT_MODEL, "Account default"),
-                ("claude-opus-5-5", "Opus 5.5"),
-                ("claude-sonnet-5-5", "Sonnet 5.5"),
-                ("claude-haiku-5-5", "Haiku 5.5"),
-                ("claude-fable-5-2", "Fable 5.2"),
-                ("claude-opus-5", "Opus 5"),
-                ("claude-sonnet-5", "Sonnet 5"),
-            ],
-            Cli::Codex => &[
-                (DEFAULT_MODEL, "Account default"),
-                ("gpt-6.2-sol", "GPT-6.2 Sol"),
-                ("gpt-6.2-astra", "GPT-6.2 Astra"),
-                ("gpt-6.1-sol", "GPT-6.1 Sol"),
-                ("gpt-6.1-terra", "GPT-6.1 Terra"),
-                ("gpt-6-sol", "GPT-6 Sol"),
-                ("gpt-6-luna", "GPT-6 Luna"),
-            ],
-            Cli::Antigravity => &[(DEFAULT_MODEL, "Account default")],
-        }
-    }
-
     /// How hard the model may think, where the CLI lets Montague say.
     pub fn efforts(self) -> &'static [&'static str] {
         match self {
@@ -100,7 +74,8 @@ pub struct Connection {
     pub model: String,
     #[serde(default)]
     pub effort: Option<String>,
-    /// Models the CLI reported itself, for CLIs that say.
+    /// Models beyond the account's default: ones the CLI reported, for
+    /// CLIs that say, and ones the user typed in by id.
     #[serde(default)]
     pub models: Vec<(String, String)>,
 }
@@ -117,7 +92,7 @@ impl Connection {
 
     /// Every model it can run, as (id, name).
     pub fn all_models(&self) -> Vec<(String, String)> {
-        let mut out: Vec<(String, String)> = self.cli.models().iter().map(|(id, name)| (id.to_string(), name.to_string())).collect();
+        let mut out = vec![(DEFAULT_MODEL.to_string(), "Account default".to_string())];
         for m in &self.models {
             if !out.iter().any(|(id, _)| *id == m.0) {
                 out.push(m.clone());
@@ -258,13 +233,33 @@ impl Connections {
         Ok(())
     }
 
+    /// Makes connection `id`, at `model` and `effort`, the one that answers.
+    pub fn choose(&self, id: &str, model: String, effort: Option<String>) -> Result<(), String> {
+        self.update(|s| {
+            let c = s.connections.iter_mut().find(|c| c.id == id).ok_or("that connection has been removed")?;
+            // A model typed in by id is kept, to offer again.
+            if !c.all_models().iter().any(|(m, _)| *m == model) {
+                c.models.push((model.clone(), model.clone()));
+            }
+            c.model = model;
+            c.effort = effort.filter(|e| c.cli.efforts().contains(&e.as_str()));
+            s.selected = Some(id.to_string());
+            Ok(())
+        })
+    }
+
     /// Remembers models a CLI reported for a connection.
     pub fn learn_models(&self, id: &str, models: Vec<(String, String)>) {
         let _ = self.update(|s| {
-            if let Some(c) = s.connections.iter_mut().find(|c| c.id == id)
-                && c.models != models
-            {
-                c.models = models;
+            if let Some(c) = s.connections.iter_mut().find(|c| c.id == id) {
+                let mut next = models;
+                // Ones typed in by id stay too.
+                for m in &c.models {
+                    if !next.iter().any(|n| n.0 == m.0) {
+                        next.push(m.clone());
+                    }
+                }
+                c.models = next;
             }
             Ok(())
         });
@@ -330,13 +325,7 @@ pub fn agent_connection_remove(app: AppHandle, connections: State<'_, Connection
 /// Makes a connection, at a model and effort, the one that answers.
 #[tauri::command]
 pub fn agent_choose(app: AppHandle, connections: State<'_, Connections>, id: String, model: String, effort: Option<String>) -> Result<(), String> {
-    connections.update(|s| {
-        let c = s.connections.iter_mut().find(|c| c.id == id).ok_or("that connection has been removed")?;
-        c.model = model;
-        c.effort = effort.filter(|e| c.cli.efforts().contains(&e.as_str()));
-        s.selected = Some(id.clone());
-        Ok(())
-    })?;
+    connections.choose(&id, model, effort)?;
     publish(&app);
     Ok(())
 }
@@ -407,6 +396,14 @@ mod tests {
         if let Some(home) = std::env::var_os("HOME") {
             assert_eq!(chosen.folder(), Some(Path::new(&home).join(".claude-work")));
         }
+        // A model typed in by id is offered again, and a CLI's report keeps it.
+        c.choose("work", "some-model".into(), Some("high".into())).unwrap();
+        let ids = |c: &Connections| c.selected().unwrap().all_models().into_iter().map(|m| m.0).collect::<Vec<_>>();
+        assert_eq!(ids(&c), ["default", "some-model"]);
+        assert_eq!(c.selected().unwrap().effort(), Some("high"));
+        c.learn_models("work", vec![("reported".into(), "Reported".into())]);
+        assert_eq!(ids(&c), ["default", "reported", "some-model"]);
+
         let agy = Connection { cli: Cli::Antigravity, effort: Some("high".into()), ..work };
         assert_eq!(agy.effort(), None, "Antigravity takes no effort over ACP");
     }

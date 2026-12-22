@@ -286,8 +286,8 @@ mod tests {
 
     #[test]
     fn claude_stream_json_becomes_events() {
-        let init = r#"{"type":"system","subtype":"init","session_id":"abc","model":"claude-opus-5-5","tools":["mcp__montague__get_timeline"]}"#;
-        assert_eq!(claude_events(init), vec![AgentEvent::Started { session: "abc".into(), model: Some("claude-opus-5-5".into()) }]);
+        let init = r#"{"type":"system","subtype":"init","session_id":"abc","model":"some-model","tools":["mcp__montague__get_timeline"]}"#;
+        assert_eq!(claude_events(init), vec![AgentEvent::Started { session: "abc".into(), model: Some("some-model".into()) }]);
 
         let assistant = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Looking."},{"type":"tool_use","id":"t1","name":"mcp__montague__find_silences","input":{"media":7}}]}}"#;
         assert_eq!(

@@ -2,6 +2,8 @@
 // popover with the accounts down its side (two subscriptions to one CLI sit
 // next to each other, told apart by their initials), a search across every
 // account's models, ⌘1–⌘9 for the first nine, and the effort underneath.
+// Accounts start with their own default model; any other is typed in by its
+// id once, then offered like the rest.
 
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -10,7 +12,7 @@ import { connectionName, effortName, modelName, type Listed, type Listing } from
 
 const MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
 
-type Row = { connection: Listed; model: string; name: string };
+type Row = { connection: Listed; model: string; name: string; typed?: boolean };
 
 /** The letter that tells two accounts of one CLI apart. */
 function initial(c: Listed): string {
@@ -80,6 +82,11 @@ export function AgentPicker({
           .map(([model, name]) => ({ connection, model, name })),
       )
     : (railed?.allModels ?? []).map(([model, name]) => ({ connection: railed!, model, name }));
+  // Any other model by its id, for the account on the rail.
+  const typed = query.trim();
+  if (typed && railed && !/\s/.test(typed) && !railed.allModels.some(([id]) => id === typed)) {
+    rows.push({ connection: railed, model: typed, name: `Use “${typed}”`, typed: true });
+  }
 
   const indexIn = (c: Listed | undefined) => Math.max(0, c?.allModels.findIndex(([id]) => id === c.model) ?? 0);
 
@@ -188,7 +195,7 @@ export function AgentPicker({
               aria-autocomplete="list"
               aria-activedescendant={rows[active] ? `${listId}-${active}` : undefined}
               aria-label="Search models"
-              placeholder="Search models…"
+              placeholder="Search, or type a model id…"
               value={query}
               onChange={(e) => {
                 setQuery(e.currentTarget.value);
@@ -215,7 +222,11 @@ export function AgentPicker({
                     {q && <Mark connection={row.connection} badge={shared(row.connection)} />}
                     <span className="picker-option-text">
                       <span>{row.name}</span>
-                      {q && usable.length > 1 && <small>{connectionName(row.connection)}</small>}
+                      {row.typed ? (
+                        <small>A model id for {connectionName(row.connection)}</small>
+                      ) : (
+                        q && usable.length > 1 && <small>{connectionName(row.connection)}</small>
+                      )}
                     </span>
                     {chosen && (
                       <svg className="i picker-check" viewBox="0 0 16 16" aria-hidden>
@@ -226,7 +237,7 @@ export function AgentPicker({
                   </div>
                 );
               })}
-              {!rows.length && <p className="picker-empty">No models match “{query.trim()}”.</p>}
+              {!rows.length && <p className="picker-empty">No models match “{typed}”.</p>}
             </div>
             {current && current.efforts.length > 0 && (
               <div className="picker-effort" role="radiogroup" aria-label={`Effort for ${model}`}>
