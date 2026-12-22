@@ -426,3 +426,65 @@ async fn claude_code_cuts_the_silences() {
     })
     .await;
 }
+
+#[tokio::test]
+#[ignore = "runs the real Codex: set MONTAGUE_E2E_AGENT=codex and pass --ignored"]
+async fn codex_cuts_the_silences() {
+    if std::env::var("MONTAGUE_E2E_AGENT").as_deref() != Ok("codex") {
+        eprintln!("skipping: set MONTAGUE_E2E_AGENT=codex to run Codex");
+        return;
+    }
+    assert!(ffmpeg_available(), "needs ffmpeg");
+    let cli = adapter::find_cli("codex").expect("Codex is installed");
+    let talk = make_talk("codex-talk", 3.0 * PERIOD, 320, 180);
+    cut_the_silences(&talk, |addr, token| {
+        let token = token.to_string();
+        async move {
+            let work = dir().join("codex-workdir");
+            std::fs::create_dir_all(&work).unwrap();
+            let url = format!("http://{addr}/mcp");
+            let events = tokio::task::spawn_blocking(move || {
+                let connection = Connection {
+                    id: "e2e".into(),
+                    cli: Cli::Codex,
+                    label: "Codex".into(),
+                    folder: None,
+                    model: DEFAULT_MODEL.into(),
+                    effort: Some("low".into()),
+                    models: Vec::new(),
+                };
+                let (mut command, input) = adapter::codex_command(&cli, &connection, "Cut the silences.", &url, None, &work);
+                let mut child = command.env(adapter::CODEX_TOKEN_VAR, &token).spawn().expect("start codex");
+                std::io::Write::write_all(&mut child.stdin.take().unwrap(), input.as_bytes()).unwrap();
+                let stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+                let mut events = Vec::new();
+                for line in stdout.lines() {
+                    let line = line.unwrap();
+                    let parsed = adapter::codex_events(&line);
+                    if parsed.is_empty() {
+                        eprintln!("(unread) {line}");
+                    }
+                    for event in parsed {
+                        eprintln!("{event:?}");
+                        events.push(event);
+                    }
+                }
+                let mut stderr = String::new();
+                std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
+                assert!(child.wait().unwrap().success(), "codex failed: {stderr}");
+                events
+            })
+            .await
+            .unwrap();
+            match events.last() {
+                Some(AgentEvent::Finished { error: None, .. }) => {}
+                other => panic!("the run didn't finish cleanly: {other:?}"),
+            }
+            assert!(matches!(events.first(), Some(AgentEvent::Started { .. })), "the session's id came first");
+            let used = |tool: &str| events.iter().any(|e| matches!(e, AgentEvent::ToolCall { tool: t, .. } if t == tool));
+            assert!(used("find_silences"), "the agent looked for silences");
+            Agent { silences: None }
+        }
+    })
+    .await;
+}
