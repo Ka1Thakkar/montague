@@ -124,10 +124,18 @@ fn blocks(src: &str) -> Vec<(usize, usize)> {
     let mut at = 0;
     for line in src.split_inclusive('\n') {
         let body = line.trim_end_matches(['\n', '\r']);
-        if body.trim().is_empty() {
+        let trimmed = body.trim();
+        if trimmed.is_empty() {
             if let Some(s) = start.take() {
                 out.push((s, end));
             }
+        } else if is_heading_line(trimmed) || is_rule(trimmed) {
+            // A heading or a rule is a block of its own, even with text on
+            // the lines right before or after it, as in Markdown.
+            if let Some(s) = start.take() {
+                out.push((s, end));
+            }
+            out.push((at, at + body.len()));
         } else {
             start.get_or_insert(at);
             end = at + body.len();
@@ -138,6 +146,12 @@ fn blocks(src: &str) -> Vec<(usize, usize)> {
         out.push((s, end));
     }
     out
+}
+
+/// `# Title`, `## Heading` and so on.
+fn is_heading_line(line: &str) -> bool {
+    let hashes = line.bytes().take_while(|&b| b == b'#').count();
+    (1..=6).contains(&hashes) && line[hashes..].starts_with(' ')
 }
 
 struct Parser<'a> {
@@ -382,6 +396,15 @@ _{end card with the link}_
         let headings: Vec<_> = s.sections.iter().map(|x| x.heading.as_ref().map(|h| h.text.as_str())).collect();
         assert_eq!(headings, [None, Some("The first version"), Some("Ending")]);
         assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+    }
+
+    #[test]
+    fn headings_and_rules_need_no_blank_lines_around_them() {
+        let s = parse("Opening line.\n## Middle\nMiddle line.\n---\nLast line.");
+        let headings: Vec<_> = s.sections.iter().map(|x| x.heading.as_ref().map(|h| h.text.as_str())).collect();
+        assert_eq!(headings, [None, Some("Middle"), None]);
+        assert_eq!(words(&s), ["Opening", "line.", "Middle", "line.", "Last", "line."]);
+        assert_eq!(s.sections.iter().map(|x| x.words.clone()).collect::<Vec<_>>(), [0..2, 2..4, 4..6]);
     }
 
     #[test]

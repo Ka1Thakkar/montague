@@ -283,3 +283,69 @@ async fn an_agent_reads_the_script() {
     assert_eq!(desk.session.lock().unwrap().project(), &before);
     server.stop();
 }
+
+#[tokio::test]
+async fn an_agent_lines_the_script_up_with_its_takes() {
+    if !ffmpeg_available() {
+        return;
+    }
+    decode::init().unwrap();
+    let path = footage();
+    let cache = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("montague-mcp-align-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache);
+    std::fs::create_dir_all(&cache).unwrap();
+    // Two goes at the first line (the first stumbles), one at the second,
+    // and nothing of the third.
+    let said = [
+        (0.0, "Hi,"), (0.3, "I'm"), (0.6, "uh"), (0.9, "Kavan."),
+        (2.0, "Hi,"), (2.3, "I'm"), (2.6, "Kavan."),
+        (3.5, "This"), (3.8, "is"), (4.1, "the"), (4.4, "app."),
+    ];
+    let words: Vec<Word> = said.iter().map(|&(t, w)| word(t, t + 0.25, &format!(" {w}"))).collect();
+    let transcript = Transcript {
+        language: "en".into(),
+        model: "cached".into(),
+        segments: vec![Segment { start: 0.0, end: 4.65, text: " Hi, I'm uh Kavan. Hi, I'm Kavan. This is the app.".into(), words }],
+    };
+    let key = montague_lib::index::cache_key(&path).unwrap();
+    std::fs::write(cache.join(format!("{key}.cached.json")), serde_json::to_vec(&Some(&transcript)).unwrap()).unwrap();
+    let transcripts = Transcripts::start(cache.clone(), |_| {});
+    transcripts.set_model(Some(("cached".into(), "/nowhere/model.bin".into())));
+
+    let desk = Arc::new(TestDesk { transcripts: Some(transcripts.clone()), ..TestDesk::default() });
+    let callers = Arc::new(Callers::default());
+    callers.allow("secret", "Claude Code");
+    let server = mcp::serve(desk.clone(), callers, 0).await.unwrap();
+    let addr = server.addr;
+
+    assert!(call(addr, "secret", "align_script", json!({})).await.unwrap_err().contains("no scripts"));
+    let source = "Hi, I'm Kavan. _{wave}_ This is the app.\n\nAnd this was never recorded.";
+    desk.session.lock().unwrap().add_script("Launch", source).unwrap();
+    assert!(call(addr, "secret", "align_script", json!({})).await.unwrap_err().contains("footage"));
+    desk.session.lock().unwrap().import(&[decode::probe(&path).unwrap()]).unwrap();
+    transcripts.request(&path);
+    assert_eq!(transcripts.wait(&path, std::time::Duration::from_secs(10)), Some(Status::Ready));
+    let before = desk.session.lock().unwrap().project().clone();
+
+    let aligned = call(addr, "secret", "align_script", json!({})).await.unwrap();
+    let sentences = aligned["sentences"].as_array().unwrap();
+    assert_eq!(sentences.len(), 3, "{aligned}");
+    let first = &sentences[0];
+    assert_eq!(first["text"], "Hi, I'm Kavan.");
+    assert_eq!(first["cuesAfter"], json!([1]));
+    let takes = first["takes"].as_array().unwrap();
+    assert_eq!(takes.len(), 2, "{first}");
+    assert_eq!(takes[0]["start"], 0.0);
+    assert!(takes[0]["flags"].as_array().unwrap().iter().any(|f| f == "adds: uh"), "{}", takes[0]);
+    assert_eq!(takes[1]["start"], 2.0);
+    // The clean second go is the one to use.
+    assert_eq!(first["best"], takes[1]["take"]);
+    assert_eq!(sentences[1]["takes"][0]["end"], 4.65);
+    assert_eq!(aligned["unsaid"], json!([2]));
+    assert_eq!(aligned["notTranscribed"], json!([]));
+    assert_eq!(desk.session.lock().unwrap().project(), &before, "lining up changes nothing");
+
+    server.stop();
+    transcripts.stop();
+    let _ = std::fs::remove_dir_all(&cache);
+}

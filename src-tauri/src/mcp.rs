@@ -259,6 +259,14 @@ pub struct ReadScript {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct AlignScript {
+    /// The script's id, from list_scripts. Default the first script.
+    script: Option<u64>,
+    /// Only these media files. Default every one with sound.
+    media: Option<Vec<u64>>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct GetTranscript {
     /// The media file's id, from get_timeline.
     media: u64,
@@ -377,6 +385,11 @@ fn open_changeset(session: &Session, caller: &Caller) -> Option<u64> {
 
 /// A script as an agent reads it: what's spoken in each section, and where
 /// each cue and note sits among the spoken words.
+/// A take's id for tools: its media and media-time start, as "m3@12.400".
+fn take_id(media: u64, start: f64) -> String {
+    format!("m{media}@{start:.3}")
+}
+
 fn describe_script(doc: &crate::project::ScriptDoc, with_words: bool) -> serde_json::Value {
     let script = crate::script::parse(&doc.source);
     let spoken = |range: std::ops::Range<usize>| script.words[range].iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
@@ -730,6 +743,80 @@ impl Tools {
             Changed::Nothing
         });
         result.expect("with_session runs its closure")
+    }
+
+    #[tool(description = "Line a script up with the footage: for each sentence of the script, every take of it in the transcripts (retakes included), in the order they were said. Each take has an id (use it to choose takes), its media and media-time start and end, coverage (share of the sentence's words said), quality 0 to 1, and flags such as words left out, restarts, added words and long pauses. `best` is the suggested take: the highest quality, the later one when two are close, since later takes are usually the keeper. Check the flagged ones with get_frames or get_transcript before trusting them. Reading only.")]
+    fn align_script(&self, Parameters(p): Parameters<AlignScript>) -> Result<CallToolResult, ErrorData> {
+        let mut doc = None;
+        let mut media: Vec<(u64, std::path::PathBuf)> = Vec::new();
+        self.desk.with_session(&mut |session| {
+            let project = session.project();
+            doc = match p.script {
+                Some(id) => project.scripts.iter().find(|d| d.id.0 == id),
+                None => project.scripts.first(),
+            }
+            .cloned();
+            media = project
+                .media
+                .values()
+                .filter(|m| m.has_audio && p.media.as_ref().is_none_or(|ids| ids.contains(&m.id.0)))
+                .map(|m| (m.id.0, m.path.clone()))
+                .collect();
+            Changed::Nothing
+        });
+        let Some(doc) = doc else {
+            return refuse(match p.script {
+                Some(id) => format!("no script {id}; list_scripts lists them"),
+                None => "this project has no scripts yet".into(),
+            });
+        };
+        if media.is_empty() {
+            return refuse("there's no footage with sound to line the script up with; import some first");
+        }
+        let mut heard = Vec::new();
+        let mut pending = Vec::new();
+        for (id, path) in &media {
+            match self.transcript(path) {
+                Ok(t) => heard.push((*id, t.words().cloned().collect::<Vec<_>>())),
+                Err(why) => pending.push(json!({ "media": id, "why": why })),
+            }
+        }
+        let script = crate::script::parse(&doc.source);
+        let words: Vec<String> = script.words.iter().map(|w| w.text.clone()).collect();
+        let sentences = crate::align::sentences(&script.words);
+        let lists: Vec<(u64, &[crate::index::transcript::Word])> = heard.iter().map(|(id, w)| (*id, w.as_slice())).collect();
+        let takes = crate::align::align(&words, &sentences, &lists);
+        let round = |x: f64| (x * 1000.0).round() / 1000.0;
+        let out: Vec<_> = sentences
+            .iter()
+            .zip(&takes)
+            .enumerate()
+            .map(|(i, (range, takes))| {
+                let text = script.words[range.clone()].iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+                let cues: Vec<usize> =
+                    script.cues.iter().filter(|c| c.after_word.is_some_and(|w| range.contains(&w))).map(|c| c.number).collect();
+                let best = crate::align::best(takes).map(|t| take_id(t.media, t.start));
+                json!({
+                    "index": i,
+                    "text": text,
+                    "words": [range.start, range.end],
+                    "section": script.words[range.start].section,
+                    "cuesAfter": cues,
+                    "takes": takes.iter().map(|t| json!({
+                        "take": take_id(t.media, t.start),
+                        "media": t.media,
+                        "start": round(t.start),
+                        "end": round(t.end),
+                        "coverage": round(t.coverage),
+                        "quality": (t.quality * 100.0).round() / 100.0,
+                        "flags": t.flags,
+                    })).collect::<Vec<_>>(),
+                    "best": best,
+                })
+            })
+            .collect();
+        let unsaid: Vec<usize> = takes.iter().enumerate().filter(|(_, t)| t.is_empty()).map(|(i, _)| i).collect();
+        ok(json!({ "script": doc.id.0, "sentences": out, "unsaid": unsaid, "notTranscribed": pending }))
     }
 
     #[tool(description = "What is said in a media file: sentences (and optionally each word) with their times in the media's own seconds. Transcribed in the background; if it isn't ready yet this says so.")]
