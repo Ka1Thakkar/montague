@@ -106,6 +106,7 @@ pub fn run() {
             workspace::project_undo,
             workspace::project_redo,
             workspace::project_export,
+            workspace::export_formats,
             workspace::export_cancel,
             clip_art::clip_waveform,
             clip_art::clip_picture,

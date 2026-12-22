@@ -1509,3 +1509,26 @@ fn footage_goes_under_what_is_laid_over_it() {
     assert_eq!(track(s.project(), TrackKind::Video, 0).clips.len(), 1);
     assert_eq!(plays(&s, TrackKind::Video, 1).iter().map(|p| (p.0, p.1)).collect::<Vec<_>>(), [(0.0, 10.0), (10.0, 14.0), (14.0, 16.0)]);
 }
+
+#[test]
+fn the_project_keeps_the_size_and_rate_the_user_picks() {
+    let mut s = Session::default();
+    let rate = Rate { num: 60, den: 1 };
+    s.edit(&Edit::SetFormat { width: 1080, height: 1920, rate }).unwrap();
+    // The first video would set them otherwise.
+    s.import(&[video("talk", 10.0)]).unwrap();
+    let now = &s.project().settings;
+    assert_eq!((now.width, now.height, now.rate), (1080, 1920, rate));
+    let tracks = s.project().tracks.clone();
+    s.edit(&Edit::SetFormat { width: 1920, height: 1080, rate: Rate { num: 24000, den: 1001 } }).unwrap();
+    assert_eq!(s.project().tracks, tracks, "clips keep their times");
+    for (width, height, rate) in [(0, 1080, rate), (1921, 1080, rate), (1920, 9000, rate), (1920, 1080, Rate { num: 7, den: 0 }), (1920, 1080, Rate { num: 1000, den: 1 })] {
+        assert!(s.edit(&Edit::SetFormat { width, height, rate }).is_err());
+    }
+    s.undo().unwrap();
+    s.undo().unwrap();
+    s.undo().unwrap();
+    assert!(!s.project().settings.chosen);
+    s.import(&[video("talk", 10.0)]).unwrap();
+    assert_eq!(s.project().settings.width, 1280);
+}

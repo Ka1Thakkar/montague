@@ -335,7 +335,14 @@ pub async fn project_save(
     Ok(save.dir)
 }
 
-/// Renders the project as it is now to an MP4 at `path`, in the background.
+/// The kinds of file that can be exported here.
+#[tauri::command]
+pub fn export_formats() -> Vec<export::Format> {
+    export::Format::available()
+}
+
+/// Renders the project as it is now to `path`, in the background. Without
+/// `replace`, a file already there is left alone.
 /// Progress arrives as `export://progress`, then one of `export://done`,
 /// `export://cancelled` or `export://failed`. Editing carries on meanwhile;
 /// the export keeps the state it started from.
@@ -345,7 +352,12 @@ pub fn project_export(
     workspace: State<'_, Workspace>,
     exports: State<'_, Exports>,
     path: PathBuf,
+    options: export::Options,
+    replace: bool,
 ) -> Result<(), String> {
+    if !replace && path.exists() {
+        return Err(format!("{} already exists; pick another name", path.display()));
+    }
     let mut running = exports.lock();
     if running.is_some() {
         return Err("an export is already running".into());
@@ -357,7 +369,7 @@ pub fn project_export(
     let spawned = std::thread::Builder::new().name("montague-export".into()).spawn(move || {
         let app = thread_app;
         let mut reported = Instant::now() - Duration::from_secs(1);
-        let result = export::export(project, &path, &mut |fraction| {
+        let result = export::export(project, &path, &options, &mut |fraction| {
             if reported.elapsed() >= Duration::from_millis(100) {
                 reported = Instant::now();
                 let _ = app.emit("export://progress", ExportProgress { fraction });
@@ -462,6 +474,8 @@ pub fn menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         .item(&item("import_on_top", "Add on Top at Playhead…", Some("CmdOrCtrl+Shift+I"))?)
         .item(&item("add_title", "Add Title at Playhead", Some("CmdOrCtrl+T"))?)
         .item(&item("export", "Export…", Some("CmdOrCtrl+E"))?)
+        .separator()
+        .item(&item("project_settings", "Project Settings…", None)?)
         .separator()
         .close_window();
     #[cfg(not(target_os = "macos"))]

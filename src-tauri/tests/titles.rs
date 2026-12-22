@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use montague_lib::export::export;
+use montague_lib::export::{Options, export};
 use montague_lib::index::stills;
 use montague_lib::preview::VideoFrame;
 use montague_lib::preview::decode::Media;
@@ -153,7 +153,7 @@ fn titles_are_exported_and_shown_to_agents() {
     let session = with_title(TitleStyle::Card, change);
     let project = Arc::new(session.project().clone());
     let out: PathBuf = std::env::temp_dir().join(format!("montague-titles-{}.mp4", std::process::id()));
-    let done = export(project.clone(), &out, &mut |_| true).unwrap();
+    let done = export(project.clone(), &out, &Options::default(), &mut |_| true).unwrap();
     assert_eq!(done.frames, 12);
     let (mut media, _) = Media::open(&out).unwrap();
     let frame = media.next_frame().unwrap().expect("a frame").frame;

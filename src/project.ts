@@ -4,7 +4,7 @@
 export const FLICKS_PER_SECOND = 705_600_000;
 
 export type Rate = { num: number; den: number };
-export type Settings = { width: number; height: number; rate: Rate; sampleRate: number };
+export type Settings = { width: number; height: number; rate: Rate; sampleRate: number; chosen: boolean };
 export type Media = {
   id: number;
   path: string;
@@ -169,6 +169,7 @@ export type Edit =
   /// The whole file, after the last clip or at `at`. See session.rs.
   | { kind: "placeMedia"; media: number; at?: number; track?: number; insert?: boolean }
   | { kind: "removeMedia"; media: number[] }
+  | { kind: "setFormat"; width: number; height: number; rate: Rate }
   /// Times normal speed; what is left out stays as it is.
   | { kind: "setSpeed"; clips: number[]; speed?: number; reverse?: boolean; ripple: boolean }
   | { kind: "freeze"; at: number; clip: number | null }
@@ -287,4 +288,12 @@ export function filled(project: Project, marker: Marker): boolean {
       return covered >= end;
     })
   );
+}
+
+export function formatTime(t: number, fps: number) {
+  const total = Math.max(0, t);
+  const m = Math.floor(total / 60);
+  const s = Math.floor(total % 60);
+  const f = Math.floor((total % 1) * fps + 1e-6);
+  return `${m}:${String(s).padStart(2, "0")}:${String(f).padStart(2, "0")}`;
 }

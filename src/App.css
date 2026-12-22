@@ -283,9 +283,18 @@ svg.i {
   text-overflow: ellipsis;
 }
 
-.proj small {
+.proj .format {
+  align-self: flex-start;
+  height: auto;
+  padding: 0;
+  border: none;
+  background: none;
   color: var(--text-faint);
   font-size: 10.5px;
+}
+
+.proj .format:hover {
+  color: var(--text);
 }
 
 .pages {
@@ -3501,4 +3510,113 @@ table.sheet {
 
 .tl-drop.audio {
   background: color-mix(in srgb, var(--audio) 80%, transparent);
+}
+
+/* Small dialogs: project settings and export. */
+.dialog {
+  width: min(460px, calc(100vw - 48px));
+  max-height: calc(100vh - 48px);
+  overflow: auto;
+  padding: 16px 20px;
+  background: var(--panel);
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  box-shadow: 0 20px 60px #0009;
+  animation: pop 0.16s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.dialog:focus {
+  outline: none;
+}
+
+.dialog h2 {
+  margin: 0 0 8px;
+  font-size: 15px;
+}
+
+.dialog .help {
+  color: var(--text-faint);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.dialog p.help {
+  margin: 10px 0 0;
+}
+
+.dialog select {
+  max-width: 230px;
+}
+
+.dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.segments {
+  display: flex;
+}
+
+.segments button {
+  border-radius: 0;
+  margin-left: -1px;
+}
+
+.segments button:first-child {
+  margin-left: 0;
+  border-radius: 4px 0 0 4px;
+}
+
+.segments button:last-child {
+  border-radius: 0 4px 4px 0;
+}
+
+.segments button[aria-pressed="true"],
+.shapes button[aria-pressed="true"] {
+  position: relative;
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 22%, var(--panel));
+}
+
+.shapes {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.shapes button {
+  display: grid;
+  grid-template-rows: 30px auto auto;
+  justify-items: center;
+  align-items: center;
+  gap: 2px;
+  height: auto;
+  padding: 8px 2px 6px;
+  font-size: 11px;
+}
+
+.shapes i {
+  border: 1.5px solid currentColor;
+  border-radius: 2px;
+}
+
+.shapes small {
+  color: var(--text-faint);
+}
+
+.size {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.size input {
+  width: 72px;
+}
+
+.size input[aria-invalid="true"] {
+  border-color: var(--warn);
 }

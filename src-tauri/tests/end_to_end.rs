@@ -27,7 +27,7 @@ use std::time::Instant;
 use common::{TestDesk, call, ffmpeg_available};
 use montague_lib::adapter::{self, AgentEvent};
 use montague_lib::connections::{Cli, Connection, DEFAULT_MODEL};
-use montague_lib::export::export;
+use montague_lib::export::{Options, export};
 use montague_lib::index::loudness;
 use montague_lib::mcp::{self, Callers};
 use montague_lib::preview::VideoFrame;
@@ -199,7 +199,7 @@ where
 
     let out = dir().join(format!("{}-cut.mp4", stem(talk)));
     let started = Instant::now();
-    let exported = export(Arc::new(reopened), &out, &mut |_| true).unwrap();
+    let exported = export(Arc::new(reopened), &out, &Options::default(), &mut |_| true).unwrap();
     eprintln!("exported {} frames with {} in {:.1} s", exported.frames, exported.encoder, started.elapsed().as_secs_f64());
     assert_eq!((exported.width, exported.height), (talk.width, talk.height));
 

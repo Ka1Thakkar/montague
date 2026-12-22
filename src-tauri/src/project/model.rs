@@ -165,11 +165,14 @@ pub struct Settings {
     pub height: u32,
     pub rate: Rate,
     pub sample_rate: u32,
+    /// The user picked the size and rate, so the first video doesn't.
+    #[serde(default)]
+    pub chosen: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { width: 1920, height: 1080, rate: Rate { num: 30, den: 1 }, sample_rate: 48_000 }
+        Self { width: 1920, height: 1080, rate: Rate { num: 30, den: 1 }, sample_rate: 48_000, chosen: false }
     }
 }
 

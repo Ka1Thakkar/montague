@@ -272,7 +272,8 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
   keys.current = { zoomAround, fit };
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement && e.target.type === "text") return;
+      // Not while typing, or from a dialog over the page.
+      if (e.target instanceof Element && e.target.closest("input:not([type=range]), textarea, select, [contenteditable=true], .scrim")) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key === "=" || e.key === "+") keys.current.zoomAround(1.5);
       else if (e.key === "-") keys.current.zoomAround(1 / 1.5);

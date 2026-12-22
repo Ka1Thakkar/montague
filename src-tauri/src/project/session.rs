@@ -178,6 +178,9 @@ pub enum Edit {
     /// replace what is there, or with `insert`, everything from there on
     /// moves along to make room.
     Paste { clips: Vec<Copied>, at: f64, insert: bool },
+    /// Sets the size of the project's picture and its frame rate. Clips keep
+    /// their times, and their places as parts of the frame.
+    SetFormat { width: u32, height: u32, rate: Rate },
     /// Adds an empty track: video above the others, audio below.
     AddTrack { track: TrackKind },
     /// Removes a track and what is on it.
@@ -696,10 +699,11 @@ impl Session {
             return Ok(());
         }
         let mut draft = Draft::new(&self.project);
-        // The first video sets the format, until something depends on it.
+        // The first video sets the format, until something depends on it or
+        // the user does.
         let empty = draft.project.tracks.iter().all(|t| t.clips.is_empty())
             && !(matches!(into, Destination::Project) && draft.project.media.values().any(|m| m.has_video && !m.still));
-        if empty && let Some(first) = files.iter().find(|f| f.has_video && !f.still) {
+        if empty && !self.project.settings.chosen && let Some(first) = files.iter().find(|f| f.has_video && !f.still) {
             let settings = Settings {
                 width: first.width.max(1),
                 height: first.height.max(1),
@@ -962,6 +966,7 @@ pub(super) fn edit_ops(project: &Project, edit: &Edit) -> Result<(&'static str, 
         Edit::SetSpeed { clips, speed, reverse, ripple } => ("Speed", set_speed(project, clips, *speed, *reverse, *ripple)?),
         Edit::Freeze { at, length, clip } => ("Freeze Frame", freeze(project, *at, *length, *clip)?),
         Edit::Paste { clips, at, insert } => (if *insert { "Insert" } else { "Paste" }, paste(project, clips, *at, *insert)?),
+        Edit::SetFormat { width, height, rate } => ("Project Settings", set_format(project, *width, *height, *rate)?),
         Edit::AddTrack { track } => {
             let index = if *track == TrackKind::Video { 0 } else { project.tracks.len() };
             ("Add Track", vec![edit::add_track(project, *track, next_track_name(project, *track), index)])
@@ -977,6 +982,18 @@ pub(super) fn edit_ops(project: &Project, edit: &Edit) -> Result<(&'static str, 
         }
     };
     Ok((label, respect_locks(project, ops)?))
+}
+
+fn set_format(project: &Project, width: u32, height: u32, rate: Rate) -> Result<Vec<Op>, SessionError> {
+    if [width, height].iter().any(|v| !(16..=8192).contains(v) || v % 2 != 0) {
+        return Err(SessionError::Nothing("the width and height must be even numbers from 16 to 8192"));
+    }
+    // Rates are at most thousands over 1001, such as 60000/1001.
+    if !rate.is_exact() || rate.num > 240_000 || rate.den > 1001 || !(1.0..=240.0).contains(&rate.fps()) {
+        return Err(SessionError::Nothing("that frame rate isn't supported"));
+    }
+    let settings = Settings { width, height, rate, chosen: true, ..project.settings.clone() };
+    Ok(if settings == project.settings { Vec::new() } else { vec![Op::SetSettings { settings }] })
 }
 
 fn set_level(project: &Project, clips: &[ClipId], gain: Option<f64>, fade_in: Option<f64>, fade_out: Option<f64>) -> Result<Vec<Op>, SessionError> {

@@ -5,7 +5,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ask, open, save } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
-import { duration as projectDuration, FLICKS_PER_SECOND, fps as rateFps, baseName, projectName, secs, Snapshot, type Copied, type Edit, type Media, type Project, type ScriptDoc, type TitleStyle } from "./project";
+import { duration as projectDuration, formatTime, FLICKS_PER_SECOND, fps as rateFps, baseName, projectName, secs, Snapshot, type Copied, type Edit, type Media, type Project, type ScriptDoc, type TitleStyle } from "./project";
 import { Timeline, type Drop } from "./Timeline";
 import { ReviewBar } from "./ReviewBar";
 import { SHOW_PROPOSAL, sameMoment, useReview, type Focus } from "./review";
@@ -23,6 +23,9 @@ import { PictureMenu } from "./PictureMenu";
 import { Placer } from "./Placer";
 import { TitleMenu } from "./TitleMenu";
 import { refreshPictures, retryMedia } from "./clipMedia";
+import { ExportDialog } from "./ExportDialog";
+import { EXPORT_FORMATS, type ExportOptions } from "./exports";
+import { ProjectSettings } from "./ProjectSettings";
 import { MediaBin } from "./MediaBin";
 import { SpeedMenu } from "./SpeedMenu";
 import { TransitionMenu, type ClipEdge } from "./TransitionMenu";
@@ -84,14 +87,6 @@ function loadAudioPrefs(): AudioPrefs {
     // Storage unavailable or corrupt: fall back to defaults.
   }
   return { volume: 1, muted: false };
-}
-
-function formatTime(t: number, fps: number) {
-  const total = Math.max(0, t);
-  const m = Math.floor(total / 60);
-  const s = Math.floor(total % 60);
-  const f = Math.floor((total % 1) * fps + 1e-6);
-  return `${m}:${String(s).padStart(2, "0")}:${String(f).padStart(2, "0")}`;
 }
 
 /// A typed timecode as timeline seconds. Accepts the displayed form
@@ -165,6 +160,8 @@ function App() {
   const [binShown, setBinShown] = useBin();
   /// The open Settings section, or null when Settings is closed.
   const [settings, setSettings] = useState<Section | null>(null);
+  /// A dialog over the page.
+  const [dialog, setDialog] = useState<"export" | "project" | null>(null);
   const [docks, setDocks] = useState<Docks>(loadDocks);
   /// The agent panel is in a window of its own.
   const [agentDetached, setAgentDetached] = useState(false);
@@ -447,6 +444,13 @@ function App() {
     if (paths && paths.length) await importPaths(paths, at);
   };
 
+  /// Changes the project's settings, bringing back the timeline as it is if
+  /// a proposed one is shown.
+  const setFormat = (change: Edit) => {
+    showCurrent();
+    invoke("project_edit", { edit: change }).catch(fail);
+  };
+
   /// Puts one of the project's files on the timeline.
   const placeMedia = (media: number, how: "end" | "insert" | "over") => {
     // The playhead may be on the timeline as proposed.
@@ -527,17 +531,21 @@ function App() {
     if (typeof path === "string") await invoke("media_relink", { media: media.id, path }).catch(fail);
   };
 
-  const exportVideo = useCallback(async () => {
+  const exportVideo = useCallback(async (options: ExportOptions) => {
     if (!latest.current.hasClips || latest.current.exporting !== null) return;
+    const { name, extension } = EXPORT_FORMATS[options.format];
     const path = await save({
       title: "Export",
-      defaultPath: `${latest.current.name}.mp4`,
-      filters: [{ name: "MP4 video", extensions: ["mp4"] }],
+      defaultPath: `${latest.current.name}.${extension}`,
+      filters: [{ name, extensions: [extension] }],
     });
     if (!path) return;
+    setDialog(null);
     setExported(null);
     setExporting(0);
-    await invoke("project_export", { path: /\.mp4$/i.test(path) ? path : `${path}.mp4` }).catch((e) => {
+    // The save dialog asked about replacing the name it gave, not another.
+    const named = path.toLowerCase().endsWith(`.${extension}`);
+    await invoke("project_export", { path: named ? path : `${path}.${extension}`, options, replace: named }).catch((e) => {
       setExporting(null);
       fail(e);
     });
@@ -681,7 +689,8 @@ function App() {
     import: importMedia,
     import_on_top: importOnTop,
     add_title: () => addTitle(),
-    export: exportVideo,
+    export: () => latest.current.hasClips && latest.current.exporting === null && setDialog("export"),
+    project_settings: () => setDialog("project"),
     undo,
     redo,
     split,
@@ -705,8 +714,8 @@ function App() {
     settings: () => setSettings((s) => s ?? "Appearance"),
     toggle_safe_areas: () => setSafeAreas(!latest.current.safeAreas),
   };
-  const latest = useRef({ snapshot, selection, position, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, typedTime, page, useProxies, safeAreas, settings, proposedShown, reviewKey, playable, shownDuration });
-  latest.current = { snapshot, selection, position, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, typedTime, page, useProxies, safeAreas, settings, proposedShown, reviewKey, playable, shownDuration };
+  const latest = useRef({ snapshot, selection, position, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, typedTime, page, useProxies, safeAreas, settings, dialog, proposedShown, reviewKey, playable, shownDuration });
+  latest.current = { snapshot, selection, position, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, typedTime, page, useProxies, safeAreas, settings, dialog, proposedShown, reviewKey, playable, shownDuration };
 
   useEffect(() => {
     const changes = listen<Snapshot>("project://changed", (e) => applySnapshot(e.payload));
@@ -737,6 +746,7 @@ function App() {
       listen<string>("menu", (e) => {
         if (latest.current.page === "script" && TIMELINE_ACTIONS.has(e.payload)) return;
         // Settings sits over the page; edits wait until it's closed.
+        if (latest.current.dialog) return;
         if (latest.current.settings && e.payload !== "settings" && e.payload !== "toggle_proxies") return;
         latest.current.actions[e.payload]?.();
       }),
@@ -794,7 +804,7 @@ function App() {
     const onKey = (e: KeyboardEvent) => {
       const { position, togglePlay, shuttle, seekTo, toggleMute, actions, fps, shownDuration } = latest.current;
       // Keys typed into the script, a field or anything editable are text.
-      if (latest.current.page === "script" || latest.current.settings) return;
+      if (latest.current.page === "script" || latest.current.settings || latest.current.dialog) return;
       const target = e.target instanceof HTMLElement ? e.target : null;
       if (target?.closest(TEXT)) return;
       // A slider has the arrow keys, and an open panel the rest.
@@ -869,9 +879,9 @@ function App() {
     window.addEventListener("keydown", onKey);
     // Picked from the Edit menu, they come as these instead.
     const onClipboard = (e: ClipboardEvent) => {
-      const { page, settings, actions } = latest.current;
+      const { page, settings, dialog, actions } = latest.current;
       const target = e.target instanceof HTMLElement ? e.target : null;
-      if (page === "script" || settings || target?.closest(TEXT)) return;
+      if (page === "script" || settings || dialog || target?.closest(TEXT)) return;
       if (e.type === "copy" && window.getSelection()?.isCollapsed === false) return;
       e.preventDefault();
       actions[e.type]();
@@ -990,7 +1000,9 @@ function App() {
             {name}
             {snapshot?.dirty && <span className="faint" title="Unsaved changes"> • edited</span>}
           </span>
-          <small>{resolution ?? "No media yet"}</small>
+          <button className="format" onClick={() => setDialog("project")} title="Project settings: size and frame rate">
+            {resolution ?? "No media yet"}
+          </button>
         </div>
         <nav className="pages" role="tablist" aria-label="Pages">
           {(["script", "edit"] as const).map((p) => (
@@ -1349,7 +1361,7 @@ function App() {
         )}
         {exported && (
           <span className="job">
-            <span className="dot ok" /> Exported {exported.width}×{exported.height} to {exported.path.split(/[\\/]/).pop()}
+            <span className="dot ok" /> Exported {exported.width > 0 && `${exported.width}×${exported.height} `}to {exported.path.split(/[\\/]/).pop()}
             <button onClick={() => revealItemInDir(exported.path).catch(fail)}>{finder}</button>
             <button className="ghost" onClick={() => setExported(null)} aria-label="Dismiss">
               ×
@@ -1380,6 +1392,10 @@ function App() {
         <div className={`carried${carried.drop ? "" : " nowhere"}`} style={{ left: carried.x, top: carried.y }}>
           {baseName(carried.media.path)}
         </div>
+      )}
+      {dialog === "project" && project && <ProjectSettings project={project} onEdit={setFormat} onClose={() => setDialog(null)} />}
+      {dialog === "export" && project && (
+        <ExportDialog settings={project.settings} fps={fps} duration={duration} marks={marks} onExport={exportVideo} onClose={() => setDialog(null)} />
       )}
       {settings && (
         <Settings
