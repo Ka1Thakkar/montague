@@ -16,6 +16,9 @@ import { SPEEDS, useBin, useProxiesPref, useSafeAreas, useSpeed } from "./prefs"
 import { nextShuttleRate } from "./shuttle";
 import { Guides, GuidesMenu } from "./Guides";
 import { useView } from "./view";
+import { moveTo, position, setEnd, setPosition, usePlayback, type Position } from "./playback";
+import { PANELS, Splitter, useLayout } from "./Splitter";
+import { Timecode } from "./Timecode";
 import { Meters } from "./Meters";
 import { Menu } from "./Menu";
 import { SoundMenu } from "./SoundMenu";
@@ -33,12 +36,8 @@ import { shapeOf, sizeIn, usePlacing, useTitleSize } from "./placement";
 import { ScriptPage } from "./ScriptPage";
 import { editorUndo } from "./ScriptEditor";
 import { Icon } from "./Icon";
-import appIcon from "../src-tauri/icons/icon.svg";
 import "./App.css";
 
-/// Where playback is. `rate` is its speed: 1 normally, 2 for twice as
-/// fast, negative backwards (J/K/L).
-type Position = { time: number; playing: boolean; rate: number };
 type Exported = { path: string; frames: number; width: number; height: number; encoder: string };
 const MEDIA_EXTENSIONS = [
   "mp4", "mov", "m4v", "mkv", "webm", "avi", "mxf",
@@ -61,8 +60,7 @@ type Page = "script" | "edit";
 const TIMELINE_ACTIONS = new Set(["import_on_top", "add_title", "split", "delete", "ripple_delete", "detach_sound", "freeze", "paste_insert", "duplicate", "mark_in", "mark_out", "clear_marks", "go_in", "go_out", "toggle_loop", "toggle_safe_areas"]);
 
 const DOCKS_KEY = "montague.docks";
-/// Whether the agent dock is open, for each page. Folded, it's a rail that
-/// still shows when the agent has something for you.
+/// Whether the agent panel is open, for each page.
 type Docks = Record<Page, boolean>;
 
 function loadDocks(): Docks {
@@ -87,20 +85,6 @@ function loadAudioPrefs(): AudioPrefs {
     // Storage unavailable or corrupt: fall back to defaults.
   }
   return { volume: 1, muted: false };
-}
-
-/// A typed timecode as timeline seconds. Accepts the displayed form
-/// (`m:ss:ff`, or `h:mm:ss:ff`, `ss:ff`), plain seconds (`12.5`), and
-/// seconds relative to `now` (`+2`, `-0.5`). `null` if it doesn't parse.
-function parseTimecode(text: string, fps: number, now: number): number | null {
-  const t = text.trim();
-  if (/^[+-]\d+(\.\d+)?$/.test(t)) return now + Number(t);
-  if (/^\d+(\.\d+)?$/.test(t)) return Number(t);
-  if (!/^\d+(:\d+){1,3}$/.test(t)) return null;
-  const parts = t.split(":").map(Number).reverse();
-  const [frames, seconds = 0, minutes = 0, hours = 0] = parts;
-  if (frames >= Math.ceil(fps) || (parts.length > 2 && seconds >= 60) || (parts.length > 3 && minutes >= 60)) return null;
-  return hours * 3600 + minutes * 60 + seconds + frames / fps;
 }
 
 type RecoverySlot = { id: string; origin: string | null; written: number };
@@ -141,7 +125,8 @@ function App() {
   const holeRef = useRef<HTMLDivElement>(null);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [selection, setSelection] = useState<Set<number>>(new Set());
-  const [position, setPosition] = useState<Position>({ time: 0, playing: false, rate: 1 });
+  const playing = usePlayback((p) => p.playing);
+  const rate = usePlayback((p) => p.rate);
   const [error, setError] = useState<string | null>(null);
   /// Fraction done of the export running in the background, if any.
   const [exporting, setExporting] = useState<number | null>(null);
@@ -150,8 +135,6 @@ function App() {
   const [marks, setMarks] = useState<{ in: number | null; out: number | null }>({ in: null, out: null });
   const [looping, setLooping] = useState(false);
   const [safeAreas, setSafeAreas] = useSafeAreas();
-  /// The timecode being typed, while the time display is being edited.
-  const [typedTime, setTypedTime] = useState<string | null>(null);
   const [audio, setAudio] = useState<AudioPrefs>(loadAudioPrefs);
   /// Proxy status by media file path, and whether the preview uses them.
   const [proxies, setProxies] = useState<Record<string, ProxyStatus>>({});
@@ -167,6 +150,8 @@ function App() {
   const [agentDetached, setAgentDetached] = useState(false);
   /// The window the preview picture is in.
   const [previewHost, setPreviewHost] = useState("main");
+  const root = useRef<HTMLDivElement>(null);
+  const { layout, resize } = useLayout(root);
   const [page, setPage] = useState<Page>(() => (localStorage.getItem(PAGE_KEY) === "script" ? "script" : "edit"));
   useEffect(() => localStorage.setItem(PAGE_KEY, page), [page]);
   const agentShown = docks[page];
@@ -210,6 +195,7 @@ function App() {
   const shown = proposedShown && review ? review.after : project;
   const shownDuration = shown ? projectDuration(shown) : 0;
   const playable = shownDuration > 0;
+  useEffect(() => setEnd(shownDuration), [shownDuration]);
   /// Edits are to the timeline as it is, so they bring it back rather than
   /// act on it out of sight, at the same moment or at `at`. Says whether it
   /// was away.
@@ -233,9 +219,9 @@ function App() {
     if ((last?.key ?? null) === key) return;
     // Another project has no moments in common with the last one.
     const from = last?.session === session ? last.project : shown;
-    const at = landAt.current ?? sameMoment(from, shown, latest.current.position.time);
+    const at = landAt.current ?? sameMoment(from, shown, position().time);
     landAt.current = null;
-    setPosition((p) => ({ ...p, time: at }));
+    moveTo(at);
     const focus = proposedShown ? review!.focus : { changeset: null, proposal: null };
     invoke("project_play", { ...focus, at }).catch((e) => setError(String(e)));
   }, [session, shown, proposedShown, reviewKey, review]);
@@ -353,7 +339,7 @@ function App() {
       // The Script page is opaque and covers the picture, so it stays where
       // it is: coming back then shows it in place at once, where moving it
       // back would leave a frame of see-through window first.
-      if (latest.current.position.playing) invoke("preview_pause").catch(fail);
+      if (position().playing) invoke("preview_pause").catch(fail);
       return;
     }
     const hole = holeRef.current;
@@ -372,12 +358,15 @@ function App() {
     const observer = new ResizeObserver(send);
     observer.observe(hole);
     window.addEventListener("resize", send);
+    // It can move without changing size, when there's no room to give.
+    window.addEventListener(PANELS, send);
     send();
     return () => {
       observer.disconnect();
       window.removeEventListener("resize", send);
+      window.removeEventListener(PANELS, send);
     };
-  }, [fail, previewHost, page]);
+  }, [fail, previewHost, page, binShown, agentShown, agentDetached]);
 
   /// Asks before throwing away unsaved changes.
   const confirmDiscard = useCallback(async () => {
@@ -439,7 +428,7 @@ function App() {
   const importOnTop = async () => {
     // The playhead may be on the timeline as proposed.
     if (showCurrent()) return;
-    const at = latest.current.position.time;
+    const at = position().time;
     const paths = await pickMedia("Add on Top");
     if (paths && paths.length) await importPaths(paths, at);
   };
@@ -455,11 +444,12 @@ function App() {
   const placeMedia = (media: number, how: "end" | "insert" | "over") => {
     // The playhead may be on the timeline as proposed.
     if (showCurrent()) return;
-    edit({ kind: "placeMedia", media, at: how === "end" ? undefined : latest.current.position.time, insert: how === "insert" });
+    edit({ kind: "placeMedia", media, at: how === "end" ? undefined : position().time, insert: how === "insert" });
   };
 
   /// A file held over the timeline from the media list, until it's let go.
   const [carried, setCarried] = useState<{ media: Media; x: number; y: number; drop: Drop | null } | null>(null);
+  const dropping = useMemo(() => (carried?.drop ? { ...carried.drop, media: carried.media } : null), [carried]);
   const dropAt = useRef<((x: number, y: number, media: Media) => Drop | null) | null>(null);
   const carry = (e: React.PointerEvent, media: Media) => {
     if (e.button !== 0) return;
@@ -553,7 +543,7 @@ function App() {
 
   // Marks snap to the frame on screen. A start after the end (or the
   // reverse) clears the other mark, as in other editors.
-  const frameTime = () => Math.round(latest.current.position.time * latest.current.fps) / latest.current.fps;
+  const frameTime = () => Math.round(position().time * latest.current.fps) / latest.current.fps;
   // The marks are on the timeline as it is, so they bring it back too.
   const markIn = () => {
     if (showCurrent()) return;
@@ -571,15 +561,6 @@ function App() {
     if (t !== null && !showCurrent(t)) latest.current.seekTo(t);
   };
 
-  const commitTypedTime = () => {
-    const { typedTime, fps, position } = latest.current;
-    setTypedTime(null);
-    if (typedTime === null) return;
-    const t = parseTimecode(typedTime, fps, position.time);
-    if (t === null) setError(`"${typedTime}" isn't a timecode; try 1:23:12 or 83.4`);
-    else latest.current.seekTo(t);
-  };
-
   const edit = useCallback(
     (edit: Edit) => {
       // The clips to edit aren't on screen yet: a second press does it.
@@ -589,7 +570,7 @@ function App() {
     [fail, showCurrent],
   );
   const selected = () => [...latest.current.selection];
-  const split = () => edit({ kind: "split", at: latest.current.position.time, clips: selected() });
+  const split = () => edit({ kind: "split", at: position().time, clips: selected() });
   const remove = (ripple: boolean) => {
     if (latest.current.selection.size) edit({ kind: "delete", clips: selected(), ripple });
   };
@@ -612,7 +593,7 @@ function App() {
   const paste = (insert: boolean) => {
     const held = clipboard.current;
     if (held && held.session === latest.current.snapshot?.session)
-      edit({ kind: "paste", clips: held.clips, at: latest.current.position.time, insert });
+      edit({ kind: "paste", clips: held.clips, at: position().time, insert });
   };
   /// A copy straight after the selection, moving what follows along.
   const duplicate = () => {
@@ -628,7 +609,7 @@ function App() {
   const titleIds = (p: Project | undefined) => (p?.tracks ?? []).flatMap((t) => t.clips.filter((c) => c.title).map((c) => c.id));
   const addTitle = (style: TitleStyle = "title") => {
     if (!latest.current.proposedShown) adding.current = new Set(titleIds(latest.current.snapshot?.project));
-    edit({ kind: "addTitle", at: latest.current.position.time, style });
+    edit({ kind: "addTitle", at: position().time, style });
   };
   useEffect(() => {
     const added = adding.current && titleIds(project).filter((id) => !adding.current!.has(id));
@@ -638,7 +619,8 @@ function App() {
   }, [project]);
   /// Holds the frame at the playhead: the selected clip's when it is there.
   const freeze = () => {
-    const { snapshot: s, position: p, selection: ids } = latest.current;
+    const { snapshot: s, selection: ids } = latest.current;
+    const p = position();
     const at = Math.round(p.time * FLICKS_PER_SECOND);
     const clip = s?.project.tracks.filter((t) => t.kind === "video").flatMap((t) => t.clips).find((c) => ids.has(c.id) && c.start <= at && at < c.start + c.duration);
     const moves = clip && !clip.title && clip.speed !== 0 && !s!.project.media[String(clip.media)]?.still;
@@ -657,15 +639,15 @@ function App() {
 
   const togglePlay = useCallback(() => {
     if (!latest.current.playable) return;
-    invoke(latest.current.position.playing ? "preview_pause" : "preview_play").catch(fail);
+    invoke(position().playing ? "preview_pause" : "preview_play").catch(fail);
   }, [fail]);
 
   // J and L play backwards and forwards, faster on each press; K stops.
   const shuttle = useCallback(
     (direction: 1 | -1) => {
-      const { playable, position } = latest.current;
-      if (!playable) return;
-      invoke("preview_shuttle", { rate: nextShuttleRate(position.playing, position.rate, direction) }).catch(fail);
+      if (!latest.current.playable) return;
+      const { playing, rate } = position();
+      invoke("preview_shuttle", { rate: nextShuttleRate(playing, rate, direction) }).catch(fail);
     },
     [fail],
   );
@@ -673,7 +655,7 @@ function App() {
   const seekTo = useCallback(
     (time: number) => {
       const t = Math.min(Math.max(0, time), latest.current.shownDuration);
-      setPosition((p) => ({ ...p, time: t }));
+      moveTo(t);
       invoke("preview_seek", { time: t }).catch(fail);
     },
     [fail],
@@ -714,8 +696,8 @@ function App() {
     settings: () => setSettings((s) => s ?? "Appearance"),
     toggle_safe_areas: () => setSafeAreas(!latest.current.safeAreas),
   };
-  const latest = useRef({ snapshot, selection, position, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, typedTime, page, useProxies, safeAreas, settings, dialog, proposedShown, reviewKey, playable, shownDuration });
-  latest.current = { snapshot, selection, position, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, typedTime, page, useProxies, safeAreas, settings, dialog, proposedShown, reviewKey, playable, shownDuration };
+  const latest = useRef({ snapshot, selection, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, page, useProxies, safeAreas, settings, dialog, proposedShown, reviewKey, playable, shownDuration });
+  latest.current = { snapshot, selection, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, page, useProxies, safeAreas, settings, dialog, proposedShown, reviewKey, playable, shownDuration };
 
   useEffect(() => {
     const changes = listen<Snapshot>("project://changed", (e) => applySnapshot(e.payload));
@@ -802,13 +784,14 @@ function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const { position, togglePlay, shuttle, seekTo, toggleMute, actions, fps, shownDuration } = latest.current;
+      const { togglePlay, shuttle, seekTo, toggleMute, actions, fps, shownDuration } = latest.current;
       // Keys typed into the script, a field or anything editable are text.
       if (latest.current.page === "script" || latest.current.settings || latest.current.dialog) return;
       const target = e.target instanceof HTMLElement ? e.target : null;
       if (target?.closest(TEXT)) return;
-      // A slider has the arrow keys, and an open panel the rest.
-      if (target?.closest('.menu, input[type="range"]') && !e.metaKey && !e.ctrlKey) return;
+      // An open panel has its own keys, and a slider the ones that move it.
+      const slides = /^(Arrow|Home|End|Page)/.test(e.code) && target?.closest('input[type="range"]');
+      if ((slides || target?.closest(".menu")) && !e.metaKey && !e.ctrlKey) return;
       // The menu's Copy, Paste and Select All are for text, which these
       // aren't, unless some is selected.
       const clip = { KeyC: "copy", KeyX: "cut", KeyV: "paste", KeyA: "select_all" }[e.code];
@@ -828,7 +811,7 @@ function App() {
       }
       // Step from the exact frame start so repeated presses never skip.
       const frame = 1 / fps;
-      const current = Math.round(position.time * fps) / fps;
+      const current = Math.round(position().time * fps) / fps;
       switch (e.code) {
         case "Space":
           e.preventDefault();
@@ -846,7 +829,7 @@ function App() {
           if (!e.repeat) shuttle(-1);
           break;
         case "KeyK":
-          if (!e.repeat && position.playing) invoke("preview_pause").catch(() => {});
+          if (!e.repeat && position().playing) invoke("preview_pause").catch(() => {});
           break;
         case "KeyL":
           if (!e.repeat) shuttle(1);
@@ -958,13 +941,15 @@ function App() {
   }, []);
   /// The clip with handles on the picture: the only one selected, when it
   /// is on screen.
-  const placing = useMemo(() => {
-    if (withPicture.length !== 1 || position.playing || proposedShown) return null;
+  const only = useMemo(() => {
+    if (withPicture.length !== 1 || proposedShown) return null;
     const [clip] = withPicture;
-    const [start, end] = [secs(clip.start), secs(clip.start + clip.duration)];
-    const seen = !project!.tracks.some((t) => t.hidden && t.clips.includes(clip));
-    return seen && position.time >= start - 1e-3 && position.time < end - 1e-3 ? clip : null;
-  }, [withPicture, position, proposedShown, project]);
+    return project!.tracks.some((t) => t.hidden && t.clips.includes(clip)) ? null : clip;
+  }, [withPicture, proposedShown, project]);
+  const onScreen = usePlayback(
+    (p) => only !== null && !p.playing && p.time >= secs(only.start) - 1e-3 && p.time < secs(only.start + only.duration) - 1e-3,
+  );
+  const placing = onScreen ? only : null;
 
   const titleSize = useTitleSize(placing?.title, project?.settings);
   const selectedTitles = useMemo(() => withPicture.filter((c) => c.title), [withPicture]);
@@ -986,24 +971,24 @@ function App() {
   };
 
   /// Steps from the exact frame start, as the arrow keys do.
-  const step = (frames: number) => seekTo(Math.round(position.time * fps) / fps + frames / fps);
-  const resolution = project && hasClips ? `${project.settings.width}×${project.settings.height} · ${Number(fps.toFixed(3))} fps · ${formatTime(duration, fps)}` : null;
+  const step = (frames: number) => seekTo(Math.round(position().time * fps) / fps + frames / fps);
+  const resolution = project && hasClips ? `${project.settings.width}×${project.settings.height} · ${Number(fps.toFixed(3))} fps` : null;
   const finder = navigator.userAgent.includes("Mac") ? "Show in Finder" : "Show in Folder";
 
+  const muted = audio.muted || audio.volume === 0;
+  const agentHere = agentShown && !agentDetached;
+
   return (
-    <div className="app">
+    <div className="app" ref={root}>
       {/* The window's title bar: drag it by its empty parts. */}
       <header className="top" data-tauri-drag-region>
-        <img className="logo" src={appIcon} alt="" data-tauri-drag-region />
-        <div className="proj" data-tauri-drag-region>
-          <span className="proj-name">
-            {name}
-            {snapshot?.dirty && <span className="faint" title="Unsaved changes"> • edited</span>}
-          </span>
-          <button className="format" onClick={() => setDialog("project")} title="Project settings: size and frame rate">
-            {resolution ?? "No media yet"}
-          </button>
-        </div>
+        <span className="proj-name" data-tauri-drag-region>
+          {name}
+        </span>
+        {snapshot?.dirty && <i className="unsaved" role="img" aria-label="Unsaved changes" title="Unsaved changes" />}
+        <button className="format" onClick={() => setDialog("project")} title="Project settings: size and frame rate">
+          {resolution ?? "No media yet"}
+        </button>
         <nav className="pages" role="tablist" aria-label="Pages">
           {(["script", "edit"] as const).map((p) => (
             <button key={p} role="tab" aria-selected={page === p} onClick={() => setPage(p)}>
@@ -1011,28 +996,100 @@ function App() {
             </button>
           ))}
         </nav>
-        <span className="spacer" data-tauri-drag-region />
-        <button className="ghost" onClick={importMedia} title="Import media (⌘I)">
-          <Icon name="import" /> Import
+        <div className="jobs" data-tauri-drag-region>
+          {useProxies && proxyWork && (
+            <span className="job" title="Making small copies of the footage so the preview plays smoothly">
+              Proxies: {proxyWork.count} to go
+              <span className="bar">
+                <i style={{ width: `${Math.floor(proxyWork.fraction * 100)}%` }} />
+              </span>
+            </span>
+          )}
+          {exporting !== null && (
+            <span className="job">
+              Exporting
+              <span className="bar">
+                <i style={{ width: `${Math.floor(exporting * 100)}%` }} />
+              </span>
+              {Math.floor(exporting * 100)}%<button onClick={() => invoke("export_cancel").catch(fail)}>Cancel</button>
+            </span>
+          )}
+          {exported && (
+            <span className="job">
+              <span className="dot ok" /> Exported {exported.width > 0 && `${exported.width}×${exported.height} `}to {exported.path.split(/[\\/]/).pop()}
+              <button onClick={() => revealItemInDir(exported.path).catch(fail)}>{finder}</button>
+              <button className="ghost" onClick={() => setExported(null)} aria-label="Dismiss">
+                ×
+              </button>
+            </span>
+          )}
+          {missing.size > 0 && (
+            <button
+              className="ghost warn"
+              onClick={() => {
+                setPage("edit");
+                setBinShown(true);
+              }}
+              title="Show the project's files, to find the ones that have moved"
+            >
+              ⚠ {missing.size} missing file{missing.size > 1 ? "s" : ""}
+            </button>
+          )}
+          {proxyFailures.length > 0 && (
+            <button className="ghost warn" onClick={() => setSettings("Playback")} title={`Could not make proxies for ${proxyFailures.join("; ")}`}>
+              ⚠ {proxyFailures.length} without proxies
+            </button>
+          )}
+          <SpeechStatus speech={speech} onOpen={() => setSettings("Speech")} />
+        </div>
+        <button className="ghost icon" onClick={undo} disabled={!snapshot?.undo} aria-label="Undo" title={snapshot?.undo ? `Undo ${snapshot.undo} (⌘Z)` : "Undo (⌘Z)"}>
+          <Icon name="undo" />
         </button>
-        <SpeechStatus speech={speech} onOpen={() => setSettings("Speech")} />
-        {changesets.length > 0 && (
-          <button
-            className="runs"
-            onClick={openAgent}
-            title="Changes the agent proposed, waiting for you"
-          >
-            <span className="dot wait" /> {changesets.length} to review
+        <button className="ghost icon" onClick={redo} disabled={!snapshot?.redo} aria-label="Redo" title={snapshot?.redo ? `Redo ${snapshot.redo} (⇧⌘Z)` : "Redo (⇧⌘Z)"}>
+          <Icon name="redo" />
+        </button>
+        <span className="divider" />
+        {page === "edit" && (
+          <button className="ghost icon" onClick={() => setBinShown(!binShown)} aria-pressed={binShown} aria-label="Media" title="Show or hide the project's files">
+            <Icon name="bin" />
           </button>
         )}
+        <button
+          className="ghost icon"
+          onClick={() => (agentHere ? setAgentShown(false) : openAgent())}
+          aria-pressed={agentHere}
+          aria-label="Agent"
+          title={agentDetached ? "The agent is in its own window" : changesets.length ? "Changes the agent proposed, waiting for you" : "Show or hide the agent"}
+        >
+          <Icon name="chat" />
+          {changesets.length > 0 && <b className="count">{changesets.length}</b>}
+        </button>
         <button className="ghost icon" onClick={() => setSettings("Appearance")} title="Settings (⌘,)" aria-label="Settings">
           <Icon name="settings" />
         </button>
+        <button className="primary" onClick={() => actions.export()} disabled={!hasClips || exporting !== null} title="Export (⌘E)">
+          Export
+        </button>
       </header>
 
-      <div className={`body${agentShown && !agentDetached ? "" : " rail"}`}>
-        <main className="center" key={page}>
-          {page === "script" ? (
+      <div className="upper">
+        {page === "edit" && binShown && project && (
+          <>
+              <MediaBin
+                key={session}
+                project={project}
+                missing={missing}
+                onImport={importUnplaced}
+                onEdit={edit}
+                onPlace={placeMedia}
+                onRelink={relink}
+                onCarry={carry}
+                onClose={() => setBinShown(false)}
+              />
+            <Splitter name="media" side="before" label="Resize the media" now={layout.media} onResize={resize} />
+          </>
+        )}
+        {page === "script" ? (
             <ScriptPage
               scripts={project?.scripts ?? []}
               project={project ?? null}
@@ -1045,294 +1102,134 @@ function App() {
                 if (!showCurrent(time)) seekTo(time);
               }}
             />
-          ) : (
-            <>
-              <div className="viewer">
-                <div className="viewer-picture">
-                {binShown && project && (
-                  <MediaBin
-                    key={session}
-                    project={project}
-                    missing={missing}
-                    onImport={importUnplaced}
-                    onEdit={edit}
-                    onPlace={placeMedia}
-                    onRelink={relink}
-                    onCarry={carry}
-                    onClose={() => setBinShown(false)}
+        ) : (
+          <section className="viewer" aria-label="Preview">
+              {/* Transparent: the wgpu view below the webview shows through here. */}
+              <div className={`preview-hole${view.zoom > 1 ? " zoomed" : ""}`} ref={holeRef}>
+                {playable && previewHost === "main" && project && (
+                  <Guides width={project.settings.width} height={project.settings.height} view={view} />
+                )}
+                {placing && previewHost === "main" && project && (!placing.title || titleSize) && (
+                  <Placer
+                    key={placing.id}
+                    frame={project.settings}
+                    size={titleSize ?? sizeIn(1, shapeOf(project, placing), project.settings.width / project.settings.height)}
+                    view={view}
+                    placement={tried?.clip === placing.id ? tried.placement : placing.placement}
+                    onTry={(placement) => attempt(placing.id, placement)}
+                    onPlace={(change) => place([placing.id], change)}
                   />
                 )}
-                {/* Transparent: the wgpu view below the webview shows through here. */}
-                <div className={`preview-hole${view.zoom > 1 ? " zoomed" : ""}`} ref={holeRef}>
-                  {playable && previewHost === "main" && project && (
-                    <Guides width={project.settings.width} height={project.settings.height} view={view} />
-                  )}
-                  {placing && previewHost === "main" && project && (!placing.title || titleSize) && (
-                    <Placer
-                      key={placing.id}
-                      frame={project.settings}
-                      size={titleSize ?? sizeIn(1, shapeOf(project, placing), project.settings.width / project.settings.height)}
-                      view={view}
-                      placement={tried?.clip === placing.id ? tried.placement : placing.placement}
-                      onTry={(placement) => attempt(placing.id, placement)}
-                      onPlace={(change) => place([placing.id], change)}
-                    />
-                  )}
-                  {previewHost !== "main" && (
-                    <div className="away">
-                      <p>The preview is in its own window.</p>
-                      <button onClick={() => invoke("preview_attach").catch(fail)}>Bring it back</button>
-                    </div>
-                  )}
-                  {snapshot && !playable && (
-                    <div className="empty">
-                      <p>Drop video, audio or images here, or import them.</p>
-                      <p className="hint">
-                        <kbd>Space</kbd> play · <kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd> shuttle · <kbd>S</kbd> split ·{" "}
-                        <kbd>⌫</kbd> delete · <kbd>I</kbd> <kbd>O</kbd> mark · <kbd>⌘L</kbd> loop
-                      </p>
-                    </div>
-                  )}
-                </div>
-                <Meters />
-                </div>
-                <div className="transport">
-                  <button className="ghost icon" aria-pressed={binShown} onClick={() => setBinShown(!binShown)} aria-label="Media" title="The project's files">
-                    <Icon name="bin" />
-                  </button>
-                  <button className="ghost icon" onClick={() => step(-1)} disabled={!playable} aria-label="Back one frame" title="Back one frame (←)">
-                    <Icon name="back" />
-                  </button>
-                  <button className="ghost icon" onClick={togglePlay} disabled={!playable} aria-label={position.playing ? "Pause" : "Play"} title="Play or pause (Space); J, K and L shuttle">
-                    <Icon name={position.playing ? "pause" : "play"} />
-                  </button>
-                  <button className="ghost icon" onClick={() => step(1)} disabled={!playable} aria-label="Forward one frame" title="Forward one frame (→)">
-                    <Icon name="forward" />
-                  </button>
-                  {typedTime === null ? (
-                    <button
-                      className="timecode tc"
-                      disabled={!playable}
-                      title="Type a timecode to jump to it"
-                      onClick={() => setTypedTime(formatTime(position.time, fps))}
-                    >
-                      {formatTime(position.time, fps)}
-                    </button>
-                  ) : (
-                    <input
-                      className="timecode tc"
-                      type="text"
-                      autoFocus
-                      aria-label="Go to timecode"
-                      value={typedTime}
-                      onFocus={(e) => e.currentTarget.select()}
-                      onChange={(e) => setTypedTime(e.currentTarget.value)}
-                      onBlur={() => setTypedTime(null)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") commitTypedTime();
-                        else if (e.key === "Escape") setTypedTime(null);
-                      }}
-                    />
-                  )}
-                  <span className="faint mono">/ {formatTime(shownDuration, fps)}</span>
-                  <button
-                    className="ghost mono"
-                    onClick={() => setSpeed(SPEEDS[(SPEEDS.indexOf(speed) + 1) % SPEEDS.length])}
-                    aria-pressed={speed !== 1}
-                    aria-label={`Playback speed ${speed}×`}
-                    title="Playback speed: 1×, 1.5× or 2×, with voices at their own pitch. It doesn't change the export."
-                  >
-                    {speed}×
-                  </button>
-                  {position.playing && position.rate !== speed && (
-                    <span className="mono speed" title="J and L change the speed; K stops">
-                      {position.rate < 0 ? "◀" : "▶"} {Math.abs(position.rate)}×
-                    </span>
-                  )}
-                  <span className="spacer" />
-                  <button
-                    className="ghost"
-                    onClick={() => setLooping((l) => !l)}
-                    disabled={!playable}
-                    aria-pressed={looping}
-                    title={`Loop playback over the marked range, or the whole timeline (⌘L)${
-                      marks.in !== null || marks.out !== null ? "" : "; mark a range with I and O"
-                    }`}
-                  >
-                    <Icon name="loop" /> Loop
-                  </button>
-                  <GuidesMenu />
-                  <button
-                    className="ghost mono"
-                    onClick={toggleZoom}
-                    disabled={!playable || previewHost !== "main"}
-                    aria-pressed={view.zoom > 1}
-                    title="Fit the picture, or see it pixel for pixel. Pinch, or ⌘ and scroll, to zoom; drag to move around."
-                  >
-                    {view.zoom > 1 ? `${Math.round(view.zoom * 100)}%` : "Fit"}
-                  </button>
-                  <span className="divider" />
-                  <button className="ghost icon" onClick={toggleMute} aria-label={audio.muted || audio.volume === 0 ? "Unmute" : "Mute"} title="Mute (M)">
-                    <Icon name={audio.muted || audio.volume === 0 ? "muted" : "sound"} />
-                  </button>
-                  <input
-                    className="volume"
-                    type="range"
-                    min={0}
-                    max={1}
-                    step={0.01}
-                    aria-label="Volume"
-                    value={audio.muted ? 0 : audio.volume}
-                    onChange={(e) => setAudio({ volume: Number(e.currentTarget.value), muted: false })}
-                  />
-                  <button
-                    className="ghost icon"
-                    onClick={() => (previewHost === "main" ? invoke("preview_detach") : invoke("preview_attach")).catch(fail)}
-                    aria-pressed={previewHost !== "main"}
-                    aria-label="Pop out the preview"
-                    title={previewHost === "main" ? "Open the preview in a window of its own, for another screen or full screen" : "Put the preview back in this window"}
-                  >
-                    <Icon name="pop" />
-                  </button>
-                </div>
+                {previewHost !== "main" && (
+                  <div className="away">
+                    <p>The preview is in its own window.</p>
+                    <button onClick={() => invoke("preview_attach").catch(fail)}>Bring it back</button>
+                  </div>
+                )}
+                {snapshot && !playable && (
+                  <div className="empty">
+                    <p>Drop video, audio or images here to start.</p>
+                      <button className="primary" onClick={importMedia} title="Import media (⌘I)">
+                        Import media
+                      </button>
+                    <p className="hint">
+                      <kbd>Space</kbd> play · <kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd> shuttle · <kbd>S</kbd> split ·{" "}
+                      <kbd>⌫</kbd> delete · <kbd>I</kbd> <kbd>O</kbd> mark · <kbd>⌘L</kbd> loop
+                    </p>
+                  </div>
+                )}
               </div>
-
-              <section className="timeline-pane">
-                <div className="tl-tools">
-                  <button className="ghost" onClick={split} disabled={!hasClips || proposedShown} title="Split at the playhead (S)">
-                    <Icon name="split" /> Split
-                  </button>
-                  <button className="ghost" onClick={() => remove(false)} disabled={!selection.size || proposedShown} title="Delete, leaving a gap (⌫)">
-                    Delete
-                  </button>
-                  <button className="ghost" onClick={() => remove(true)} disabled={!selection.size || proposedShown} title="Delete and close the gap on every track (Shift+⌫)">
-                    Ripple delete
-                  </button>
-                  <button className="ghost" onClick={detachSound} disabled={!selectedVideoWithSound || proposedShown} title="Move the clip's sound to an audio track">
-                    Detach sound
-                  </button>
-                  <SoundMenu clips={proposedShown ? [] : withSound} onEdit={edit} />
-                  {project && (
-                    <PictureMenu
-                      clips={proposedShown ? [] : withPicture}
-                      frame={project.settings}
-                      shape={withPicture[0] ? shapeOf(project, withPicture[0]) : 1}
-                      tried={tried && tried.clip === withPicture[0]?.id ? tried.placement : null}
-                      onTry={(placement) => attempt(withPicture[0].id, placement)}
-                      onPlace={(change, reset) => place(withPicture.map((c) => c.id), change, reset)}
-                    />
-                  )}
-                  <SpeedMenu clips={proposedShown ? [] : withSpeed} disabled={!project || proposedShown} onEdit={edit} onFreeze={freeze} />
-                  <TransitionMenu project={project} clips={proposedShown ? [] : selectedClips} edge={edge} onEdge={setEdge} onEdit={edit} />
-                  <TitleMenu clips={proposedShown ? [] : selectedTitles} disabled={!project || proposedShown} onAdd={addTitle} onEdit={edit} />
-                  <span className="divider" />
-                  <Menu
-                    label={
-                      <>
-                        <Icon name="tracks" /> Tracks
-                      </>
-                    }
-                    title="Add or delete tracks"
-                    align="left"
-                    disabled={!project || proposedShown}
-                  >
-                    {(close) => {
-                      const run = (e: Edit) => {
-                        edit(e);
-                        close();
-                      };
-                      return (
-                        <>
-                          <button role="menuitem" onClick={() => run({ kind: "addTrack", track: "video" })}>
-                            Add video track <small>On top</small>
-                          </button>
-                          <button role="menuitem" onClick={() => run({ kind: "addTrack", track: "audio" })}>
-                            Add audio track <small>At the bottom</small>
-                          </button>
-                          <button
-                            role="menuitem"
-                            onClick={() => {
-                              close();
-                              importOnTop();
-                            }}
-                          >
-                            Add files on top… <small>At the playhead</small>
-                          </button>
-                          <hr />
-                          {project!.tracks.map((t) => (
-                            <button
-                              key={t.id}
-                              role="menuitem"
-                              disabled={t.locked || project!.tracks.filter((o) => o.kind === t.kind).length < 2}
-                              onClick={() => run({ kind: "removeTrack", track: t.id })}
-                            >
-                              Delete {t.name} <small>{t.clips.length ? `${t.clips.length} clip${t.clips.length > 1 ? "s" : ""}` : "Empty"}</small>
-                            </button>
-                          ))}
-                        </>
-                      );
-                    }}
-                  </Menu>
-                  <span className="spacer" />
-                  <button className="ghost icon" onClick={undo} disabled={!snapshot?.undo} aria-label="Undo" title={snapshot?.undo ? `Undo ${snapshot.undo} (⌘Z)` : "Undo (⌘Z)"}>
-                    <Icon name="undo" />
-                  </button>
-                  <button className="ghost icon" onClick={redo} disabled={!snapshot?.redo} aria-label="Redo" title={snapshot?.redo ? `Redo ${snapshot.redo} (⇧⌘Z)` : "Redo (⇧⌘Z)"}>
-                    <Icon name="redo" />
-                  </button>
-                </div>
-                {review && (
-                  <ReviewBar
-                    review={review}
-                    proposed={proposedShown}
-                    onProposed={(proposed) => setSide({ key: reviewKey, proposed })}
-                    onShow={showReview}
-                    onHide={() => hideReview(review.changeset.id)}
-                  />
+            <div className="transport">
+              <div className="transport-time">
+                <Timecode fps={fps} disabled={!playable} onSeek={seekTo} onError={setError} />
+                <span className="faint total">{formatTime(shownDuration, fps)}</span>
+                {playing && rate !== speed && (
+                  <span className="speed" title="J and L change the speed; K stops">
+                    {rate < 0 ? "◀" : "▶"} {Math.abs(rate)}×
+                  </span>
                 )}
-                {snapshot && shown && (
-                  <Timeline
-                    project={shown}
-                    duration={shownDuration}
-                    fps={fps}
-                    time={position.time}
-                    playing={position.playing}
-                    selection={selection}
-                    onSelect={setSelection}
-                    onSeek={seekTo}
-                    onEdit={edit}
-                    onTransition={showTransition}
-                    marks={marks}
-                    fitKey={snapshot?.path ?? ""}
-                    cuts={snapshot.cuts}
-                    changes={changes}
-                    picture={proposedShown}
-                    dropAt={dropAt}
-                    dropping={carried?.drop ? { ...carried.drop, media: carried.media } : null}
-                  />
-                )}
-              </section>
-            </>
-          )}
-        </main>
-
-        <aside className="dock right">
-          {agentShown && !agentDetached ? null : (
-            <div className="railbar">
-              <button
-                onClick={openAgent}
-                aria-label="Open the agent"
-                title={agentDetached ? "The agent is in its own window" : "Agent"}
-              >
-                <Icon name="chat" />
-                {changesets.length > 0 && <span className="dot wait" />}
-              </button>
+              </div>
+              <div className="transport-keys">
+                <button className="ghost icon wide" onClick={() => seekTo(0)} disabled={!playable} aria-label="Go to the start" title="Go to the start (Home)">
+                  <Icon name="first" />
+                </button>
+                <button className="ghost icon" onClick={() => step(-1)} disabled={!playable} aria-label="Back one frame" title="Back one frame (←)">
+                  <Icon name="back" />
+                </button>
+                <button className="ghost icon play" onClick={togglePlay} disabled={!playable} aria-label={playing ? "Pause" : "Play"} title="Play or pause (Space); J, K and L shuttle">
+                  <Icon name={playing ? "pause" : "play"} />
+                </button>
+                <button className="ghost icon" onClick={() => step(1)} disabled={!playable} aria-label="Forward one frame" title="Forward one frame (→)">
+                  <Icon name="forward" />
+                </button>
+                <button className="ghost icon wide" onClick={() => seekTo(shownDuration)} disabled={!playable} aria-label="Go to the end" title="Go to the end (End)">
+                  <Icon name="last" />
+                </button>
+              </div>
+              <div className="transport-more">
+                <button
+                  className="ghost"
+                  onClick={toggleZoom}
+                  disabled={!playable || previewHost !== "main"}
+                  aria-pressed={view.zoom > 1}
+                  title="Fit the picture, or see it pixel for pixel. Pinch, or ⌘ and scroll, to zoom; drag to move around."
+                >
+                  {view.zoom > 1 ? `${Math.round(view.zoom * 100)}%` : "Fit"}
+                </button>
+                <button
+                  className="ghost"
+                  onClick={() => setSpeed(SPEEDS[(SPEEDS.indexOf(speed) + 1) % SPEEDS.length])}
+                  aria-pressed={speed !== 1}
+                  aria-label={`Playback speed ${speed}×`}
+                  title="Playback speed: 1×, 1.5× or 2×, with voices at their own pitch. It doesn't change the export."
+                >
+                  {speed}×
+                </button>
+                <button
+                  className="ghost icon wide"
+                  onClick={() => setLooping((l) => !l)}
+                  disabled={!playable}
+                  aria-pressed={looping}
+                  aria-label="Loop"
+                  title={`Loop playback over the marked range, or the whole timeline (⌘L)${
+                    marks.in !== null || marks.out !== null ? "" : "; mark a range with I and O"
+                  }`}
+                >
+                  <Icon name="loop" />
+                </button>
+                <GuidesMenu />
+                <button className="ghost icon" onClick={toggleMute} aria-label={muted ? "Unmute" : "Mute"} title="Mute (M)">
+                  <Icon name={muted ? "muted" : "sound"} />
+                </button>
+                <input
+                  className="volume"
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.01}
+                  aria-label="Volume"
+                  value={audio.muted ? 0 : audio.volume}
+                  onChange={(e) => setAudio({ volume: Number(e.currentTarget.value), muted: false })}
+                />
+                <button
+                  className="ghost icon"
+                  onClick={() => (previewHost === "main" ? invoke("preview_detach") : invoke("preview_attach")).catch(fail)}
+                  aria-pressed={previewHost !== "main"}
+                  aria-label="Pop out the preview"
+                  title={previewHost === "main" ? "Open the preview in a window of its own, for another screen or full screen" : "Put the preview back in this window"}
+                >
+                  <Icon name="pop" />
+                </button>
+              </div>
             </div>
-          )}
+          </section>
+        )}
+        {agentHere && <Splitter name="side" side="after" label="Resize the agent" now={layout.side} onResize={resize} />}
+        <aside className="side" hidden={!agentHere}>
           <AgentPanel
             changesets={changesets}
             session={session}
-            shown={agentShown && !agentDetached}
+            shown={agentHere}
             onError={fail}
             onDetach={detachAgent}
             onFold={() => setAgentShown(false)}
@@ -1341,52 +1238,122 @@ function App() {
         </aside>
       </div>
 
-      <footer className="status">
-        {useProxies && proxyWork && (
-          <span className="job" title="Making small copies of the footage so the preview plays smoothly">
-            Proxies: {proxyWork.count} to go
-            <span className="bar">
-              <i style={{ width: `${Math.floor(proxyWork.fraction * 100)}%` }} />
-            </span>
-          </span>
-        )}
-        {exporting !== null && (
-          <span className="job">
-            Exporting
-            <span className="bar">
-              <i style={{ width: `${Math.floor(exporting * 100)}%` }} />
-            </span>
-            {Math.floor(exporting * 100)}%<button onClick={() => invoke("export_cancel").catch(fail)}>Cancel</button>
-          </span>
-        )}
-        {exported && (
-          <span className="job">
-            <span className="dot ok" /> Exported {exported.width > 0 && `${exported.width}×${exported.height} `}to {exported.path.split(/[\\/]/).pop()}
-            <button onClick={() => revealItemInDir(exported.path).catch(fail)}>{finder}</button>
-            <button className="ghost" onClick={() => setExported(null)} aria-label="Dismiss">
-              ×
-            </button>
-          </span>
-        )}
-        <span className="spacer" />
-        {missing.size > 0 && (
-          <button
-            className="ghost warn"
-            onClick={() => {
-              setPage("edit");
-              setBinShown(true);
-            }}
-            title="Show the project's files, to find the ones that have moved"
-          >
-            ⚠ {missing.size} missing file{missing.size > 1 ? "s" : ""}
-          </button>
-        )}
-        {proxyFailures.length > 0 && (
-          <button className="ghost warn" onClick={() => setSettings("Playback")} title={`Could not make proxies for ${proxyFailures.join("; ")}`}>
-            ⚠ {proxyFailures.length} without proxies
-          </button>
-        )}
-      </footer>
+      {page === "edit" && (
+        <>
+          <Splitter name="timeline" side="after" label="Resize the timeline" now={layout.timeline} onResize={resize} />
+          <section className="timeline-pane" aria-label="Timeline">
+            {snapshot && shown && (
+              <Timeline
+                project={shown}
+                duration={shownDuration}
+                fps={fps}
+                selection={selection}
+                onSelect={setSelection}
+                onSeek={seekTo}
+                onEdit={edit}
+                onTransition={showTransition}
+                marks={marks}
+                fitKey={snapshot.path ?? ""}
+                cuts={snapshot.cuts}
+                changes={changes}
+                picture={proposedShown}
+                dropAt={dropAt}
+                dropping={dropping}
+                tools={
+                  <>
+                    <button className="ghost icon" onClick={split} disabled={!hasClips || proposedShown} aria-label="Split" title="Split at the playhead (S)">
+                      <Icon name="split" />
+                    </button>
+                    <button className="ghost icon" onClick={() => remove(false)} disabled={!selection.size || proposedShown} aria-label="Delete" title="Delete, leaving a gap (⌫)">
+                      <Icon name="trash" />
+                    </button>
+                    <button className="ghost icon" onClick={() => remove(true)} disabled={!selection.size || proposedShown} aria-label="Ripple delete" title="Delete and close the gap on every track (Shift+⌫)">
+                      <Icon name="ripple" />
+                    </button>
+                    <button className="ghost icon" onClick={detachSound} disabled={!selectedVideoWithSound || proposedShown} aria-label="Detach sound" title="Move the clip's sound to an audio track">
+                      <Icon name="detach" />
+                    </button>
+                    <span className="divider" />
+                    <SoundMenu clips={proposedShown ? [] : withSound} onEdit={edit} />
+                    {project && (
+                      <PictureMenu
+                        clips={proposedShown ? [] : withPicture}
+                        frame={project.settings}
+                        shape={withPicture[0] ? shapeOf(project, withPicture[0]) : 1}
+                        tried={tried && tried.clip === withPicture[0]?.id ? tried.placement : null}
+                        onTry={(placement) => attempt(withPicture[0].id, placement)}
+                        onPlace={(change, reset) => place(withPicture.map((c) => c.id), change, reset)}
+                      />
+                    )}
+                    <SpeedMenu clips={proposedShown ? [] : withSpeed} disabled={!project || proposedShown} onEdit={edit} onFreeze={freeze} />
+                    <TransitionMenu project={project} clips={proposedShown ? [] : selectedClips} edge={edge} onEdge={setEdge} onEdit={edit} />
+                    <TitleMenu clips={proposedShown ? [] : selectedTitles} disabled={!project || proposedShown} onAdd={addTitle} onEdit={edit} />
+                    <Menu
+                      label={
+                        <>
+                          <Icon name="tracks" /> Tracks
+                        </>
+                      }
+                      title="Add or delete tracks"
+                      align="left"
+                      disabled={!project || proposedShown}
+                    >
+                      {(close) => {
+                        const run = (e: Edit) => {
+                          edit(e);
+                          close();
+                        };
+                        return (
+                          <>
+                            <button role="menuitem" onClick={() => run({ kind: "addTrack", track: "video" })}>
+                              Add video track <small>On top</small>
+                            </button>
+                            <button role="menuitem" onClick={() => run({ kind: "addTrack", track: "audio" })}>
+                              Add audio track <small>At the bottom</small>
+                            </button>
+                            <button
+                              role="menuitem"
+                              onClick={() => {
+                                close();
+                                importOnTop();
+                              }}
+                            >
+                              Add files on top… <small>At the playhead</small>
+                            </button>
+                            <hr />
+                            {project!.tracks.map((t) => (
+                              <button
+                                key={t.id}
+                                role="menuitem"
+                                disabled={t.locked || project!.tracks.filter((o) => o.kind === t.kind).length < 2}
+                                onClick={() => run({ kind: "removeTrack", track: t.id })}
+                              >
+                                Delete {t.name} <small>{t.clips.length ? `${t.clips.length} clip${t.clips.length > 1 ? "s" : ""}` : "Empty"}</small>
+                              </button>
+                            ))}
+                          </>
+                        );
+                      }}
+                    </Menu>
+                  </>
+                }
+                notice={
+                  review && (
+                    <ReviewBar
+                      review={review}
+                      proposed={proposedShown}
+                      onProposed={(proposed) => setSide({ key: reviewKey, proposed })}
+                      onShow={showReview}
+                      onHide={() => hideReview(review.changeset.id)}
+                    />
+                  )
+                }
+              />
+            )}
+            <Meters />
+          </section>
+        </>
+      )}
 
       {carried && !carried.drop?.track && (
         <div className={`carried${carried.drop ? "" : " nowhere"}`} style={{ left: carried.x, top: carried.y }}>

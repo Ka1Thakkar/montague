@@ -186,6 +186,8 @@ export function applyTheme() {
   const v = accent ? { ...base, ...fitAccent(accent, base), ...(base.mark === base.accent ? { mark: fitAccent(accent, base).accent } : {}) } : base;
   const root = document.documentElement.style;
   for (const [k, c] of Object.entries(v)) root.setProperty("--" + kebab(k), c);
+  // Behind the panels: darker than they are, so they stand off it.
+  root.setProperty("--ground", light ? v.bg : `color-mix(in srgb, ${v.bg} 55%, #000)`);
   root.colorScheme = light ? "light" : "dark";
   // For what is drawn rather than styled.
   window.dispatchEvent(new Event("theme"));

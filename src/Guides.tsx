@@ -55,7 +55,7 @@ export function GuidesMenu() {
     <Menu
       label={
         <>
-          <Icon name="safe" /> {crop ?? "Guides"}
+          <Icon name="safe" /> {crop}
         </>
       }
       title="Guides over the picture; they aren't exported"

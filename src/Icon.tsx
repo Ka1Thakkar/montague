@@ -7,6 +7,8 @@ const PATHS = {
       <path d="M5.5 3.5v9M10.5 3.5v9" strokeWidth={2.2} />
     </>
   ),
+  first: <path d="M12 4 8 8l4 4M4.5 4v8" />,
+  last: <path d="M4 4l4 4-4 4M11.5 4v8" />,
   back: <path d="M10 4 6 8l4 4" />,
   forward: <path d="M6 4l4 4-4 4" />,
   chat: <path d="M2.5 3.5h11v7h-6l-3 2.5v-2.5h-2z" />,
@@ -22,6 +24,8 @@ const PATHS = {
   trash: <path d="M3 4.5h10M6 4.5V3h4v1.5M4.5 4.5l.5 9h6l.5-9M7 7v4M9 7v4" />,
   import: <path d="M8 2.5v8M4.5 7 8 10.5 11.5 7M2.5 13.5h11" />,
   split: <path d="M8 2v12M4 5l-2 3 2 3M12 5l2 3-2 3" />,
+  ripple: <path d="M2.5 3v10M13.5 3v10M5.5 8h5M7 6 5 8l2 2M9 6l2 2-2 2" />,
+  detach: <path d="M2.5 3h11v5h-11zM4 11v2M6.7 10v4M9.3 10.5v3M12 11v2" />,
   undo: <path d="M5.5 4 2.5 7l3 3M3 7h6.5a3.5 3.5 0 0 1 0 7H8" />,
   redo: <path d="M10.5 4l3 3-3 3M13 7H6.5a3.5 3.5 0 0 0 0 7H8" />,
   loop: <path d="M3 7V6a2 2 0 0 1 2-2h7l-2-2M13 9v1a2 2 0 0 1-2 2H4l2 2" />,

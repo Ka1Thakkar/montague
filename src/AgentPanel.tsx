@@ -212,8 +212,8 @@ export function AgentPanel({
           </button>
         )}
         {onFold && (
-          <button className="ghost icon" onClick={onFold} aria-label="Fold" title="Fold to a rail">
-            <Icon name="fold" />
+          <button className="ghost icon" onClick={onFold} aria-label="Hide" title="Hide the agent">
+            <Icon name="close" />
           </button>
         )}
       </div>

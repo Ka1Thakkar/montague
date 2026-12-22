@@ -124,20 +124,20 @@ export function MediaBin({
           );
         })}
       </div>
-      <div className="bin-actions">
+      {(chosen || unused.length > 0) && <div className="bin-actions">
         {lost ? (
           <button className="primary" onClick={() => onRelink(chosen)}>
             Find the file…
           </button>
         ) : (
-          <>
-            <button disabled={!chosen} onClick={() => onPlace(chosen!.id, "end")} title="Add it after the last clip (double-click)">
+          chosen && <>
+            <button onClick={() => onPlace(chosen.id, "end")} title="Add it after the last clip (double-click)">
               Add at end
             </button>
-            <button disabled={!chosen} onClick={() => onPlace(chosen!.id, "insert")} title="Insert it at the playhead, moving what follows along">
+            <button onClick={() => onPlace(chosen.id, "insert")} title="Insert it at the playhead, moving what follows along">
               Insert
             </button>
-            <button disabled={!chosen} onClick={() => onPlace(chosen!.id, "over")} title="Add it at the playhead, moving nothing: pictures on top, sound alongside">
+            <button onClick={() => onPlace(chosen.id, "over")} title="Add it at the playhead, moving nothing: pictures on top, sound alongside">
               On top
             </button>
           </>
@@ -160,7 +160,7 @@ export function MediaBin({
             </button>
           )
         )}
-      </div>
+      </div>}
     </section>
   );
 }

@@ -17,8 +17,8 @@ type Props = {
   trimming: boolean;
 };
 
-/// Pictures aren't fetched for clips narrower than this, px.
-const NARROW = 12;
+/// Clips narrower than this are plain bars, px.
+export const NARROW = 12;
 /// Pictures are never closer in time than this, seconds.
 const FINEST = 1 / 32;
 

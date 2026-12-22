@@ -132,7 +132,28 @@ textarea {
 }
 
 input[type="range"] {
-  accent-color: var(--text-dim);
+  height: 16px;
+  margin: 0;
+  appearance: none;
+  background: linear-gradient(var(--line-strong), var(--line-strong)) center / 100% 2px no-repeat;
+  cursor: ew-resize;
+}
+
+input[type="range"]::-webkit-slider-thumb {
+  width: 4px;
+  height: 12px;
+  appearance: none;
+  border-radius: 1.5px;
+  background: var(--text);
+}
+
+input[type="range"]:hover::-webkit-slider-thumb,
+input[type="range"]:active::-webkit-slider-thumb {
+  background: var(--accent);
+}
+
+input[type="range"]:disabled {
+  opacity: 0.45;
 }
 
 input[type="checkbox"] {
@@ -241,183 +262,133 @@ svg.i {
   }
 }
 
-/* Shell */
+/* Shell: panels on a darker ground, with gaps between them to drag. The
+   ground is painted by the gaps, never behind the preview. */
 .app {
-  display: grid;
-  grid-template-rows: 38px minmax(0, 1fr) 24px;
+  display: flex;
+  flex-direction: column;
   height: 100%;
+  border: solid var(--ground);
+  border-width: 0 6px 6px;
 }
 
 .top {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 0 8px 0 10px;
-  background: var(--panel);
-  border-bottom: 1px solid var(--line);
+  gap: 2px;
+  flex: none;
+  height: 38px;
+  padding: 0 0 0 6px;
+  background: var(--ground);
   white-space: nowrap;
 }
 
-/* On macOS the traffic lights sit in the header, left of the icon. */
+/* On macOS the traffic lights sit in the header, left of the name. */
 .mac .top {
-  padding-left: 90px;
-}
-
-.logo {
-  width: 22px;
-  height: 22px;
-  margin-right: 2px;
-  -webkit-user-drag: none;
-}
-
-.proj {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  line-height: 1.15;
+  padding-left: 80px;
 }
 
 .proj-name {
-  font-weight: 600;
+  flex: 0 1 auto;
+  min-width: 40px;
   overflow: hidden;
   text-overflow: ellipsis;
+  font-weight: 600;
 }
 
-.proj .format {
-  align-self: flex-start;
-  height: auto;
-  padding: 0;
+/* Unsaved changes. */
+.unsaved {
+  flex: none;
+  width: 5px;
+  height: 5px;
+  margin-left: 6px;
+  border-radius: 50%;
+  background: var(--text-faint);
+}
+
+.top .format {
+  padding: 0 6px;
+  margin-left: 4px;
   border: none;
   background: none;
   color: var(--text-faint);
-  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
 }
 
-.proj .format:hover {
+.top .format:hover {
   color: var(--text);
 }
 
 .pages {
   display: flex;
   flex: none;
-  margin-left: 10px;
-  border: 1px solid var(--line-strong);
-  border-radius: 5px;
-  overflow: hidden;
+  align-self: stretch;
+  gap: 8px;
+  margin-left: 16px;
 }
 
 .pages button {
-  height: 26px;
+  position: relative;
+  height: 100%;
+  padding: 0 6px;
   border: none;
   border-radius: 0;
-  background: transparent;
-  color: var(--text-dim);
-  padding: 0 14px;
+  background: none;
+  color: var(--text-faint);
 }
 
-.pages button + button {
-  border-left: 1px solid var(--line-strong);
+.pages button:hover {
+  color: var(--text);
 }
 
 .pages button[aria-selected="true"] {
-  background: var(--raised);
   color: var(--text);
   box-shadow: inset 0 -2px 0 var(--accent);
 }
 
-.runs {
+.top > .primary {
   height: 26px;
-  border-radius: 5px;
-  background: transparent;
+  margin-left: 8px;
+  padding: 0 14px;
 }
 
-.runs {
-  gap: 6px;
-}
-
-.body {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) var(--right, 360px);
-  min-height: 0;
-}
-
-.body.rail {
-  --right: 44px;
-}
-
-.center {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  min-height: 0;
-}
-
-.dock {
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  overflow: hidden;
-  background: var(--panel);
-}
-
-.dock.right {
-  border-left: 1px solid var(--line);
-}
-
-.railbar {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 4px;
-  padding: 6px 0;
-}
-
-.railbar button {
+.top .ghost.icon {
   position: relative;
-  width: 34px;
-  height: 34px;
-  padding: 0;
-  justify-content: center;
-  background: transparent;
-  border-color: transparent;
-  color: var(--text-dim);
 }
 
-.railbar button:hover:not(:disabled) {
-  background: var(--raised);
-  border-color: transparent;
-  color: var(--text);
-}
-
-.railbar svg.i {
-  width: 16px;
-  height: 16px;
-}
-
-.railbar .dot {
+/* How many changes wait for you. */
+.count {
   position: absolute;
-  right: 5px;
-  top: 5px;
+  top: -1px;
+  right: -2px;
+  min-width: 14px;
+  padding: 0 3px;
+  border-radius: 7px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-size: 9.5px;
+  line-height: 14px;
+  text-align: center;
 }
 
-.status {
+/* What's going on: exports, proxies, transcripts, files that moved. */
+.jobs {
   display: flex;
+  flex: 1 1 0;
   align-items: center;
-  gap: 14px;
-  padding: 0 6px 0 10px;
-  background: var(--panel);
-  border-top: 1px solid var(--line);
-  font-size: 11px;
-  color: var(--text-dim);
-  white-space: nowrap;
+  justify-content: flex-end;
+  gap: 12px;
+  min-width: 0;
+  padding: 0 10px;
   overflow: hidden;
+  color: var(--text-dim);
+  font-size: 11px;
 }
 
-.status button,
-.status select {
-  height: 18px;
+.jobs button {
+  height: 22px;
+  padding: 0 7px;
   font-size: 11px;
-  padding: 0 6px;
 }
 
 .job {
@@ -428,7 +399,7 @@ svg.i {
 
 .bar {
   width: 60px;
-  height: 4px;
+  height: 3px;
   background: var(--line-strong);
   border-radius: 2px;
   overflow: hidden;
@@ -437,7 +408,84 @@ svg.i {
 .bar i {
   display: block;
   height: 100%;
-  background: var(--text-dim);
+  background: var(--accent);
+}
+
+/* A small window keeps the room for them. */
+@media (max-width: 960px) {
+  .top .format {
+    display: none;
+  }
+}
+
+/* The page's panels. The preview keeps some width whatever the others take. */
+.upper {
+  display: flex;
+  flex: 1 1 0;
+  min-height: 200px;
+}
+
+.side {
+  display: flex;
+  flex: 0 1 var(--side);
+  min-width: 240px;
+}
+
+.side[hidden] {
+  display: none;
+}
+
+.splitter {
+  position: relative;
+  z-index: 5;
+  flex: 0 0 6px;
+  background: var(--ground);
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.splitter.across {
+  cursor: row-resize;
+}
+
+.splitter::after {
+  content: "";
+  position: absolute;
+  inset: 12px 2px;
+  border-radius: 1px;
+}
+
+.splitter.across::after {
+  inset: 2px 12px;
+}
+
+.splitter:hover::after,
+.splitter:active::after {
+  background: var(--accent);
+}
+
+/* Rounded panels, with the ground showing at their corners. */
+:is(.bin, .side, .transport) {
+  position: relative;
+  isolation: isolate;
+  background: var(--ground);
+}
+
+:is(.bin, .side, .transport)::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: 8px;
+  background: var(--panel);
+}
+
+.transport::before {
+  border-radius: 0 0 8px 8px;
+}
+
+.side .agent {
+  background: none;
 }
 
 /* Shared panel parts */
@@ -571,10 +619,13 @@ svg.i {
 
 /* Viewer: the transparent hole, and the transport under it */
 .viewer {
-  flex: 1;
-  min-height: 0;
+  container-type: inline-size;
   display: flex;
+  flex: 1 1 0;
   flex-direction: column;
+  min-width: 260px;
+  min-height: 0;
+  overflow: hidden;
 }
 
 .preview-hole {
@@ -582,6 +633,18 @@ svg.i {
   flex: 1;
   min-height: 0;
   min-width: 0;
+  overflow: hidden;
+}
+
+/* Rounds the picture's corners by painting what's outside them. */
+.preview-hole::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  border-radius: 8px 8px 0 0;
+  box-shadow: 0 0 0 8px var(--ground);
+  pointer-events: none;
 }
 
 .empty {
@@ -597,6 +660,10 @@ svg.i {
 
 .empty p {
   margin: 0;
+}
+
+.empty button {
+  justify-self: center;
 }
 
 .empty .hint {
@@ -618,33 +685,75 @@ svg.i {
 }
 
 .transport {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   align-items: center;
-  gap: 4px;
   flex: none;
-  height: 34px;
+  height: 40px;
   padding: 0 8px;
-  background: var(--panel);
-  border-top: 1px solid var(--line);
 }
 
-.tc {
-  font: 600 13px var(--mono);
+.transport-time,
+.transport-keys,
+.transport-more {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.transport-more {
+  justify-content: flex-end;
+}
+
+.transport .total {
+  margin-left: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.transport .play {
+  width: 32px;
+  height: 32px;
+}
+
+.transport .play .i {
+  width: 19px;
+  height: 19px;
+}
+
+.timecode {
+  height: 26px;
+  padding: 0 5px;
+  font-size: 15px;
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
 }
 
 button.timecode {
-  height: 24px;
-  padding: 0 6px;
-  margin-left: 4px;
   border: none;
   background: none;
   cursor: text;
 }
 
 input.timecode {
-  width: 116px;
-  margin-left: 4px;
+  width: 92px;
+}
+
+/* A narrow preview keeps what matters. */
+@container (max-width: 620px) {
+  .transport .volume,
+  .transport .wide {
+    display: none;
+  }
+}
+
+@container (max-width: 460px) {
+  .transport .total,
+  .transport .menu-anchor,
+  .transport-more button:nth-child(2) {
+    display: none;
+  }
 }
 
 .speed {
@@ -654,17 +763,22 @@ input.timecode {
 }
 
 .volume {
-  width: 80px;
+  width: 64px;
 }
 
 /* Timeline */
 .timeline-pane {
   display: flex;
+  flex: 0 1 var(--timeline);
+  min-height: 170px;
+  background: var(--ground);
+}
+
+.tl-main {
+  display: flex;
+  flex: 1;
   flex-direction: column;
-  flex: none;
-  height: 280px;
-  background: var(--panel);
-  border-top: 1px solid var(--line);
+  min-width: 0;
 }
 
 .tl-tools {
@@ -672,9 +786,20 @@ input.timecode {
   align-items: center;
   gap: 2px;
   flex: none;
-  height: 32px;
+  height: 34px;
   padding: 0 6px;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--ground);
+  border-radius: 8px 0 0;
+  background: var(--panel);
+}
+
+.tl-tools > .divider {
+  margin: 0 6px;
+}
+
+.tl-zoom {
+  flex: 0 1 110px;
+  min-width: 50px;
 }
 
 .timeline {
@@ -682,6 +807,7 @@ input.timecode {
   flex: 1;
   min-height: 0;
   overflow: auto;
+  border-radius: 0 0 0 8px;
   background: var(--sunken);
 }
 
@@ -692,7 +818,7 @@ input.timecode {
 
 .tl-row {
   display: flex;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--ground);
 }
 
 .tl-head {
@@ -703,12 +829,12 @@ input.timecode {
   align-items: center;
   gap: 7px;
   flex: none;
-  width: 116px;
-  padding: 0 4px 0 8px;
+  width: 128px;
+  padding: 0 5px 0 4px;
   background: var(--panel);
-  border-right: 1px solid var(--line);
-  font: 11px var(--mono);
+  border-right: 1px solid var(--ground);
   color: var(--text-dim);
+  font-weight: 600;
 }
 
 .tl-head {
@@ -768,28 +894,14 @@ input.timecode {
 }
 
 .tl-row.locked .tl-lane {
-  background: repeating-linear-gradient(135deg, transparent 0 7px, color-mix(in srgb, var(--text-faint) 12%, transparent) 7px 8px);
-}
-
-.tl-head .sw {
-  width: 3px;
-  height: 18px;
-  border-radius: 2px;
-}
-
-.sw.video {
-  background: var(--video);
-}
-
-.sw.audio {
-  background: var(--audio);
+  opacity: 0.55;
 }
 
 .tl-ruler-row {
   position: sticky;
   top: 0;
   z-index: 3;
-  height: 24px;
+  height: 26px;
 }
 
 .tl-corner {
@@ -821,7 +933,8 @@ input.timecode {
   position: absolute;
   bottom: 9px;
   left: 3px;
-  font: 9.5px var(--mono);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
   color: var(--text-faint);
 }
 
@@ -847,29 +960,48 @@ input.timecode {
 }
 
 .tl-clip {
+  --kind: var(--video);
   position: absolute;
-  top: 3px;
-  bottom: 3px;
+  top: 2px;
+  bottom: 2px;
   overflow: hidden;
-  border-radius: 3px;
-  border: 1px solid #0003;
-  padding: 3px 6px;
-  font-size: 10.5px;
+  border-radius: 5px;
+  background: var(--kind);
   color: var(--clip-ink);
+  font-size: 10.5px;
   cursor: grab;
   touch-action: none;
+  contain: layout paint style;
 }
 
-.tl-clip.video {
-  background: var(--video);
+/* Too thin for detail, and there can be hundreds. */
+.tl-clip.narrow {
+  border-radius: 0;
+  contain: none;
 }
+
+/* An edge that shows over any picture. */
+.tl-clip:not(.narrow)::after,
+.tl-clip.selected::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--clip-ink) 14%, transparent);
+  pointer-events: none;
+}
+
 
 .tl-clip.audio {
-  background: var(--audio);
+  --kind: var(--audio);
+}
+
+.tl-row.music .tl-clip {
+  --kind: var(--music);
 }
 
 .tl-clip.title {
-  background: color-mix(in srgb, var(--accent) 45%, var(--video));
+  --kind: var(--graphics);
 }
 
 .tl-clip.title .i {
@@ -879,37 +1011,40 @@ input.timecode {
   vertical-align: -1px;
 }
 
-/* Frames of the footage, above its sound when it plays any. */
+/* Under the name, frames of the footage, then its sound when it plays any. */
 .tl-film,
 .tl-wave {
   position: absolute;
-  bottom: 0;
-  height: 100%;
+  top: 17px;
+  height: calc(100% - 17px);
   pointer-events: none;
 }
 
+.tl-clip.sounds {
+  --sound: 18px;
+}
+
+.tl-row.video:not(.main) .tl-clip.sounds {
+  --sound: 11px;
+}
+
 .tl-clip.sounds .tl-film {
-  bottom: 16px;
-  height: calc(100% - 16px);
+  height: calc(100% - 17px - var(--sound));
 }
 
 .tl-clip.sounds .tl-wave {
-  height: 16px;
+  top: auto;
+  bottom: 0;
+  height: var(--sound);
   background: var(--audio);
-}
-
-/* Below the name. */
-.tl-clip.audio .tl-wave {
-  height: calc(100% - 15px);
 }
 
 .tl-wave {
   color: var(--clip-ink);
 }
 
-.tl-clip.selected {
-  outline: 2px solid var(--accent);
-  outline-offset: -1px;
+.tl-clip.selected::after {
+  box-shadow: inset 0 0 0 2px var(--accent);
 }
 
 .tl-clip.dragging {
@@ -919,18 +1054,16 @@ input.timecode {
 }
 
 .tl-clip-name {
-  position: relative;
-  z-index: 1;
+  display: block;
+  overflow: hidden;
+  padding: 0 7px;
+  line-height: 17px;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-/* Readable over any picture. */
-.tl-clip.video:not(.title) .tl-clip-name {
-  display: inline-block;
-  margin: -3px 0 0 -6px;
-  padding: 2px 6px;
-  border-radius: 0 0 3px;
-  background: color-mix(in srgb, var(--video) 85%, transparent);
+.tl-row.titles .tl-clip-name {
+  line-height: 25px;
 }
 
 /* Edge handles for trimming. */
@@ -975,6 +1108,7 @@ input.timecode {
   width: 1px;
   background: var(--playhead);
   pointer-events: none;
+  will-change: transform;
 }
 
 .tl-playhead-handle {
@@ -985,6 +1119,7 @@ input.timecode {
   margin-left: -5px;
   background: var(--playhead);
   clip-path: polygon(0 0, 100% 0, 100% 45%, 50% 100%, 0 45%);
+  will-change: transform;
   pointer-events: none;
 }
 
@@ -1035,12 +1170,10 @@ input.timecode {
 }
 
 .tl-change.removed {
-  border: 1px solid var(--remove);
-  background: repeating-linear-gradient(
-    -45deg,
-    color-mix(in srgb, var(--remove) 55%, transparent) 0 4px,
-    color-mix(in srgb, var(--remove) 25%, transparent) 4px 8px
-  );
+  border: solid var(--remove);
+  border-width: 0 1px;
+  border-radius: 0;
+  background: color-mix(in srgb, var(--remove) 48%, transparent);
 }
 
 .tl-change.added {
@@ -1091,7 +1224,7 @@ input.timecode {
   flex: none;
   min-height: 32px;
   padding: 0 8px;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--ground);
   background: var(--raised);
 }
 
@@ -1228,9 +1361,9 @@ input.timecode {
   align-items: center;
   gap: 2px;
   flex: none;
-  height: 32px;
+  height: 34px;
   padding: 0 6px 0 12px;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--ground);
 }
 
 .agent-title {
@@ -1920,7 +2053,15 @@ input.timecode {
   min-height: 0;
   display: grid;
   grid-template-columns: 210px minmax(0, 1fr) 340px;
-  background: var(--sunken);
+  background: var(--ground);
+}
+
+.script-side {
+  border-radius: 8px 0 0 8px;
+}
+
+.cue-sheet {
+  border-radius: 0 8px 8px 0;
 }
 
 .script-side,
@@ -2055,6 +2196,7 @@ input.wpm {
 }
 
 .script-main {
+  background: var(--sunken);
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -2968,22 +3110,17 @@ table.sheet {
   gap: 6px;
 }
 
-/* Sound level meters beside the picture (see Meters.tsx) */
-.viewer-picture {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-}
-
+/* Sound level meters, at the timeline's end (see Meters.tsx) */
 .meters {
   position: relative;
   flex: none;
   display: flex;
   gap: 2px;
-  width: 42px;
-  padding: 8px 20px 8px 6px;
+  width: 46px;
+  padding: 10px 22px 10px 8px;
+  border-left: 1px solid var(--ground);
+  border-radius: 0 8px 8px 0;
   background: var(--panel);
-  border-left: 1px solid var(--line);
 }
 
 .meter {
@@ -3026,11 +3163,12 @@ table.sheet {
 
 .meter-scale {
   position: absolute;
-  top: 14px;
-  bottom: 8px;
-  right: 2px;
+  top: 16px;
+  bottom: 10px;
+  right: 4px;
   width: 16px;
-  font: 8.5px var(--mono);
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
   color: var(--text-dim);
 }
 
@@ -3136,22 +3274,15 @@ table.sheet {
 }
 
 /* A clip's volume, when changed, and its fades as the wedge they take off. */
-.tl-clip.video .tl-clip-gain {
-  background: var(--video);
-}
-
-.tl-clip.audio .tl-clip-gain {
-  background: var(--audio);
-}
-
 .tl-clip-gain {
   position: absolute;
   right: 0;
   top: 0;
   z-index: 2;
-  padding: 4px 6px 2px;
-  border-radius: 0 0 0 3px;
-  font: 9.5px var(--mono);
+  padding: 0 7px;
+  background: var(--kind);
+  font-size: 10px;
+  line-height: 17px;
 }
 
 .tl-fade {
@@ -3341,14 +3472,23 @@ table.sheet {
 /* A transition, over the clips it runs across. */
 .tl-transition {
   position: absolute;
+  top: 19px;
   bottom: 3px;
   z-index: 2;
-  height: 15px;
+  height: auto;
   padding: 0;
   overflow: hidden;
   border: 1px solid color-mix(in srgb, var(--text) 45%, transparent);
   border-radius: 3px;
   background: color-mix(in srgb, var(--sunken) 78%, transparent);
+}
+
+.tl-row.main .tl-transition {
+  bottom: 20px;
+}
+
+.tl-row.titles .tl-transition {
+  top: 3px;
 }
 
 .tl-transition::after {
@@ -3392,12 +3532,10 @@ table.sheet {
 
 /* The project's files, beside the preview. */
 .bin {
-  flex: none;
   display: flex;
+  flex: 0 1 var(--media);
   flex-direction: column;
-  width: 244px;
-  background: var(--panel);
-  border-right: 1px solid var(--line);
+  min-width: 180px;
 }
 
 .bin-head,
@@ -3408,9 +3546,16 @@ table.sheet {
   padding: 5px 6px 5px 10px;
 }
 
+.bin-head {
+  flex: none;
+  height: 34px;
+  padding: 0 6px 0 12px;
+  border-bottom: 1px solid var(--ground);
+}
+
 .bin-actions {
   padding-left: 6px;
-  border-top: 1px solid var(--line);
+  border-top: 1px solid var(--ground);
 }
 
 .bin-actions button {
@@ -3421,7 +3566,7 @@ table.sheet {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 0 6px 6px;
+  padding: 6px;
 }
 
 .bin-list > p {
@@ -3619,4 +3764,94 @@ table.sheet {
 
 .size input[aria-invalid="true"] {
   border-color: var(--warn);
+}
+
+/* Motion: short, and only where something was just touched. Panels never
+   animate their size, which would drag the preview along. */
+button,
+.bin-file,
+.splitter::after {
+  transition:
+    background-color 90ms ease-out,
+    border-color 90ms ease-out,
+    color 90ms ease-out;
+}
+
+button:active:not(:disabled) {
+  transition-duration: 0s;
+}
+
+.primary:active:not(:disabled),
+.transport .icon:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.menu {
+  animation: menu-in 110ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  transform-origin: bottom left;
+}
+
+.menu.right {
+  transform-origin: bottom right;
+}
+
+.bin > *,
+.side:not([hidden]) > * {
+  animation: panel-in 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.side:not([hidden]) > * {
+  --from: 10px;
+}
+
+.review-bar {
+  animation: menu-in 140ms ease-out;
+}
+
+.pages button[aria-selected="true"] {
+  animation: tab-in 160ms ease-out;
+}
+
+.count {
+  animation: count-in 220ms cubic-bezier(0.3, 1.5, 0.5, 1);
+}
+
+.timeline.settling .tl-clip:not(.dragging),
+.timeline.settling .tl-transition {
+  transition: left 170ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+@keyframes menu-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.98);
+  }
+}
+
+@keyframes panel-in {
+  from {
+    opacity: 0;
+    transform: translateX(var(--from, -10px));
+  }
+}
+
+@keyframes tab-in {
+  from {
+    box-shadow: inset 0 0 0 var(--accent);
+  }
+}
+
+@keyframes count-in {
+  from {
+    transform: scale(0.4);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
 }
