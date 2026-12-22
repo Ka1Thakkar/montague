@@ -374,6 +374,17 @@ async fn a_long_4k_talk_loses_its_silences() {
     cut_the_silences(&talk, |addr, token| scripted_agent(&talk, addr, token)).await;
 }
 
+/// The model a live agent test runs, from `MONTAGUE_E2E_MODEL`; the
+/// account's default when unset.
+fn chosen_model() -> String {
+    std::env::var("MONTAGUE_E2E_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.into())
+}
+
+/// Its effort, from `MONTAGUE_E2E_EFFORT`.
+fn chosen_effort() -> Option<String> {
+    std::env::var("MONTAGUE_E2E_EFFORT").ok()
+}
+
 #[tokio::test]
 #[ignore = "runs the real Claude Code: set MONTAGUE_E2E_AGENT=claude and pass --ignored"]
 async fn claude_code_cuts_the_silences() {
@@ -396,8 +407,8 @@ async fn claude_code_cuts_the_silences() {
                 cli: Cli::Claude,
                 label: "Claude Code".into(),
                 folder: None,
-                model: DEFAULT_MODEL.into(),
-                effort: None,
+                model: chosen_model(),
+                effort: chosen_effort(),
                 models: Vec::new(),
             };
             let mut child = adapter::claude_command(&cli, &connection, "Cut the silences.", &config, None, &work).spawn().expect("start claude");
@@ -449,8 +460,8 @@ async fn codex_cuts_the_silences() {
                     cli: Cli::Codex,
                     label: "Codex".into(),
                     folder: None,
-                    model: DEFAULT_MODEL.into(),
-                    effort: Some("low".into()),
+                    model: chosen_model(),
+                    effort: chosen_effort().or(Some("low".into())),
                     models: Vec::new(),
                 };
                 let (mut command, input) = adapter::codex_command(&cli, &connection, "Cut the silences.", &url, None, &work);
