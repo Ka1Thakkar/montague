@@ -4,7 +4,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use montague_lib::preview::renderer::{Image, Output, Renderer};
+use montague_lib::preview::renderer::{Image, Output, Renderer, View};
 use montague_lib::preview::{Plane, VideoFrame};
 
 /// A 64×36 limited-range BT.709 frame: the left half is pure red and the
@@ -28,6 +28,10 @@ fn red_and_white() -> VideoFrame {
 
 /// Draws `frame` offscreen at `width`×`height` and returns the picture.
 fn draw(frame: Option<VideoFrame>, width: u32, height: u32) -> Image {
+    draw_view(frame, width, height, View::default())
+}
+
+fn draw_view(frame: Option<VideoFrame>, width: u32, height: u32, view: View) -> Image {
     let drawn = Arc::new(Mutex::new(None));
     let sink = {
         let drawn = drawn.clone();
@@ -36,6 +40,7 @@ fn draw(frame: Option<VideoFrame>, width: u32, height: u32) -> Image {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let mut renderer = Renderer::new(instance, Output::Offscreen(sink)).expect("a GPU adapter, or a software one");
     renderer.resize(width, height);
+    renderer.set_view(view);
     if let Some(frame) = frame {
         renderer.show(Arc::new(frame)).unwrap();
     }
@@ -81,4 +86,17 @@ fn draws_black_before_any_frame() {
     let image = draw(None, 300, 2);
     near(rgb(&image, 0, 0), (0, 0, 0), "the first pixel");
     near(rgb(&image, 299, 1), (0, 0, 0), "the last pixel");
+}
+
+#[test]
+fn zooms_and_moves_the_picture() {
+    // Twice the size, moved a quarter right and down: the picture's centre,
+    // where red meets white, is at (96, 54), and its top left is off screen.
+    let image = draw_view(Some(red_and_white()), 128, 72, View { zoom: 2.0, x: 0.25, y: 0.25 });
+    near(rgb(&image, 90, 36), (255, 0, 0), "left of the picture's centre");
+    near(rgb(&image, 102, 36), (255, 255, 255), "right of it");
+    // Half the size, moved up a quarter: black below.
+    let image = draw_view(Some(red_and_white()), 128, 72, View { zoom: 0.5, x: 0.0, y: -0.25 });
+    near(rgb(&image, 40, 2), (255, 0, 0), "at the top");
+    near(rgb(&image, 40, 40), (0, 0, 0), "below the picture");
 }

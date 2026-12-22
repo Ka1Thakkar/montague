@@ -116,6 +116,7 @@ const ACCENT_KEY = "montague.theme.accent";
 /// contrast rules in every theme, light and dark (see `fitAccent`).
 export const ACCENTS: { name: string; color: string }[] = [
   { name: "Amber", color: "#e8a33d" },
+  { name: "Red", color: "#e5484d" },
   { name: "Coral", color: "#f07a5a" },
   { name: "Rose", color: "#e86a92" },
   { name: "Violet", color: "#a98bf5" },

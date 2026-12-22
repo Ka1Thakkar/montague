@@ -4,6 +4,8 @@
 struct Params {
     // Quad scale in clip space, for letterboxing.
     scale: vec2<f32>,
+    // Where the picture's centre is, in clip space.
+    offset: vec2<f32>,
     // 0 = BT.709, 1 = BT.601.
     matrix: u32,
     // 0 = limited (TV) range, 1 = full range.
@@ -29,7 +31,7 @@ fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
     );
     let p = corners[i];
     var out: VsOut;
-    out.pos = vec4(p * params.scale, 0.0, 1.0);
+    out.pos = vec4(p * params.scale + params.offset, 0.0, 1.0);
     out.uv = vec2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
     return out;
 }

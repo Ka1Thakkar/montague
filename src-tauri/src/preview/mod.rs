@@ -54,6 +54,7 @@ pub struct VideoFrame {
 
 pub enum RenderMsg {
     Resize { width: u32, height: u32 },
+    View(renderer::View),
     /// A new frame is waiting in the [`FrameSlot`].
     FrameReady,
 }
@@ -403,6 +404,17 @@ pub fn preview_shuttle(preview: State<'_, Preview>, rate: f64) -> Result<(), Str
 #[tauri::command]
 pub fn preview_pause(preview: State<'_, Preview>) -> Result<(), String> {
     preview.player(PlayerCmd::Pause)
+}
+
+/// Zooms the picture `zoom` times its fitted size and moves its centre by
+/// `x` widths and `y` heights of the space it is in.
+#[tauri::command]
+pub fn preview_set_view(preview: State<'_, Preview>, zoom: f32, x: f32, y: f32) -> Result<(), String> {
+    if !(zoom.is_finite() && zoom > 0.0 && x.is_finite() && y.is_finite()) {
+        return Err("the view must be made of numbers".into());
+    }
+    let msg = RenderMsg::View(renderer::View { zoom, x, y });
+    preview.render.lock().unwrap().send(msg).map_err(|_| "render thread stopped".to_string())
 }
 
 /// Output volume from 0.0 to 1.0. Mute is volume 0.

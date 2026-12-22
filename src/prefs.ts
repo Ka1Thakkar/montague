@@ -54,6 +54,10 @@ export const useWpm = () => usePref("montague.script.wpm", wpm, String);
 export const useScriptView = () => usePref("montague.script.view", view, (v) => v);
 /// Outline lengths from how fast the user speaks in their takes, once known.
 export const usePaceFromTakes = () => usePref("montague.script.paceFromTakes", onOff(true), showOnOff);
+/// Guides over the preview: safe areas, and the shape a crop would keep.
+export const useSafeAreas = () => usePref("montague.guides.safe", onOff(false), showOnOff);
+const cropGuide = (raw: string | null) => (raw && /^\d+:\d+$/.test(raw) ? raw : null);
+export const useCropGuide = () => usePref("montague.guides.crop", cropGuide, (c) => c ?? "");
 /// How fast Play plays, for reviewing long cuts.
 export const SPEEDS = [1, 1.5, 2];
 const speed = (raw: string | null) => (SPEEDS.includes(Number(raw)) ? Number(raw) : 1);

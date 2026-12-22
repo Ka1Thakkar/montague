@@ -12,9 +12,10 @@ import { SHOW_PROPOSAL, sameMoment, useReview, type Focus } from "./review";
 import { AgentPanel } from "./AgentPanel";
 import { SpeechStatus, useSpeech } from "./Speech";
 import { Settings, type Section } from "./Settings";
-import { SPEEDS, useProxiesPref, useSpeed } from "./prefs";
+import { SPEEDS, useProxiesPref, useSafeAreas, useSpeed } from "./prefs";
 import { nextShuttleRate } from "./shuttle";
-import { SafeAreas } from "./SafeAreas";
+import { Guides, GuidesMenu } from "./Guides";
+import { useView } from "./view";
 import { Meters } from "./Meters";
 import { ScriptPage } from "./ScriptPage";
 import { editorUndo } from "./ScriptEditor";
@@ -139,8 +140,7 @@ function App() {
   /// Range marks (timeline seconds) and whether playback loops over them.
   const [marks, setMarks] = useState<{ in: number | null; out: number | null }>({ in: null, out: null });
   const [looping, setLooping] = useState(false);
-  /// Safe-area guides over the preview.
-  const [guides, setGuides] = useState(false);
+  const [safeAreas, setSafeAreas] = useSafeAreas();
   /// The timecode being typed, while the time display is being edited.
   const [typedTime, setTypedTime] = useState<string | null>(null);
   const [audio, setAudio] = useState<AudioPrefs>(loadAudioPrefs);
@@ -174,6 +174,7 @@ function App() {
   const duration = project ? projectDuration(project) : 0;
   const hasClips = duration > 0;
   const name = projectName(snapshot?.path ?? null);
+  const { view, toggle: toggleZoom } = useView(holeRef, project?.settings ?? null, previewHost === "main" && page === "edit");
 
   // Changeset ids are only unique within a session.
   const session = snapshot?.session ?? null;
@@ -532,10 +533,10 @@ function App() {
     toggle_loop: () => setLooping((l) => !l),
     toggle_proxies: () => setUseProxies(!latest.current.useProxies),
     settings: () => setSettings((s) => s ?? "Appearance"),
-    toggle_safe_areas: () => setGuides((g) => !g),
+    toggle_safe_areas: () => setSafeAreas(!latest.current.safeAreas),
   };
-  const latest = useRef({ snapshot, selection, position, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, typedTime, page, useProxies, settings, proposedShown, reviewKey, playable, shownDuration });
-  latest.current = { snapshot, selection, position, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, typedTime, page, useProxies, settings, proposedShown, reviewKey, playable, shownDuration };
+  const latest = useRef({ snapshot, selection, position, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, typedTime, page, useProxies, safeAreas, settings, proposedShown, reviewKey, playable, shownDuration });
+  latest.current = { snapshot, selection, position, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, typedTime, page, useProxies, safeAreas, settings, proposedShown, reviewKey, playable, shownDuration };
 
   useEffect(() => {
     const changes = listen<Snapshot>("project://changed", (e) => applySnapshot(e.payload));
@@ -797,9 +798,9 @@ function App() {
               <div className="viewer">
                 <div className="viewer-picture">
                 {/* Transparent: the wgpu view below the webview shows through here. */}
-                <div className="preview-hole" ref={holeRef}>
-                  {guides && playable && previewHost === "main" && project && (
-                    <SafeAreas width={project.settings.width} height={project.settings.height} />
+                <div className={`preview-hole${view.zoom > 1 ? " zoomed" : ""}`} ref={holeRef}>
+                  {playable && previewHost === "main" && project && (
+                    <Guides width={project.settings.width} height={project.settings.height} view={view} />
                   )}
                   {previewHost !== "main" && (
                     <div className="away">
@@ -881,8 +882,15 @@ function App() {
                   >
                     <Icon name="loop" /> Loop
                   </button>
-                  <button className="ghost" onClick={() => setGuides((g) => !g)} aria-pressed={guides} title="Action- and title-safe guides">
-                    <Icon name="safe" /> Safe areas
+                  <GuidesMenu />
+                  <button
+                    className="ghost mono"
+                    onClick={toggleZoom}
+                    disabled={!playable || previewHost !== "main"}
+                    aria-pressed={view.zoom > 1}
+                    title="Fit the picture, or see it pixel for pixel. Pinch, or ⌘ and scroll, to zoom; drag to move around."
+                  >
+                    {view.zoom > 1 ? `${Math.round(view.zoom * 100)}%` : "Fit"}
                   </button>
                   <span className="divider" />
                   <button className="ghost icon" onClick={toggleMute} aria-label={audio.muted || audio.volume === 0 ? "Unmute" : "Mute"} title="Mute (M)">

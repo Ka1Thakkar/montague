@@ -17,6 +17,7 @@ use super::{FrameSlot, RenderMsg, VideoFrame};
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Params {
     scale: [f32; 2],
+    offset: [f32; 2],
     matrix: u32,
     full_range: u32,
 }
@@ -27,6 +28,22 @@ pub struct Image {
     pub width: u32,
     pub height: u32,
     pub data: Vec<u8>,
+}
+
+/// How the picture sits in the space it is drawn in: `zoom` times its fitted
+/// size, with its centre `x` widths right of and `y` heights below the
+/// space's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct View {
+    pub zoom: f32,
+    pub x: f32,
+    pub y: f32,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        Self { zoom: 1.0, x: 0.0, y: 0.0 }
+    }
 }
 
 /// Where the renderer's pictures go.
@@ -69,6 +86,7 @@ pub struct Renderer {
     params: wgpu::Buffer,
     planes: Option<Planes>,
     frame: Option<Arc<VideoFrame>>,
+    view: View,
     /// Nothing can be drawn until the UI has sent its first size.
     configured: bool,
 }
@@ -233,8 +251,14 @@ impl Renderer {
             params,
             planes: None,
             frame: None,
+            view: View::default(),
             configured: false,
         })
+    }
+
+    /// Zooms and moves the picture from the next draw on.
+    pub fn set_view(&mut self, view: View) {
+        self.view = view;
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -353,7 +377,11 @@ impl Renderer {
             } else {
                 [(video_aspect / target_aspect) as f32, 1.0]
             };
-            let params = Params { scale, matrix: frame.matrix, full_range: frame.full_range as u32 };
+            let View { zoom, x, y } = self.view;
+            let scale = scale.map(|s| s * zoom);
+            // Clip space is two wide and points up.
+            let offset = [x * 2.0, y * -2.0];
+            let params = Params { scale, offset, matrix: frame.matrix, full_range: frame.full_range as u32 };
             self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
         }
 
@@ -499,6 +527,10 @@ pub fn run(
         for msg in first.into_iter().chain(rx.try_iter()) {
             match msg {
                 RenderMsg::Resize { width, height } => size = Some((width, height)),
+                RenderMsg::View(view) => {
+                    renderer.set_view(view);
+                    dirty = true;
+                }
                 RenderMsg::FrameReady => {}
             }
         }

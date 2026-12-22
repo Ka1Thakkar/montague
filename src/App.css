@@ -1047,21 +1047,45 @@ input.timecode {
   right: 0;
 }
 
-/* Safe-area guides over the picture (see SafeAreas.tsx). */
-.safe-areas {
+/* Guides over the picture (see Guides.tsx). White, whatever the theme: they
+   have to show over any picture. */
+.guides {
   position: absolute;
   inset: 0;
   container-type: size;
   display: flex;
   align-items: center;
   justify-content: center;
+  overflow: hidden;
   pointer-events: none;
 }
 
-.safe-frame {
-  position: relative;
-  width: min(100cqw, 100cqh * var(--ratio));
+.guide-frame {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: calc(min(100cqw, 100cqh * var(--ratio)) * var(--zoom));
   aspect-ratio: var(--ratio);
+  overflow: hidden;
+  transform: translate(calc(var(--x) * 100cqw), calc(var(--y) * 100cqh));
+}
+
+.guide-crop,
+.guide-whole {
+  position: relative;
+}
+
+.guide-crop {
+  outline: 1px solid rgba(255, 255, 255, 0.7);
+  box-shadow: 0 0 0 100vmax rgba(0, 0, 0, 0.6);
+}
+
+.preview-hole.zoomed {
+  cursor: grab;
+}
+
+.preview-hole.zoomed:active {
+  cursor: grabbing;
 }
 
 .safe {
@@ -2880,7 +2904,7 @@ table.sheet {
 }
 
 .meter.clipped .meter-clip {
-  background: #e5484d;
+  background: var(--danger);
 }
 
 .meter-track {
@@ -2889,11 +2913,11 @@ table.sheet {
   background: color-mix(in srgb, var(--text-dim) 14%, transparent);
 }
 
-/* Green to -12 dB, amber to -6, red above. */
+/* The theme's ok to -12 dB, warn to -6, danger above. */
 .meter-bar {
   position: absolute;
   inset: 0;
-  background: linear-gradient(to top, #3f9e6b 80%, #d9a441 80% 90%, #e5484d 90%);
+  background: linear-gradient(to top, var(--ok) 80%, var(--warn) 80% 90%, var(--danger) 90%);
   clip-path: inset(100% 0 0 0);
 }
 
@@ -2919,4 +2943,61 @@ table.sheet {
   position: absolute;
   right: 0;
   transform: translateY(50%);
+}
+
+/* A small menu above the button that opens it. */
+.menu-anchor {
+  position: relative;
+}
+
+.menu {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  right: 0;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  min-width: 210px;
+  padding: 4px;
+  border: 1px solid var(--line-strong);
+  border-radius: 7px;
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: 0 12px 32px rgb(0 0 0 / 0.35);
+}
+
+.menu button {
+  justify-content: flex-start;
+  height: 26px;
+  padding: 0 8px 0 22px;
+  border: 0;
+  background: transparent;
+  position: relative;
+}
+
+.menu button:hover:not(:disabled) {
+  background: var(--raised);
+}
+
+.menu button small {
+  margin-left: auto;
+  padding-left: 14px;
+  color: var(--text-faint);
+}
+
+.menu button[aria-checked="true"]::before {
+  content: "";
+  position: absolute;
+  left: 8px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.menu hr {
+  width: 100%;
+  margin: 4px 0;
+  border: 0;
+  border-top: 1px solid var(--line);
 }
