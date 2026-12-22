@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use super::edit;
 use std::collections::HashMap;
 
-use super::model::{ClipId, EditError, MediaId, Op, Project};
+use super::model::{Clip, ClipId, EditError, MediaId, Op, Project, TrackKind};
 use super::session::{Edit, SessionError, edit_ops, snap};
 use super::time::Time;
 
@@ -26,6 +26,11 @@ pub enum Intent {
     CutSource { media: MediaId, ranges: Vec<(f64, f64)> },
     /// A timeline edit, as the UI makes them.
     Edit { edit: Edit },
+    /// Puts these stretches of `media`'s own time (seconds) one after
+    /// another at the end of the cut: picture on the first video track,
+    /// sound alone on the first audio track. A stretch carrying straight on
+    /// from the clip before it lengthens that clip instead of adding one.
+    Place { media: MediaId, ranges: Vec<(f64, f64)> },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -132,6 +137,7 @@ pub(super) fn intent_ops(project: &Project, intent: &Intent, made: &[u64]) -> Re
             edit_ops(project, edit)?.1
         }
         Intent::CutSource { media, ranges } => cut_source(project, *media, ranges)?,
+        Intent::Place { media, ranges } => place(project, *media, ranges)?,
     };
     Ok(keep_ids(ops, made))
 }
@@ -153,6 +159,55 @@ fn keep_ids(ops: Vec<Op>, made: &[u64]) -> Vec<Op> {
     }
     let map: HashMap<u64, u64> = now.into_iter().zip(made.iter().copied()).collect();
     ops.into_iter().map(|op| op.map_ids(&|id| map.get(&id).copied().unwrap_or(id))).collect()
+}
+
+fn place(project: &Project, media: MediaId, ranges: &[(f64, f64)]) -> Result<Vec<Op>, SessionError> {
+    let m = project.media.get(&media).ok_or(EditError::UnknownMedia(media))?;
+    let rate = project.settings.rate;
+    let first = |kind| project.tracks.iter().find(|t| t.kind == kind);
+    let kind = if m.has_video { TrackKind::Video } else { TrackKind::Audio };
+    let track = first(kind)
+        .ok_or(SessionError::Nothing(if m.has_video { "there's no video track to put it on" } else { "there's no audio track to put it on" }))?
+        .id;
+    // The cut's end: picture and sound alone carry on from the same place,
+    // so the lines stay in script order whichever track they're on.
+    let mut at = [TrackKind::Video, TrackKind::Audio].into_iter().filter_map(first).map(|t| t.end()).max().unwrap_or(Time::ZERO);
+    let mut scratch = project.clone();
+    let mut ops = Vec::new();
+    for &(a, b) in ranges {
+        let (from, to) = (snap(a, rate), snap(b, rate).min(m.duration));
+        if to <= from {
+            continue;
+        }
+        let last = scratch.track(track).and_then(|t| t.clips.last()).cloned();
+        let op = match last {
+            // Carries straight on from the clip before, past its end:
+            // lengthen it. (A stretch it already shows is a repeat, and
+            // gets a clip of its own.)
+            Some(c)
+                if c.end() == at
+                    && c.media == media
+                    && from >= c.source_in
+                    && from <= c.source_in + c.duration + rate.frame()
+                    && to > c.source_in + c.duration =>
+            {
+                let out = c.source_in + c.duration;
+                at += to - out;
+                Op::SetClip { track, clip: Clip { duration: to - c.source_in, ..c } }
+            }
+            _ => {
+                let clip = Clip { id: ClipId(scratch.new_id()), media, start: at, source_in: from, duration: to - from, sound: true };
+                at += to - from;
+                Op::AddClip { track, clip }
+            }
+        };
+        scratch.apply(op.clone())?;
+        ops.push(op);
+    }
+    if ops.is_empty() {
+        return Err(SessionError::Nothing("none of those parts of the media are there to place"));
+    }
+    Ok(ops)
 }
 
 fn cut_source(project: &Project, media: MediaId, ranges: &[(f64, f64)]) -> Result<Vec<Op>, SessionError> {

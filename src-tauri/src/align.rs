@@ -99,6 +99,32 @@ pub fn best(takes: &[Take]) -> Option<&Take> {
     takes.iter().rev().find(|t| t.quality >= top - 0.05)
 }
 
+/// What of a take to put in the cut, as stretches of the media's own
+/// seconds: from just before its first word to just after its last, with
+/// any pause longer than `pause` closed up to `pause`. The room left either
+/// side of a word stops at the words around it, so no fragment of a false
+/// start or the next line slips in.
+pub fn keep(take: &Take, heard: &[Heard], pause: f64) -> Vec<(f64, f64)> {
+    const EPS: f64 = 1e-6;
+    let half = pause.max(0.0) / 2.0;
+    let inside = |w: &Heard| w.start >= take.start - EPS && w.end <= take.end + EPS;
+    let Some(first) = heard.iter().position(inside) else { return Vec::new() };
+    let last = heard.iter().rposition(inside).unwrap_or(first);
+    let before = first.checked_sub(1).map_or(0.0, |i| heard[i].end);
+    let after = heard.get(last + 1).map_or(f64::INFINITY, |w| w.start);
+    let words = &heard[first..=last];
+    let mut out = Vec::new();
+    let mut start = (words[0].start - half).max(before).max(0.0);
+    for pair in words.windows(2) {
+        if pair[1].start - pair[0].end > pause {
+            out.push((start, pair[0].end + half));
+            start = pair[1].start - half;
+        }
+    }
+    out.push((start, (words[words.len() - 1].end + half).min(after)));
+    out
+}
+
 /// The takes of one sentence (`wanted`, normalised) in one transcript.
 fn takes_in(media: u64, wanted: &[String], heard: &[Heard]) -> Vec<Take> {
     let spoken: Vec<usize> = (0..wanted.len()).filter(|&i| !wanted[i].is_empty()).collect();
@@ -380,5 +406,24 @@ mod tests {
         let b = said("okay | open it and you land on your library");
         let takes = align(&words, &sentences(&parsed.words), &[(7, &b), (3, &a)]);
         assert_eq!(takes[0].iter().map(|t| t.media).collect::<Vec<_>>(), [3, 7]);
+    }
+
+    #[test]
+    fn a_take_is_kept_with_a_little_room_and_its_long_pauses_closed() {
+        // "Open it" twice: a false start, then the take; a long pause inside.
+        let heard = said("Open it | Open it and | you land here. Next");
+        let takes = run("Open it and you land here.", &heard);
+        let take = best(&takes[0]).unwrap();
+        let kept = keep(take, &heard, 0.4);
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        // Starts 0.2 s before "Open" of the second go, which follows the
+        // false start's "it" by more than that.
+        let open = heard[2].start;
+        assert!((kept[0].0 - (open - 0.2)).abs() < 1e-9);
+        // The pause after "and" closes up: 0.2 s after it, 0.2 s before "you".
+        assert!((kept[0].1 - (heard[4].end + 0.2)).abs() < 1e-9);
+        assert!((kept[1].0 - (heard[5].start - 0.2)).abs() < 1e-9);
+        // The room after "here." stops where "Next" begins.
+        assert!((kept[1].1 - heard[8].start).abs() < 1e-9, "{kept:?}");
     }
 }

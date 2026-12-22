@@ -345,6 +345,36 @@ async fn an_agent_lines_the_script_up_with_its_takes() {
     assert_eq!(aligned["notTranscribed"], json!([]));
     assert_eq!(desk.session.lock().unwrap().project(), &before, "lining up changes nothing");
 
+    // A take that isn't one of the sentence's is refused, and nothing is proposed.
+    let wrong = json!({ "picks": [{ "sentence": 0, "take": sentences[1]["takes"][0]["take"] }] });
+    assert!(call(addr, "secret", "assemble", wrong).await.unwrap_err().contains("isn't a take of sentence 0"));
+    assert!(desk.session.lock().unwrap().changesets().is_empty());
+
+    // The clean take of the first line, then the second line; given in any order.
+    let picks = json!({ "picks": [
+        { "sentence": 1, "take": sentences[1]["takes"][0]["take"] },
+        { "sentence": 0, "take": takes[1]["take"], "reason": "no stumble" },
+    ] });
+    let done = call(addr, "secret", "assemble", picks).await.unwrap();
+    assert_eq!(done["proposed"], 2, "{done}");
+    assert_eq!(done["skipped"], json!([2]));
+    let timeline = call(addr, "secret", "get_timeline", json!({})).await.unwrap();
+    assert_eq!(timeline["changeset"]["title"], "First cut of Launch");
+    let labels: Vec<&str> = timeline["changeset"]["proposals"].as_array().unwrap().iter().map(|p| p["label"].as_str().unwrap()).collect();
+    assert_eq!(labels, vec!["“Hi, I'm Kavan.” from 0:02.0 · no stumble", "“This is the app.” from 0:03.5"]);
+    // After the footage already there (0–6 s): each take trimmed to its
+    // words with 0.2 s either side, and the 0.65 s pause between them
+    // closed up, so they're two clips.
+    let clips = timeline["tracks"][0]["clips"].as_array().unwrap();
+    let shown: Vec<(f64, f64, f64)> = clips[1..]
+        .iter()
+        .map(|c| (c["start"].as_f64().unwrap(), c["sourceIn"].as_f64().unwrap(), c["sourceOut"].as_f64().unwrap()))
+        .collect();
+    let near = |a: f64, b: f64| (a - b).abs() <= 0.04 + 1e-9;
+    assert_eq!(shown.len(), 2, "{shown:?}");
+    assert!(near(shown[0].0, 6.0) && near(shown[0].1, 1.8) && near(shown[0].2, 3.05), "{shown:?}");
+    assert!(near(shown[1].0, 6.0 + 1.25) && near(shown[1].1, 3.3) && near(shown[1].2, 4.85), "{shown:?}");
+
     server.stop();
     transcripts.stop();
     let _ = std::fs::remove_dir_all(&cache);

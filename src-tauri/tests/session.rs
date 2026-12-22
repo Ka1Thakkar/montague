@@ -646,3 +646,39 @@ fn a_proposal_whose_clip_is_gone_is_a_conflict() {
     assert!(s.changesets()[0].proposals[0].conflict.is_some());
     assert!(s.apply_changeset(c, None).is_err());
 }
+
+#[test]
+fn placed_takes_follow_one_another_in_order_and_carry_on_without_a_cut() {
+    use montague_lib::project::changeset::Intent;
+    let mut s = Session::default();
+    s.import(&[video("talk", 30.0), music("voice", 20.0)]).unwrap();
+    let talk = media_id(s.project(), "talk");
+    let voice = media_id(s.project(), "voice");
+    // Start from an empty timeline.
+    let all: Vec<ClipId> = s.project().tracks.iter().flat_map(|t| t.clips.iter().map(|c| c.id)).collect();
+    s.edit(&Edit::Delete { clips: all, ripple: false }).unwrap();
+
+    let c = s.open_changeset("First cut", "claude");
+    s.propose(c, "Line 1", Intent::Place { media: talk, ranges: vec![(12.0, 14.0), (15.0, 16.0)] }).unwrap();
+    // Carries straight on from 16 s: no new clip, the last one grows.
+    s.propose(c, "Line 2", Intent::Place { media: talk, ranges: vec![(16.0, 18.0)] }).unwrap();
+    // Sound alone goes on A1, after everything so far.
+    s.propose(c, "Line 3", Intent::Place { media: voice, ranges: vec![(1.0, 2.4)] }).unwrap();
+    // And picture after that again.
+    s.propose(c, "Line 4", Intent::Place { media: talk, ranges: vec![(3.0, 4.0)] }).unwrap();
+    s.apply_changeset(c, None).unwrap();
+
+    let v = &track(s.project(), TrackKind::Video, 0).clips;
+    let shown: Vec<(f64, f64, f64)> =
+        v.iter().map(|c| (c.start.as_secs_f64(), c.source_in.as_secs_f64(), c.duration.as_secs_f64())).collect();
+    assert_eq!(shown, vec![(0.0, 12.0, 2.0), (2.0, 15.0, 3.0), (6.4, 3.0, 1.0)]);
+    assert!(v.iter().all(|c| c.sound));
+    let a = &track(s.project(), TrackKind::Audio, 0).clips;
+    assert_eq!(a.len(), 1);
+    assert_eq!((a[0].start, a[0].source_in, a[0].duration), (secs(5.0), secs(1.0), secs(1.4)));
+
+    // A range beyond the media's end has nothing to place.
+    let c = s.open_changeset("More", "claude");
+    let err = s.propose(c, "Off the end", Intent::Place { media: talk, ranges: vec![(40.0, 41.0)] });
+    assert!(matches!(err, Err(SessionError::Nothing(_))), "{err:?}");
+}

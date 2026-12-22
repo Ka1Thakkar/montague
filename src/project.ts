@@ -49,7 +49,8 @@ export type Snapshot = {
 /// What a proposal does (see `Intent` in changeset.rs).
 export type Intent =
   | { kind: "cutSource"; media: number; ranges: [number, number][] }
-  | { kind: "edit"; edit: Edit };
+  | { kind: "edit"; edit: Edit }
+  | { kind: "place"; media: number; ranges: [number, number][] };
 export type Proposal = {
   id: number;
   label: string;
