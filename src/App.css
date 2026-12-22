@@ -953,12 +953,9 @@ input.timecode {
   background: color-mix(in srgb, var(--add) 28%, transparent);
 }
 
+/* Clips on the proposed timeline can't be grabbed; a press scrubs instead. */
 .timeline.picture .tl-clip {
-  cursor: default;
-}
-
-.timeline.picture .tl-trim {
-  display: none;
+  pointer-events: none;
 }
 
 /* Where something was cut: a notch between the clips that brings it back. */

@@ -40,8 +40,8 @@ type Props = {
   cuts: Cut[];
   /// What an agent's proposals would remove, or have added.
   changes: { kind: "removed" | "added"; spans: Span[] } | null;
-  /// `project` is only a picture of how the timeline would be: nothing on
-  /// it can be moved, and the playhead isn't on it.
+  /// `project` is how the timeline would be: it plays, but nothing on it
+  /// can be moved.
   picture: boolean;
 };
 
@@ -229,7 +229,7 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
   // Press on the ruler or an empty part of a track: move the playhead there
   // and drag to scrub.
   const startScrub = (e: React.PointerEvent, clearSelection: boolean) => {
-    if (e.button !== 0 || picture) return;
+    if (e.button !== 0) return;
     if (clearSelection && !(e.shiftKey || e.metaKey || e.ctrlKey)) onSelect(new Set());
     const target = e.currentTarget as HTMLElement;
     target.setPointerCapture(e.pointerId);
@@ -261,7 +261,7 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
   // pointer is released, so a drag is one undo step; Escape cancels it.
   const grab = useCallback(
     (e: React.PointerEvent, clip: Clip, trackId: number, part: Part) => {
-      if (e.button !== 0 || picture) return;
+      if (e.button !== 0) return;
       e.preventDefault();
       const additive = e.shiftKey || e.metaKey || e.ctrlKey;
       if (part === "body") {
@@ -382,7 +382,7 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
       window.addEventListener("pointercancel", cancel);
       window.addEventListener("keydown", key, true);
     },
-    [selection, pick, onSelect, project, pps, fps, onEdit, picture],
+    [selection, pick, onSelect, project, pps, fps, onEdit],
   );
 
   const width = Math.max(duration * pps + 200, view.width - HEAD);
@@ -541,13 +541,13 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
                 aria-label={marker.cue ? `Cue ${marker.cue.number}: ${marker.label}` : marker.label}
                 onPointerDown={(e) => {
                   e.stopPropagation();
-                  if (!picture) onSeek(t);
+                  onSeek(t);
                 }}
               >
                 {marker.cue?.number}
               </button>
             ))}
-            {!picture && <div className="tl-playhead-handle" style={{ left: time * pps }} />}
+            <div className="tl-playhead-handle" style={{ left: time * pps }} />
           </div>
         </div>
         {!picture && (marks.in !== null || marks.out !== null) && (
@@ -560,7 +560,7 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
           </div>
         )}
         {lanes}
-        {!picture && <div className="tl-playhead" style={{ left: HEAD + time * pps }} />}
+        <div className="tl-playhead" style={{ left: HEAD + time * pps }} />
         {drag?.snap != null && <div className="tl-snap" style={{ left: HEAD + drag.snap * pps }} />}
       </div>
     </div>

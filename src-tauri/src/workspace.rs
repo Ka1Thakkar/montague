@@ -13,6 +13,7 @@ use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
 use crate::export::{self, ExportError};
 use crate::preview::{Preview, decode};
+use crate::project::Project;
 use crate::project::session::{Edit, Probe, Session, Snapshot};
 use crate::proxy::{self, Proxies};
 
@@ -24,6 +25,19 @@ pub(crate) struct Inner {
     pub(crate) session: Session,
     /// Counts snapshots sent, so the UI can tell a newer one from an older.
     seq: u64,
+    /// The proposals playing instead of the project as it is, if any.
+    showing: Option<Showing>,
+    /// What the player has.
+    playing: Option<Arc<Project>>,
+}
+
+/// Proposals to play before they're applied: a changeset, or one of its
+/// proposals. Changeset ids are only unique within a session.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Showing {
+    session: u64,
+    changeset: u64,
+    proposal: Option<u64>,
 }
 
 /// A snapshot as the UI receives it.
@@ -43,6 +57,27 @@ impl Workspace {
 }
 
 impl Inner {
+    /// What the player should have now, when it's not what it has: the
+    /// proposals being shown, or the project once they're applied, rejected
+    /// or no longer fit.
+    fn next_to_play(&mut self) -> Option<Arc<Project>> {
+        let shown = self
+            .showing
+            .filter(|s| s.session == self.session.id())
+            .and_then(|s| self.session.preview(s.changeset, s.proposal).ok())
+            .map(|p| p.project);
+        if shown.is_none() {
+            self.showing = None;
+        }
+        let project = shown.as_ref().unwrap_or(self.session.project());
+        if self.playing.as_deref() == Some(project) {
+            return None;
+        }
+        let project = Arc::new(project.clone());
+        self.playing = Some(project.clone());
+        Some(project)
+    }
+
     /// Tells the UI (and, when the project changed, the player) about the
     /// session's current state. Called with the session locked, so they hear
     /// about changes in order.
@@ -50,9 +85,13 @@ impl Inner {
         self.seq += 1;
         let published = Published { seq: self.seq, snapshot: self.session.snapshot() };
         app.emit("project://changed", published).map_err(|e| e.to_string())?;
+        if (project_changed || self.showing.is_some())
+            && let Some(project) = self.next_to_play()
+        {
+            app.state::<Preview>().set_project(project, None)?;
+        }
         if project_changed {
             let project = self.session.project();
-            app.state::<Preview>().set_project(Arc::new(project.clone()))?;
             if let Some(proxies) = app.try_state::<ProxyState>() {
                 for media in project.media.values().filter(|m| m.has_video) {
                     proxies.proxies.request(&media.path);
@@ -176,6 +215,21 @@ pub fn proxy_set_enabled(app: AppHandle, proxies: State<'_, ProxyState>, enabled
         proxies.apply(&app)?;
     }
     Ok(())
+}
+
+/// Plays the project as changeset `changeset`, or one of its proposals,
+/// would leave it; with none, plays the project as it is. From timeline time
+/// `at`. Not async, so it stays in order with seeks.
+#[tauri::command]
+pub fn project_play(app: AppHandle, workspace: State<'_, Workspace>, changeset: Option<u64>, proposal: Option<u64>, at: f64) -> Result<(), String> {
+    let mut inner = workspace.lock();
+    inner.showing = changeset.map(|changeset| Showing { session: inner.session.id(), changeset, proposal });
+    // The player may have it already (`publish` sends the project as soon as
+    // proposals are rejected), but not from `at`.
+    match inner.next_to_play().or_else(|| inner.playing.clone()) {
+        Some(project) => app.state::<Preview>().set_project(project, Some(at)),
+        None => Ok(()),
+    }
 }
 
 /// The current snapshot, for the UI when it starts.
@@ -404,4 +458,53 @@ pub fn on_menu_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
         return;
     }
     let _ = app.emit("menu", id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proposals_play_until_they_are_settled() {
+        use crate::project::Time;
+        use crate::project::changeset::Intent;
+        let mut inner = Inner::default();
+        let probe = Probe {
+            path: "/media/talk.mp4".into(),
+            duration: Time::from_secs_f64(10.0),
+            has_video: true,
+            has_audio: true,
+            width: 1280,
+            height: 720,
+            fps: 25.0,
+        };
+        inner.session.import(&[probe]).unwrap();
+        let media = *inner.session.project().media.keys().next().unwrap();
+        let length = |p: Option<Arc<Project>>| p.map(|p| p.duration().as_secs_f64());
+        assert_eq!(length(inner.next_to_play()), Some(10.0));
+        assert_eq!(length(inner.next_to_play()), None, "the player has it already");
+
+        let c = inner.session.open_changeset("Tidy", "agent");
+        let first = inner.session.propose(c, "One", Intent::CutSource { media, ranges: vec![(2.0, 3.0)] }).unwrap();
+        inner.showing = Some(Showing { session: inner.session.id(), changeset: c, proposal: None });
+        assert_eq!(length(inner.next_to_play()), Some(9.0));
+        // The agent adds to it while it plays.
+        inner.session.propose(c, "Two", Intent::CutSource { media, ranges: vec![(6.0, 8.0)] }).unwrap();
+        assert_eq!(length(inner.next_to_play()), Some(7.0));
+        inner.showing = Some(Showing { session: inner.session.id(), changeset: c, proposal: Some(first) });
+        assert_eq!(length(inner.next_to_play()), Some(9.0));
+
+        // Rejected: back to the project, and it stays there.
+        inner.session.reject_changeset(c).unwrap();
+        assert_eq!(length(inner.next_to_play()), Some(10.0));
+        assert_eq!(inner.showing, None);
+
+        // Another project never shows the last one's.
+        let c = inner.session.open_changeset("Tidy", "agent");
+        inner.session.propose(c, "One", Intent::CutSource { media, ranges: vec![(2.0, 3.0)] }).unwrap();
+        inner.showing = Some(Showing { session: inner.session.id(), changeset: c, proposal: None });
+        inner.session = Session::default();
+        assert_eq!(length(inner.next_to_play()), Some(0.0));
+        assert_eq!(inner.showing, None);
+    }
 }

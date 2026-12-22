@@ -90,9 +90,10 @@ pub struct Preview {
 pub const PREVIEW_WINDOW: &str = "preview";
 
 impl Preview {
-    /// Plays this version of the project from now on.
-    pub fn set_project(&self, project: Arc<crate::project::Project>) -> Result<(), String> {
-        self.player(PlayerCmd::SetProject(project))
+    /// Plays this version of the project from now on, from timeline time
+    /// `at`, or from where the playhead is.
+    pub fn set_project(&self, project: Arc<crate::project::Project>, at: Option<f64>) -> Result<(), String> {
+        self.player(PlayerCmd::SetProject { project, at })
     }
 
     /// Decodes the files `paths` picks, such as proxies, instead of the

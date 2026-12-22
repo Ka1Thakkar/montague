@@ -4,7 +4,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emit } from "@tauri-apps/api/event";
-import { duration, secs, type Changeset, type Project } from "./project";
+import { duration, FLICKS_PER_SECOND, secs, type Changeset, type Project } from "./project";
 
 /// A stretch of a track (timeline seconds) that only one side has.
 export type Span = { track: number; start: number; end: number };
@@ -48,6 +48,8 @@ export function onlyIn(a: Project, b: Project): Span[] {
 export type Review = {
   changeset: Changeset;
   focus: Focus;
+  /// The user asked to see these, rather than them having just arrived.
+  asked: boolean;
   /// The project with the shown proposals applied.
   after: Project;
   removed: Span[];
@@ -62,18 +64,45 @@ export type Review = {
 
 const layout = (p: Project) => JSON.stringify(p.tracks.map((t) => [t.id, t.clips.map((c) => [c.media, c.start, c.sourceIn, c.duration, c.sound])]));
 
+/// Where the moment at timeline time `t` of `from` is in `to`, so switching
+/// between them stays on the same words. When it was cut, where the talk
+/// picks up after it.
+export function sameMoment(from: Project, to: Project, t: number): number {
+  const at = Math.round(t * FLICKS_PER_SECOND);
+  const clipsOf = (p: Project) => p.tracks.flatMap((track) => track.clips);
+  // The clip playing then, or at the end of one, that one.
+  const playing = clipsOf(from).filter((c) => c.start <= at && at < c.start + c.duration);
+  const under = playing.length ? playing : clipsOf(from).filter((c) => c.start + c.duration === at);
+  const clip = under.find((c) => c.sound) ?? under[0];
+  const fallback = Math.min(t, duration(to));
+  if (!clip) return fallback;
+  const moment = clip.sourceIn + at - clip.start;
+  const same = clipsOf(to).filter((c) => c.media === clip.media);
+  const last = playing.length ? 0 : 1;
+  const holds = same.filter((c) => c.sourceIn <= moment && moment < c.sourceIn + c.duration + last).map((c) => c.start + moment - c.sourceIn);
+  if (holds.length) return secs(holds.reduce((best, x) => (Math.abs(x - at) < Math.abs(best - at) ? x : best)));
+  const later = same.filter((c) => c.sourceIn > moment).sort((a, b) => a.sourceIn - b.sourceIn)[0];
+  return later ? secs(later.start) : fallback;
+}
+
 /// The proposals being shown on the timeline, or null when none are.
 /// Waiting changesets show themselves unless the user hides them.
-export function useReview(project: Project | undefined, changesets: Changeset[]) {
+export function useReview(session: number | null, project: Project | undefined, changesets: Changeset[]) {
   const [picked, setPicked] = useState<Focus | null>(null);
   const [hidden, setHidden] = useState<Set<number>>(new Set());
   const [review, setReview] = useState<Review | null>(null);
+  // Changeset ids are only unique within a session.
+  useEffect(() => {
+    setPicked(null);
+    setHidden(new Set());
+  }, [session]);
 
   const waiting = changesets.filter((c) => c.proposals.length > 0);
   const changeset =
     waiting.find((c) => c.id === picked?.changeset && !hidden.has(c.id)) ?? waiting.filter((c) => !hidden.has(c.id)).pop() ?? null;
   const proposal = changeset?.proposals.find((p) => changeset.id === picked?.changeset && p.id === picked.proposal)?.id ?? null;
 
+  const asked = changeset !== null && changeset.id === picked?.changeset;
   useEffect(() => {
     if (!project || !changeset) return setReview(null);
     let alive = true;
@@ -83,14 +112,14 @@ export function useReview(project: Project | undefined, changesets: Changeset[])
       const [removed, added] = [onlyIn(project, after), onlyIn(after, project)];
       const rearranged = !removed.length && !added.length && layout(project) !== layout(after);
       const lengths: [number, number] = [duration(project), duration(after)];
-      setReview({ changeset, focus: { changeset: changeset.id, proposal }, after, removed, added, rearranged, lengths, withEarlier });
+      setReview({ changeset, focus: { changeset: changeset.id, proposal }, asked, after, removed, added, rearranged, lengths, withEarlier });
     };
     // A proposal that no longer fits has nothing to show; the panel says why.
     load().catch(() => alive && setReview(null));
     return () => {
       alive = false;
     };
-  }, [project, changeset, proposal]);
+  }, [project, changeset, proposal, asked]);
 
   const show = useCallback((focus: Focus) => {
     setHidden((h) => new Set([...h].filter((id) => id !== focus.changeset)));

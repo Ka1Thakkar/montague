@@ -5,10 +5,10 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ask, open, save } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
-import { duration as projectDuration, fps as rateFps, projectName, Snapshot, type Edit, type ScriptDoc } from "./project";
+import { duration as projectDuration, fps as rateFps, projectName, Snapshot, type Edit, type Project, type ScriptDoc } from "./project";
 import { Timeline } from "./Timeline";
 import { ReviewBar } from "./ReviewBar";
-import { SHOW_PROPOSAL, useReview, type Focus } from "./review";
+import { SHOW_PROPOSAL, sameMoment, useReview, type Focus } from "./review";
 import { AgentPanel } from "./AgentPanel";
 import { SpeechStatus, useSpeech } from "./Speech";
 import { Settings, type Section } from "./Settings";
@@ -173,31 +173,56 @@ function App() {
   const hasClips = duration > 0;
   const name = projectName(snapshot?.path ?? null);
 
+  // Changeset ids are only unique within a session.
+  const session = snapshot?.session ?? null;
   /// What agents propose, shown on the timeline.
-  const { review, show: showReview, hide: hideReview } = useReview(project, changesets);
+  const { review, show: showReview, hide: hideReview } = useReview(session, project, changesets);
   /// Which side the user picked, for the proposals it was picked for.
   const [side, setSide] = useState<{ key: string; proposed: boolean } | null>(null);
-  const reviewKey = review ? `${review.focus.changeset}-${review.focus.proposal}` : "";
+  const reviewKey = review ? `${session}-${review.focus.changeset}-${review.focus.proposal}` : "";
   // Things removed show on the timeline as it is; things only added, on
-  // the timeline as it would be.
-  const proposedShown =
-    review !== null && (side?.key === reviewKey ? side.proposed : !review.removed.length && (review.added.length > 0 || review.rearranged));
+  // the timeline as it would be. That one also plays, so it only comes up
+  // unasked when there's nothing to interrupt.
+  const onlyAdds = review !== null && !review.removed.length && (review.added.length > 0 || review.rearranged);
+  const proposedShown = review !== null && (side?.key === reviewKey ? side.proposed : onlyAdds && (review.asked || !hasClips));
   const changes = useMemo(
     () => review && (proposedShown ? { kind: "added" as const, spans: review.added } : { kind: "removed" as const, spans: review.removed }),
     [review, proposedShown],
   );
-  /// Playing, seeking and editing are about the timeline as it is, so they
-  /// bring it back rather than act on it out of sight. Says whether it was
-  /// away.
-  const showCurrent = useCallback(() => {
+  /// The project on the timeline and in the preview: as it is, or as the
+  /// shown proposals would leave it.
+  const shown = proposedShown && review ? review.after : project;
+  const shownDuration = shown ? projectDuration(shown) : 0;
+  const playable = shownDuration > 0;
+  /// Edits are to the timeline as it is, so they bring it back rather than
+  /// act on it out of sight, at the same moment or at `at`. Says whether it
+  /// was away.
+  const showCurrent = useCallback((at?: number) => {
     const { proposedShown, reviewKey } = latest.current;
-    if (proposedShown) setSide({ key: reviewKey, proposed: false });
+    if (proposedShown) {
+      landAt.current = at ?? null;
+      setSide({ key: reviewKey, proposed: false });
+    }
     return proposedShown;
   }, []);
+  const landAt = useRef<number | null>(null);
+  /// What the preview was last told to play.
+  const played = useRef<{ session: number | null; key: string | null; project: Project } | null>(null);
   useEffect(() => {
-    if (position.playing) showCurrent();
-  }, [position.playing, showCurrent]);
-  const timelineProject = proposedShown && review ? review.after : project;
+    if (!shown) return;
+    const key = proposedShown ? reviewKey : null;
+    const last = played.current;
+    played.current = { session, key, project: shown };
+    // Changes to either side reach the player from the backend.
+    if ((last?.key ?? null) === key) return;
+    // Another project has no moments in common with the last one.
+    const from = last?.session === session ? last.project : shown;
+    const at = landAt.current ?? sameMoment(from, shown, latest.current.position.time);
+    landAt.current = null;
+    setPosition((p) => ({ ...p, time: at }));
+    const focus = proposedShown ? review!.focus : { changeset: null, proposal: null };
+    invoke("project_play", { ...focus, at }).catch((e) => setError(String(e)));
+  }, [session, shown, proposedShown, reviewKey, review]);
   useEffect(() => {
     const asked = listen<Focus>(SHOW_PROPOSAL, (e) => {
       setPage("edit");
@@ -247,11 +272,12 @@ function App() {
 
   // Loop over the marked range, or the whole timeline when unmarked.
   useEffect(() => {
-    const start = marks.in ?? 0;
-    const end = Math.min(marks.out ?? duration, duration);
+    // The marks are on the timeline as it is.
+    const start = proposedShown ? 0 : (marks.in ?? 0);
+    const end = proposedShown ? shownDuration : Math.min(marks.out ?? shownDuration, shownDuration);
     const range = looping && end > start ? [start, end] : null;
     invoke("preview_set_loop", { range }).catch(fail);
-  }, [looping, marks, duration, fail]);
+  }, [looping, marks, shownDuration, proposedShown, fail]);
 
   useEffect(() => {
     invoke("proxy_set_enabled", { enabled: useProxies }).catch(fail);
@@ -403,18 +429,21 @@ function App() {
   // Marks snap to the frame on screen. A start after the end (or the
   // reverse) clears the other mark, as in other editors.
   const frameTime = () => Math.round(latest.current.position.time * latest.current.fps) / latest.current.fps;
+  // The marks are on the timeline as it is, so they bring it back too.
   const markIn = () => {
+    if (showCurrent()) return;
     const t = frameTime();
     setMarks((m) => ({ in: t, out: m.out !== null && m.out > t ? m.out : null }));
   };
   const markOut = () => {
+    if (showCurrent()) return;
     const t = frameTime();
     setMarks((m) => ({ out: t, in: m.in !== null && m.in < t ? m.in : null }));
   };
   const clearMarks = () => setMarks({ in: null, out: null });
   const goToMark = (which: "in" | "out") => {
     const t = latest.current.marks[which];
-    if (t !== null) latest.current.seekTo(t);
+    if (t !== null && !showCurrent(t)) latest.current.seekTo(t);
   };
 
   const commitTypedTime = () => {
@@ -451,15 +480,15 @@ function App() {
   const redo = () => history("redo");
 
   const togglePlay = useCallback(() => {
-    if (!latest.current.hasClips) return;
+    if (!latest.current.playable) return;
     invoke(latest.current.position.playing ? "preview_pause" : "preview_play").catch(fail);
   }, [fail]);
 
   // J and L play backwards and forwards, faster on each press; K stops.
   const shuttle = useCallback(
     (direction: 1 | -1) => {
-      const { hasClips, position } = latest.current;
-      if (!hasClips) return;
+      const { playable, position } = latest.current;
+      if (!playable) return;
       invoke("preview_shuttle", { rate: nextShuttleRate(position.playing, position.rate, direction) }).catch(fail);
     },
     [fail],
@@ -467,12 +496,11 @@ function App() {
 
   const seekTo = useCallback(
     (time: number) => {
-      showCurrent();
-      const t = Math.min(Math.max(0, time), latest.current.duration);
+      const t = Math.min(Math.max(0, time), latest.current.shownDuration);
       setPosition((p) => ({ ...p, time: t }));
       invoke("preview_seek", { time: t }).catch(fail);
     },
-    [fail, showCurrent],
+    [fail],
   );
 
   // Handlers read the latest state through a ref, so listeners are attached
@@ -500,8 +528,8 @@ function App() {
     settings: () => setSettings((s) => s ?? "Appearance"),
     toggle_safe_areas: () => setGuides((g) => !g),
   };
-  const latest = useRef({ snapshot, selection, position, duration, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, typedTime, page, useProxies, settings, proposedShown, reviewKey });
-  latest.current = { snapshot, selection, position, duration, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, typedTime, page, useProxies, settings, proposedShown, reviewKey };
+  const latest = useRef({ snapshot, selection, position, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, typedTime, page, useProxies, settings, proposedShown, reviewKey, playable, shownDuration });
+  latest.current = { snapshot, selection, position, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, typedTime, page, useProxies, settings, proposedShown, reviewKey, playable, shownDuration };
 
   useEffect(() => {
     const changes = listen<Snapshot>("project://changed", (e) => applySnapshot(e.payload));
@@ -580,7 +608,7 @@ function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const { position, togglePlay, shuttle, seekTo, toggleMute, actions, fps, duration } = latest.current;
+      const { position, togglePlay, shuttle, seekTo, toggleMute, actions, fps, shownDuration } = latest.current;
       // Keys typed into the script, a field or anything editable are text.
       if (latest.current.page === "script" || latest.current.settings) return;
       const target = e.target instanceof HTMLElement ? e.target : null;
@@ -621,7 +649,7 @@ function App() {
           seekTo(0);
           break;
         case "End":
-          seekTo(duration);
+          seekTo(shownDuration);
           break;
         case "KeyS":
           if (!e.repeat && !e.shiftKey) actions.split();
@@ -751,11 +779,11 @@ function App() {
               project={project ?? null}
               cues={project?.cues ?? []}
               proposed={proposedCues}
-              session={snapshot?.session ?? null} onSave={saveProject} onError={fail}
+              session={session} onSave={saveProject} onError={fail}
               onFirstCut={buildFirstCut}
               onJump={(time) => {
                 setPage("edit");
-                seekTo(time);
+                if (!showCurrent(time)) seekTo(time);
               }}
             />
           ) : (
@@ -763,7 +791,7 @@ function App() {
               <div className="viewer">
                 {/* Transparent: the wgpu view below the webview shows through here. */}
                 <div className="preview-hole" ref={holeRef}>
-                  {guides && hasClips && previewHost === "main" && project && (
+                  {guides && playable && previewHost === "main" && project && (
                     <SafeAreas width={project.settings.width} height={project.settings.height} />
                   )}
                   {previewHost !== "main" && (
@@ -772,7 +800,7 @@ function App() {
                       <button onClick={() => invoke("preview_attach").catch(fail)}>Bring it back</button>
                     </div>
                   )}
-                  {snapshot && !hasClips && (
+                  {snapshot && !playable && (
                     <div className="empty">
                       <p>Drop video or audio here, or import it.</p>
                       <p className="hint">
@@ -783,19 +811,19 @@ function App() {
                   )}
                 </div>
                 <div className="transport">
-                  <button className="ghost icon" onClick={() => step(-1)} disabled={!hasClips} aria-label="Back one frame" title="Back one frame (←)">
+                  <button className="ghost icon" onClick={() => step(-1)} disabled={!playable} aria-label="Back one frame" title="Back one frame (←)">
                     <Icon name="back" />
                   </button>
-                  <button className="ghost icon" onClick={togglePlay} disabled={!hasClips} aria-label={position.playing ? "Pause" : "Play"} title="Play or pause (Space); J, K and L shuttle">
+                  <button className="ghost icon" onClick={togglePlay} disabled={!playable} aria-label={position.playing ? "Pause" : "Play"} title="Play or pause (Space); J, K and L shuttle">
                     <Icon name={position.playing ? "pause" : "play"} />
                   </button>
-                  <button className="ghost icon" onClick={() => step(1)} disabled={!hasClips} aria-label="Forward one frame" title="Forward one frame (→)">
+                  <button className="ghost icon" onClick={() => step(1)} disabled={!playable} aria-label="Forward one frame" title="Forward one frame (→)">
                     <Icon name="forward" />
                   </button>
                   {typedTime === null ? (
                     <button
                       className="timecode tc"
-                      disabled={!hasClips}
+                      disabled={!playable}
                       title="Type a timecode to jump to it"
                       onClick={() => setTypedTime(formatTime(position.time, fps))}
                     >
@@ -817,7 +845,7 @@ function App() {
                       }}
                     />
                   )}
-                  <span className="faint mono">/ {formatTime(duration, fps)}</span>
+                  <span className="faint mono">/ {formatTime(shownDuration, fps)}</span>
                   {position.playing && position.rate !== 1 && (
                     <span className="mono speed" title="J and L change the speed; K stops">
                       {position.rate < 0 ? "◀" : "▶"} {Math.abs(position.rate)}×
@@ -827,7 +855,7 @@ function App() {
                   <button
                     className="ghost"
                     onClick={() => setLooping((l) => !l)}
-                    disabled={!hasClips}
+                    disabled={!playable}
                     aria-pressed={looping}
                     title={`Loop playback over the marked range, or the whole timeline (⌘L)${
                       marks.in !== null || marks.out !== null ? "" : "; mark a range with I and O"
@@ -895,10 +923,10 @@ function App() {
                     onHide={() => hideReview(review.changeset.id)}
                   />
                 )}
-                {snapshot && timelineProject && (
+                {snapshot && shown && (
                   <Timeline
-                    project={timelineProject}
-                    duration={proposedShown ? projectDuration(timelineProject) : duration}
+                    project={shown}
+                    duration={shownDuration}
                     fps={fps}
                     time={position.time}
                     playing={position.playing}
@@ -933,7 +961,7 @@ function App() {
           )}
           <AgentPanel
             changesets={changesets}
-            session={snapshot?.session ?? null}
+            session={session}
             shown={agentShown && !agentDetached}
             onError={fail}
             onDetach={detachAgent}

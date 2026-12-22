@@ -21,7 +21,9 @@ use crate::project::Project;
 pub enum PlayerCmd {
     /// Plays this version of the project from now on, keeping the playhead
     /// where it is (within the new length) and playing on if it was.
-    SetProject(Arc<Project>),
+    /// The project to play, from timeline time `at` when given; otherwise
+    /// from where the playhead is.
+    SetProject { project: Arc<Project>, at: Option<f64> },
     Play,
     /// Plays at this speed: 2 is twice as fast, -1 backwards. Sound plays
     /// only at normal speed. 1 is the same as [`PlayerCmd::Play`].
@@ -182,7 +184,7 @@ impl<R: tauri::Runtime> Player<R> {
         // out again from where it leaves things.
         self.loop_due = None;
         match cmd {
-            PlayerCmd::SetProject(project) => self.set_project(project),
+            PlayerCmd::SetProject { project, at } => self.set_project(project, at),
             PlayerCmd::Shuttle(rate) if rate != 1.0 => {
                 let rate = rate.clamp(-MAX_RATE, MAX_RATE);
                 if self.video.is_some() && rate != 0.0 {
@@ -288,8 +290,8 @@ impl<R: tauri::Runtime> Player<R> {
         }
     }
 
-    fn set_project(&mut self, project: Arc<Project>) {
-        let t = self.at();
+    fn set_project(&mut self, project: Arc<Project>, at: Option<f64>) {
+        let t = at.unwrap_or_else(|| self.at());
         let audio = self.audio.format().map(|(rate, channels)| {
             Box::new(TimelineAudio::new(project.clone(), rate, channels)) as Box<dyn super::audio::AudioSource>
         });
@@ -650,7 +652,7 @@ mod tests {
         let wanted = original.clone();
         let paths: MediaPaths = Arc::new(move |p: &Path| (p == wanted).then(|| proxy.clone()));
         player.handle(PlayerCmd::SetMediaPaths(Some(paths)), &rx);
-        player.handle(PlayerCmd::SetProject(Arc::new(p)), &rx);
+        player.handle(PlayerCmd::SetProject { project: Arc::new(p.clone()), at: None }, &rx);
         player.handle(PlayerCmd::Seek(0.4), &rx);
         let width = |player: &Player<_>| player.slot.take().map(|f| f.planes[0].width);
         assert_eq!(width(&player), Some(960));
@@ -664,6 +666,14 @@ mod tests {
         player.handle(PlayerCmd::SetMediaPaths(None), &rx);
         assert_eq!(width(&player), Some(1280));
         assert_eq!(player.upgrade, None);
+
+        // Another version of the project, from a time of its own: playback
+        // carries on from there.
+        player.handle(PlayerCmd::Play, &rx);
+        let cut = edit::ripple_delete(&p, Time::ZERO, Time::from_secs_f64(0.2)).unwrap();
+        p.apply_all(cut).unwrap();
+        player.handle(PlayerCmd::SetProject { project: Arc::new(p), at: Some(0.2) }, &rx);
+        assert_eq!((player.shown, player.playing), (Some(0.2), true));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -711,7 +721,7 @@ mod tests {
             counter.fetch_add(1, Ordering::SeqCst);
         });
         let (tx, rx) = mpsc::channel();
-        player.handle(PlayerCmd::SetProject(Arc::new(p)), &rx);
+        player.handle(PlayerCmd::SetProject { project: Arc::new(p), at: None }, &rx);
         player.handle(PlayerCmd::SetLoop(Some((0.4, 0.44))), &rx);
         player.handle(PlayerCmd::Seek(0.4), &rx);
         let before = seeks.load(Ordering::SeqCst);
@@ -770,7 +780,7 @@ mod tests {
 
         let mut player = player();
         let (_tx, rx) = mpsc::channel();
-        player.handle(PlayerCmd::SetProject(Arc::new(p)), &rx);
+        player.handle(PlayerCmd::SetProject { project: Arc::new(p), at: None }, &rx);
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let record = seen.clone();
         player.app.listen_any("preview://position", move |e| {
