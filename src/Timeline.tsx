@@ -62,6 +62,9 @@ type Props = {
   dropping: (Drop & { media: Media }) | null;
   /// Buttons for the bar above it, and what goes under that bar.
   tools: ReactNode;
+  /// In a window of its own, with the tools for its title bar.
+  solo: boolean;
+  onDetach?: () => void;
   notice: ReactNode;
 };
 
@@ -237,7 +240,7 @@ const TrackHead = memo(function TrackHead({ track, onEdit }: { track: Track; onE
   );
 });
 
-export function Timeline({ project, duration, fps, selection, onSelect, onSeek, onEdit, onTransition, marks, fitKey, cuts, changes, picture, dropAt, dropping, tools, notice }: Props) {
+export function Timeline({ project, duration, fps, selection, onSelect, onSeek, onEdit, onTransition, marks, fitKey, cuts, changes, picture, dropAt, dropping, tools, solo, onDetach, notice }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const [pps, setPps] = useState(50);
@@ -730,13 +733,18 @@ export function Timeline({ project, duration, fps, selection, onSelect, onSeek, 
 
   return (
     <div className="tl-main">
-      <div className="tl-tools">
+      <div className="tl-tools" data-tauri-drag-region={solo || undefined}>
         {tools}
         <span className="spacer" />
         <Zoom pps={pps} least={duration > 0 ? fitted(view.width) : pps} most={maxPps} onZoom={(to) => zoomAround(to / pps)} />
         <button className="ghost" onClick={fit} disabled={duration <= 0} title="Fit the whole timeline (⇧Z)">
           Fit
         </button>
+        {onDetach && (
+          <button className="ghost icon" onClick={onDetach} aria-label="Pop out the timeline" title="Open the timeline in a window of its own, for another screen (⇧⌥⌘4). Closing it puts it back.">
+            <Icon name="pop" />
+          </button>
+        )}
       </div>
       {notice}
       <div

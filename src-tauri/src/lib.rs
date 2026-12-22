@@ -9,6 +9,7 @@ pub mod export;
 pub mod index;
 mod layout;
 pub mod mcp;
+mod panels;
 pub mod preview;
 pub mod project;
 pub mod proxy;
@@ -39,7 +40,7 @@ pub fn run() {
                 // The others go with it, so Montague quits.
                 "main" => {
                     windows::quitting(window.app_handle());
-                    for label in [preview::PREVIEW_WINDOW, agents::AGENT_WINDOW] {
+                    for label in panels::labels().chain([preview::PREVIEW_WINDOW]) {
                         if let Some(other) = window.app_handle().get_webview_window(label) {
                             let _ = other.destroy();
                         }
@@ -51,9 +52,9 @@ pub fn run() {
                         eprintln!("[preview] {e}");
                     }
                 }
-                agents::AGENT_WINDOW => {
-                    windows::changed(window.app_handle(), window.label());
-                    let _ = tauri::Emitter::emit(window.app_handle(), "agent-window://closed", ());
+                label if panels::labels().any(|l| l == label) => {
+                    windows::changed(window.app_handle(), label);
+                    panels::closed(window.app_handle(), label);
                 }
                 _ => {}
             },
@@ -80,8 +81,9 @@ pub fn run() {
             preview::preview_attach,
             preview::preview_displays,
             preview::preview_fullscreen,
-            agents::agent_detach,
-            agents::agent_detached,
+            panels::panel_open,
+            panels::panel_close,
+            panels::panels_open,
             preview::preview_play,
             preview::preview_shuttle,
             preview::preview_set_speed,

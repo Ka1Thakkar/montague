@@ -203,14 +203,14 @@ export function AgentPanel({
 
   return (
     <aside className={onDetach ? "agent" : "agent standalone"} hidden={!shown}>
-      <div className="agent-head">
+      <div className="agent-head" data-tauri-drag-region={onDetach ? undefined : true}>
         {head ?? <span className="agent-title">Agent</span>}
         <span className="spacer" />
         <button className="ghost icon" onClick={newConversation} aria-label="New conversation" title="Start another conversation; others carry on">
           <Icon name="plus" />
         </button>
         {onDetach && (
-          <button className="ghost icon" onClick={onDetach} aria-label="Pop out" title="Open the agent panel in a window of its own, for another screen">
+          <button className="ghost icon" onClick={onDetach} aria-label="Pop out" title="Open the agent panel in a window of its own, for another screen (⇧⌥⌘3)">
             <Icon name="pop" />
           </button>
         )}

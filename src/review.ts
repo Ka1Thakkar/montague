@@ -1,9 +1,11 @@
 // What an agent's proposals would do to the timeline, worked out by
 // comparing the project with a preview of it with them applied.
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emit } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { useShared } from "./shared";
 import { duration, FLICKS_PER_SECOND, secs, shownAt, sourceOut, speedOf, type Changeset, type Clip, type Project } from "./project";
 
 /// A stretch of a track (timeline seconds) that only one side has.
@@ -117,16 +119,27 @@ export function sameMoment(from: Project, to: Project, t: number): number {
 }
 
 /// The proposals being shown on the timeline, or null when none are.
+/// Runs `reset` in the main window when another project takes the place of
+/// one that was open.
+export function useNewSession(session: number | null, reset: () => void) {
+  const last = useRef(session);
+  useLayoutEffect(() => {
+    const before = last.current;
+    last.current = session;
+    if (before !== null && before !== session && getCurrentWindow().label === "main") reset();
+  });
+}
+
 /// Waiting changesets show themselves unless the user hides them.
 export function useReview(session: number | null, project: Project | undefined, changesets: Changeset[]) {
-  const [picked, setPicked] = useState<Focus | null>(null);
-  const [hidden, setHidden] = useState<Set<number>>(new Set());
+  const [picked, setPicked] = useShared<Focus | null>("review.focus", null);
+  const [hidden, setHidden] = useShared<Set<number>>("review.hidden", () => new Set());
   const [review, setReview] = useState<Review | null>(null);
   // Changeset ids are only unique within a session.
-  useEffect(() => {
+  useNewSession(session, () => {
     setPicked(null);
     setHidden(new Set());
-  }, [session]);
+  });
 
   const waiting = changesets.filter((c) => c.proposals.length > 0);
   const changeset =
@@ -156,7 +169,7 @@ export function useReview(session: number | null, project: Project | undefined, 
   const show = useCallback((focus: Focus) => {
     setHidden((h) => new Set([...h].filter((id) => id !== focus.changeset)));
     setPicked(focus);
-  }, []);
-  const hide = useCallback((id: number) => setHidden((h) => new Set(h).add(id)), []);
+  }, [setHidden, setPicked]);
+  const hide = useCallback((id: number) => setHidden((h) => new Set(h).add(id)), [setHidden]);
   return { review, show, hide };
 }

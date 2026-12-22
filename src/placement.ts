@@ -3,6 +3,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { useShared } from "./shared";
 import type { Clip, Placement, PlacementChange, Project, Title } from "./project";
 
 export const FILLING: Placement = { x: 0, y: 0, scale: 1, rotation: 0, opacity: 1, crop: { left: 0, top: 0, right: 0, bottom: 0 } };
@@ -58,7 +59,7 @@ export function shapeOf(project: Project, clip: Clip) {
 /// A placement being dragged or slid to: the preview draws it at once, and
 /// it becomes an edit, one step of undo, when let go.
 export function usePlacing(project: Project | undefined, fail: (e: unknown) => void) {
-  const [tried, setTried] = useState<{ clip: number; placement: Placement } | null>(null);
+  const [tried, setTried] = useShared<{ clip: number; placement: Placement } | null>("tried", null);
   const due = useRef(0);
   const show = useCallback(
     (clip: number, placement: Placement | null) => {
@@ -73,7 +74,7 @@ export function usePlacing(project: Project | undefined, fail: (e: unknown) => v
       setTried(placement && { clip, placement });
       show(clip, placement);
     },
-    [show],
+    [show, setTried],
   );
   const place = useCallback(
     async (clips: number[], change: PlacementChange, reset = false) => {
@@ -83,10 +84,10 @@ export function usePlacing(project: Project | undefined, fail: (e: unknown) => v
       setTried(null);
       show(clips[0], null);
     },
-    [fail, show],
+    [fail, show, setTried],
   );
   // The project changed some other way, such as an undo, mid-drag.
-  useEffect(() => setTried(null), [project]);
+  useEffect(() => setTried(null), [project, setTried]);
   useEffect(() => () => cancelAnimationFrame(due.current), []);
   return { tried, attempt, place };
 }

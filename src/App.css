@@ -4085,3 +4085,39 @@ div.insp-value {
     border-color: var(--accent);
   }
 }
+
+/* A panel in a window of its own (see panels.ts): its heading is the title
+   bar. */
+.app.solo {
+  border: none;
+  background: var(--panel);
+}
+
+.app.solo > section,
+.app.solo > .inspector {
+  flex: 1 1 0;
+  min-height: 0;
+  border-radius: 0;
+}
+
+.mac .app.solo :is(.bin-head, .agent-head, .tl-tools),
+.mac .agent-window .agent-head {
+  padding-left: 80px;
+}
+
+.app.solo :is(.bin, .tl-tools),
+.app.solo .bin::before {
+  border-radius: 0;
+}
+
+/* Where the timeline was. */
+.timeline-away {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  height: 40px;
+  background: var(--ground);
+  color: var(--text-dim);
+}

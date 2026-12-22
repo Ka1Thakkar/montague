@@ -48,6 +48,7 @@ export function MediaBin({
   onPlace,
   onRelink,
   onCarry,
+  onDetach,
   onClose,
 }: {
   project: Project;
@@ -59,7 +60,9 @@ export function MediaBin({
   onRelink: (media: Media) => void;
   /// A file was pressed, and may be dragged to the timeline.
   onCarry: (e: React.PointerEvent, media: Media) => void;
-  onClose: () => void;
+  /// Both missing when it is in a window of its own.
+  onDetach?: () => void;
+  onClose?: () => void;
 }) {
   const [picked, setPicked] = useState<number | null>(null);
   const uses = useMemo(() => {
@@ -77,15 +80,22 @@ export function MediaBin({
   const lost = chosen !== undefined && missing.has(chosen.id);
   return (
     <section className="bin" aria-label="Media">
-      <div className="bin-head">
+      <div className="bin-head" data-tauri-drag-region={onClose ? undefined : true}>
         <b>Media</b>
         <span className="spacer" />
         <button className="ghost icon" onClick={onImport} aria-label="Add files to the project" title="Add files to the project, without putting them on the timeline">
           <Icon name="plus" />
         </button>
-        <button className="ghost icon" onClick={onClose} aria-label="Hide the media" title="Hide the media">
-          <Icon name="close" />
-        </button>
+        {onDetach && (
+          <button className="ghost icon" onClick={onDetach} aria-label="Pop out" title="Open the media in a window of its own, for another screen (⇧⌥⌘1). Closing it puts it back.">
+            <Icon name="pop" />
+          </button>
+        )}
+        {onClose && (
+          <button className="ghost icon" onClick={onClose} aria-label="Hide the media" title="Hide the media">
+            <Icon name="close" />
+          </button>
+        )}
       </div>
       <div className="bin-list" role="listbox" aria-label="Files" onPointerDown={(e) => e.target === e.currentTarget && setPicked(null)}>
         {files.length === 0 && <p className="faint">Files you add show up here.</p>}

@@ -521,7 +521,23 @@ pub fn menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         .build()?;
     menu.append(&view)?;
 
-    let window = SubmenuBuilder::new(app, "Window").minimize().fullscreen().build()?;
+    // Shift with a panel's key puts it in a window of its own, or back.
+    let pop_out = SubmenuBuilder::new(app, "Pop Out or Put Back")
+        .item(&item("pop_media", "Media", Some("CmdOrCtrl+Alt+Shift+1"))?)
+        .item(&item("pop_inspector", "Inspector", Some("CmdOrCtrl+Alt+Shift+2"))?)
+        .item(&item("pop_agent", "Agent", Some("CmdOrCtrl+Alt+Shift+3"))?)
+        .item(&item("pop_timeline", "Timeline", Some("CmdOrCtrl+Alt+Shift+4"))?)
+        .item(&item("pop_preview", "Preview", Some("CmdOrCtrl+Alt+Shift+5"))?)
+        .build()?;
+    let window = SubmenuBuilder::new(app, "Window")
+        .minimize()
+        .fullscreen()
+        .separator()
+        .item(&item("show_media", "Media", Some("CmdOrCtrl+Alt+1"))?)
+        .item(&item("show_inspector", "Inspector", Some("CmdOrCtrl+Alt+2"))?)
+        .item(&item("show_agent", "Agent", Some("CmdOrCtrl+Alt+3"))?)
+        .item(&pop_out)
+        .build()?;
     menu.append(&window)?;
     Ok(menu)
 }
@@ -535,7 +551,11 @@ pub fn on_menu_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
         }
         return;
     }
-    let _ = app.emit("menu", id);
+    // To the window in front, when it has clips to edit. Where the panels go
+    // is the main one's to say.
+    let panels = id.starts_with("show_") || id.starts_with("pop_");
+    let front = app.webview_windows().into_iter().find(|(label, w)| !panels && crate::panels::takes_edits(label) && w.is_focused().unwrap_or(false));
+    let _ = app.emit_to(front.map_or("main".into(), |(label, _)| label), "menu", id);
 }
 
 #[cfg(test)]

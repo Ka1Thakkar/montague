@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { emit, listen } from "@tauri-apps/api/event";
+import { emit, emitTo, listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { getCurrentWindow, Window } from "@tauri-apps/api/window";
 import { ask, open, save } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { duration as projectDuration, formatTime, FLICKS_PER_SECOND, fps as rateFps, baseName, projectName, secs, Snapshot, type Copied, type Edit, type Media, type Project, type ScriptDoc, type TitleStyle } from "./project";
 import { Timeline, type Drop } from "./Timeline";
 import { ReviewBar } from "./ReviewBar";
-import { SHOW_PROPOSAL, sameMoment, useReview, type Focus } from "./review";
+import { CARRIES, useAway, useCarryIn, type Carry, type Panel } from "./panels";
+import { SHOW_PROPOSAL, sameMoment, useNewSession, useReview, type Focus } from "./review";
+import { followShared, useShared } from "./shared";
 import { AgentPanel } from "./AgentPanel";
 import { SpeechStatus, useSpeech } from "./Speech";
 import { Settings, type Section } from "./Settings";
@@ -55,6 +57,9 @@ type Page = "script" | "edit";
 /// Menu actions that act on the timeline; on the Script page they'd change
 /// something out of sight, so they wait for the Edit page.
 const TIMELINE_ACTIONS = new Set(["import_on_top", "add_title", "split", "delete", "ripple_delete", "detach_sound", "freeze", "paste_insert", "duplicate", "mark_in", "mark_out", "clear_marks", "go_in", "go_out", "toggle_loop", "toggle_safe_areas"]);
+
+/// Menu actions that open something over the main window's page.
+const DIALOG_ACTIONS = new Set(["export", "project_settings", "settings"]);
 
 const DOCKS_KEY = "montague.docks";
 /// Whether the agent panel is open, for each page.
@@ -118,10 +123,14 @@ const firstCutPrompt = (script: ScriptDoc) =>
 
 Read it and say what each cue is. Line it up with the takes, choose the best take of every line, and assemble them in script order. Then tell me which lines have no good take, which shots I still need to supply, and anything else you weren't sure about.`;
 
-function App() {
+/// The main window, or with `panel` just that panel, in a window of its own.
+/// What the user is doing is shared between them (see shared.ts); what comes
+/// of it, such as telling the player where to loop, the main one sees to.
+function App({ panel }: { panel?: Panel }) {
+  const main = panel === undefined;
   const holeRef = useRef<HTMLDivElement>(null);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
-  const [selection, setSelection] = useState<Set<number>>(new Set());
+  const [selection, setSelection] = useShared<Set<number>>("selection", () => new Set());
   const playing = usePlayback((p) => p.playing);
   const rate = usePlayback((p) => p.rate);
   const [error, setError] = useState<string | null>(null);
@@ -129,10 +138,10 @@ function App() {
   const [exporting, setExporting] = useState<number | null>(null);
   const [exported, setExported] = useState<Exported | null>(null);
   /// Range marks (timeline seconds) and whether playback loops over them.
-  const [marks, setMarks] = useState<{ in: number | null; out: number | null }>({ in: null, out: null });
-  const [looping, setLooping] = useState(false);
+  const [marks, setMarks] = useShared<{ in: number | null; out: number | null }>("marks", () => ({ in: null, out: null }));
+  const [looping, setLooping] = useShared("looping", false);
   const [safeAreas, setSafeAreas] = useSafeAreas();
-  const [audio, setAudio] = useState<AudioPrefs>(loadAudioPrefs);
+  const [audio, setAudio] = useShared<AudioPrefs>("audio", loadAudioPrefs);
   /// Proxy status by media file path, and whether the preview uses them.
   const [proxies, setProxies] = useState<Record<string, ProxyStatus>>({});
   const [useProxies, setUseProxies] = useProxiesPref();
@@ -142,49 +151,63 @@ function App() {
   const [settings, setSettings] = useState<Section | null>(null);
   /// A dialog over the page.
   const [dialog, setDialog] = useState<"export" | "project" | null>(null);
-  const [docks, setDocks] = useState<Docks>(loadDocks);
-  /// The agent panel is in a window of its own.
-  const [agentDetached, setAgentDetached] = useState(false);
+  /// Something is over the main window's page: edits wait until it's closed.
+  const [covered, setCovered] = useShared("covered", false);
+  useEffect(() => {
+    if (main) setCovered(settings !== null || dialog !== null);
+  }, [main, settings, dialog, setCovered]);
+  const [docks, setDocks] = useShared<Docks>("docks", loadDocks);
   /// The window the preview picture is in.
   const [previewHost, setPreviewHost] = useState("main");
   const root = useRef<HTMLDivElement>(null);
   const { layout, resize } = useLayout(root);
-  const [page, setPage] = useState<Page>(() => (localStorage.getItem(PAGE_KEY) === "script" ? "script" : "edit"));
-  useEffect(() => localStorage.setItem(PAGE_KEY, page), [page]);
+  const [page, setPage] = useState<Page>(() => (main && localStorage.getItem(PAGE_KEY) === "script" ? "script" : "edit"));
+  useEffect(() => {
+    if (main) localStorage.setItem(PAGE_KEY, page);
+  }, [main, page]);
+  useEffect(followShared, []);
+  const fail = useCallback((e: unknown) => setError(String(e)), []);
+  const away = useAway(fail);
+  const agentDetached = away.includes("agent");
+  const openPanel = useCallback((panel: Panel | "agent") => void invoke("panel_open", { panel }).catch(fail), [fail]);
   const sideShown = docks[page];
-  const setSideShown = useCallback((shown: boolean) => setDocks((d) => ({ ...d, [page]: shown })), [page]);
+  const setSideShown = useCallback((shown: boolean) => setDocks((d) => ({ ...d, [page]: shown })), [page, setDocks]);
   const [chosenSide, setSide] = useSide();
   /// Opens the panel beside the page on one of its tabs.
   const openSide = useCallback(
     (tab: Side) => {
+      // It is open already, and coming to the front would take the keys.
+      if (away.includes(tab)) return;
       setSide(tab);
       setSideShown(true);
     },
-    [setSide, setSideShown],
+    [away, setSide, setSideShown],
   );
   const changesets = snapshot?.changesets ?? [];
 
   useEffect(() => {
+    if (!main) return;
     try {
       localStorage.setItem(DOCKS_KEY, JSON.stringify(docks));
     } catch {
       // Not remembered across launches; the docks still fold.
     }
-  }, [docks]);
+  }, [main, docks]);
 
   const project = snapshot?.project;
   const fps = project ? rateFps(project.settings.rate) : 30;
   const duration = project ? projectDuration(project) : 0;
   const hasClips = duration > 0;
   const name = projectName(snapshot?.path ?? null);
-  const { view, toggle: toggleZoom } = useView(holeRef, project?.settings ?? null, previewHost === "main" && page === "edit");
+  const { view, toggle: toggleZoom } = useView(holeRef, project?.settings ?? null, main && previewHost === "main" && page === "edit");
 
   // Changeset ids are only unique within a session.
   const session = snapshot?.session ?? null;
   /// What agents propose, shown on the timeline.
   const { review, show: showReview, hide: hideReview } = useReview(session, project, changesets);
-  /// Which side the user picked, for the proposals it was picked for.
-  const [picked, setPicked] = useState<{ key: string; proposed: boolean } | null>(null);
+  /// Which side the user picked, for the proposals it was picked for, and
+  /// the moment to be at there if not the same one.
+  const [picked, setPicked] = useShared<{ key: string; proposed: boolean; at?: number } | null>("review.side", null);
   const reviewKey = review ? `${session}-${review.focus.changeset}-${review.focus.proposal}` : "";
   // Things removed show on the timeline as it is; things only added or
   // adjusted, on
@@ -207,17 +230,15 @@ function App() {
   /// was away.
   const showCurrent = useCallback((at?: number) => {
     const { proposedShown, reviewKey } = latest.current;
-    if (proposedShown) {
-      landAt.current = at ?? null;
-      setPicked({ key: reviewKey, proposed: false });
-    }
+    if (proposedShown) setPicked({ key: reviewKey, proposed: false, at });
     return proposedShown;
-  }, []);
-  const landAt = useRef<number | null>(null);
+  }, [setPicked]);
+  /// The pick whose moment has been gone to: it is only for that once.
+  const went = useRef(picked);
   /// What the preview was last told to play.
   const played = useRef<{ session: number | null; key: string | null; project: Project } | null>(null);
   useEffect(() => {
-    if (!shown) return;
+    if (!main || !shown) return;
     const key = proposedShown ? reviewKey : null;
     const last = played.current;
     played.current = { session, key, project: shown };
@@ -225,13 +246,15 @@ function App() {
     if ((last?.key ?? null) === key) return;
     // Another project has no moments in common with the last one.
     const from = last?.session === session ? last.project : shown;
-    const at = landAt.current ?? sameMoment(from, shown, position().time);
-    landAt.current = null;
+    const to = picked !== went.current && picked?.key === reviewKey ? picked.at : undefined;
+    went.current = picked;
+    const at = to ?? sameMoment(from, shown, position().time);
     moveTo(at);
     const focus = proposedShown ? review!.focus : { changeset: null, proposal: null };
     invoke("project_play", { ...focus, at }).catch((e) => setError(String(e)));
-  }, [session, shown, proposedShown, reviewKey, review]);
+  }, [main, session, shown, proposedShown, reviewKey, review, picked]);
   useEffect(() => {
+    if (!main) return;
     const asked = listen<Focus>(SHOW_PROPOSAL, (e) => {
       setPage("edit");
       showReview(e.payload);
@@ -239,9 +262,8 @@ function App() {
     return () => {
       asked.then((f) => f());
     };
-  }, [showReview]);
+  }, [main, showReview]);
 
-  const fail = useCallback((e: unknown) => setError(String(e)), []);
   useEffect(() => {
     if (!error) return;
     const timer = setTimeout(() => setError(null), 6000);
@@ -249,66 +271,65 @@ function App() {
   }, [error]);
 
   // Snapshots can arrive out of order (the first fetch races the change
-  // events): keep only the newest. A different project starts with nothing
-  // selected, even if its clip ids happen to match the old one's.
-  const applySnapshot = useCallback((next: Snapshot) => {
-    setSnapshot((current) => {
-      if (current && next.seq < current.seq) return current;
-      if (!current || current.session !== next.session) {
-        setSelection(new Set());
-        setMarks({ in: null, out: null });
-      }
-      return next;
-    });
-  }, []);
+  // events): keep only the newest.
+  const applySnapshot = useCallback((next: Snapshot) => setSnapshot((current) => (current && next.seq < current.seq ? current : next)), []);
+  // A different project starts with nothing selected, even if its clip ids
+  // happen to match the old one's.
+  useNewSession(session, () => {
+    setSelection(new Set());
+    setMarks({ in: null, out: null });
+  });
 
   // Drop selected clips that an edit (or undo) removed.
   useEffect(() => {
-    if (!project) return;
+    if (!main || !project) return;
     const ids = new Set(project.tracks.flatMap((t) => t.clips.map((c) => c.id)));
     setSelection((s) => {
       const kept = new Set([...s].filter((id) => ids.has(id)));
       return kept.size === s.size ? s : kept;
     });
-  }, [project]);
+  }, [main, project, setSelection]);
 
   useEffect(() => {
+    if (!main) return;
     getCurrentWindow()
       .setTitle(`${name}${snapshot?.dirty ? " (edited)" : ""} — Montague`)
       .catch(() => {});
-  }, [name, snapshot?.dirty]);
+  }, [main, name, snapshot?.dirty]);
 
   // Loop over the marked range, or the whole timeline when unmarked.
   useEffect(() => {
+    if (!main) return;
     // The marks are on the timeline as it is.
     const start = proposedShown ? 0 : (marks.in ?? 0);
     const end = proposedShown ? shownDuration : Math.min(marks.out ?? shownDuration, shownDuration);
     const range = looping && end > start ? [start, end] : null;
     invoke("preview_set_loop", { range }).catch(fail);
-  }, [looping, marks, shownDuration, proposedShown, fail]);
+  }, [main, looping, marks, shownDuration, proposedShown, fail]);
 
   useEffect(() => {
-    invoke("proxy_set_enabled", { enabled: useProxies }).catch(fail);
-  }, [useProxies, fail]);
+    if (main) invoke("proxy_set_enabled", { enabled: useProxies }).catch(fail);
+  }, [main, useProxies, fail]);
 
   useEffect(() => {
-    invoke("preview_set_speed", { speed }).catch(fail);
-  }, [speed, fail]);
+    if (main) invoke("preview_set_speed", { speed }).catch(fail);
+  }, [main, speed, fail]);
 
   // The backend only knows one number: mute is volume 0.
   useEffect(() => {
+    if (!main) return;
     invoke("preview_set_volume", { volume: audio.muted ? 0 : audio.volume }).catch(fail);
     try {
       localStorage.setItem(AUDIO_PREFS_KEY, JSON.stringify(audio));
     } catch {
       // Not remembered across launches; still applied.
     }
-  }, [audio, fail]);
+  }, [main, audio, fail]);
 
   // Unmuting from a volume of 0 would stay silent, so restore full volume.
   const toggleMute = useCallback(
     () => setAudio((a) => (a.volume === 0 ? { volume: 1, muted: false } : { ...a, muted: !a.muted })),
-    [],
+    [setAudio],
   );
 
   useEffect(() => {
@@ -317,35 +338,24 @@ function App() {
       .then(() => invoke<string>("preview_host"))
       .then(setPreviewHost)
       .catch(fail);
-    const agentClosed = listen("agent-window://closed", () => setAgentDetached(false));
-    // The remembered window layout may open the agent's window at startup.
-    const agentOpened = listen("agent-window://opened", () => setAgentDetached(true));
-    Promise.all([agentClosed, agentOpened])
-      .then(() => invoke<boolean>("agent_detached"))
-      .then(setAgentDetached)
-      .catch(fail);
     return () => {
       host.then((f) => f());
-      agentClosed.then((f) => f());
-      agentOpened.then((f) => f());
     };
   }, [fail]);
 
-  const detachAgent = useCallback(() => {
-    invoke("agent_detach")
-      .then(() => setAgentDetached(true))
-      .catch(fail);
-  }, [fail]);
+  // The Script page covers the picture.
+  useEffect(() => {
+    if (page === "script" && previewHost === "main" && position().playing) invoke("preview_pause").catch(fail);
+  }, [page, previewHost, fail]);
 
   // Keep the native preview view glued to the transparent hole in the page,
   // while the picture is in this window.
   useLayoutEffect(() => {
-    if (previewHost !== "main") return;
+    if (!main || previewHost !== "main") return;
     if (page === "script") {
       // The Script page is opaque and covers the picture, so it stays where
       // it is: coming back then shows it in place at once, where moving it
       // back would leave a frame of see-through window first.
-      if (position().playing) invoke("preview_pause").catch(fail);
       return;
     }
     const hole = holeRef.current;
@@ -372,7 +382,7 @@ function App() {
       window.removeEventListener("resize", send);
       window.removeEventListener(PANELS, send);
     };
-  }, [fail, previewHost, page, binShown, sideShown, agentDetached]);
+  }, [main, fail, previewHost, page, binShown, sideShown, chosenSide, away]);
 
   /// Asks before throwing away unsaved changes.
   const confirmDiscard = useCallback(async () => {
@@ -457,10 +467,23 @@ function App() {
   const [carried, setCarried] = useState<{ media: Media; x: number; y: number; drop: Drop | null } | null>(null);
   const dropping = useMemo(() => (carried?.drop ? { ...carried.drop, media: carried.media } : null), [carried]);
   const dropAt = useRef<((x: number, y: number, media: Media) => Drop | null) | null>(null);
+  /// The same, dragged between windows.
+  const [crossing, setCrossing] = useShared<Carry | null>("carry", null);
+  const hasTimeline = panel === "timeline" || (main && page === "edit" && !away.includes("timeline"));
+  const land = (media: number, to: Drop) => edit({ kind: "placeMedia", media, at: to.at, track: to.track ?? undefined });
+  useCarryIn(crossing, hasTimeline, (at) => {
+    const media = at && project?.media[String(at.media)];
+    const drop = media ? (dropAt.current?.(at.x, at.y, media) ?? null) : null;
+    setCarried(media && drop && !at.done ? { media, x: at.x, y: at.y, drop } : null);
+    if (!at?.done) return;
+    setCrossing(null);
+    if (drop) land(at.media, drop);
+  });
   const carry = (e: React.PointerEvent, media: Media) => {
     if (e.button !== 0) return;
     const [x0, y0, pointer] = [e.clientX, e.clientY, e.pointerId];
     let drop: Drop | null | undefined;
+    let outside: Carry | null = null;
     const move = (m: PointerEvent) => {
       if (m.pointerId !== pointer) return;
       // Let go of where the page couldn't see it.
@@ -468,6 +491,10 @@ function App() {
       if (drop === undefined && Math.hypot(m.clientX - x0, m.clientY - y0) < 4) return;
       drop = dropAt.current?.(m.clientX, m.clientY, media) ?? null;
       setCarried({ media, x: m.clientX, y: m.clientY, drop });
+      // Past this window's edge, one with the timeline may be under it.
+      const inside = m.clientX >= 0 && m.clientY >= 0 && m.clientX < window.innerWidth && m.clientY < window.innerHeight;
+      outside = CARRIES && !hasTimeline && !inside ? { media: media.id, x: m.screenX, y: m.screenY, done: false } : null;
+      setCrossing(outside);
     };
     const finish = (to: Drop | null | undefined) => {
       window.removeEventListener("pointermove", move);
@@ -475,9 +502,15 @@ function App() {
       window.removeEventListener("pointercancel", cancel);
       window.removeEventListener("keydown", key, true);
       setCarried(null);
-      if (to) edit({ kind: "placeMedia", media: media.id, at: to.at, track: to.track ?? undefined });
+      setCrossing(null);
+      if (to) land(media.id, to);
     };
-    const up = (u: PointerEvent) => u.pointerId === pointer && finish(drop);
+    const up = (u: PointerEvent) => {
+      if (u.pointerId !== pointer) return;
+      const over = outside;
+      finish(drop);
+      if (over) setCrossing({ ...over, done: true });
+    };
     const cancel = (c: PointerEvent) => c.pointerId === pointer && finish(null);
     const key = (k: KeyboardEvent) => {
       if (k.key !== "Escape" || drop === undefined) return;
@@ -509,7 +542,7 @@ function App() {
           const media = latest.current.snapshot?.project.media ?? {};
           const back = [...missingBefore.current].filter((id) => !now.has(id) && media[String(id)]);
           for (const id of back) retryMedia(media[String(id)].path);
-          if (back.length) invoke("media_found").catch(() => {});
+          if (main && back.length) invoke("media_found").catch(() => {});
           missingBefore.current = now;
           setMissing(now);
         })
@@ -589,15 +622,15 @@ function App() {
     return clips.length ? clips : null;
   };
   /// Copied clips, and the session their media belongs to.
-  const clipboard = useRef<{ session: number; clips: Copied[] } | null>(null);
+  const [clipboard, setClipboard] = useShared<{ session: number; clips: Copied[] } | null>("clipboard", null);
   const copy = () => {
     const clips = copied();
-    if (clips) clipboard.current = { session: latest.current.snapshot!.session, clips };
+    if (clips) setClipboard({ session: latest.current.snapshot!.session, clips });
     return clips !== null;
   };
   const cut = () => copy() && remove(false);
   const paste = (insert: boolean) => {
-    const held = clipboard.current;
+    const held = clipboard;
     if (held && held.session === latest.current.snapshot?.session)
       edit({ kind: "paste", clips: held.clips, at: position().time, insert });
   };
@@ -669,6 +702,18 @@ function App() {
     [fail],
   );
 
+  const tab: Side = page === "edit" ? chosenSide : "agent";
+  const sideOpen = sideShown && !away.includes(tab) ? tab : undefined;
+  /// Shows or hides a panel; one in a window of its own comes forward.
+  const toggle = (t: Side) => (away.includes(t) ? openPanel(t) : sideOpen === t ? setSideShown(false) : openSide(t));
+  const toggleMedia = () => {
+    if (away.includes("media")) return openPanel("media");
+    setBinShown(page === "script" || !binShown);
+    setPage("edit");
+  };
+  /// Puts a panel in a window of its own, or back.
+  const pop = (t: Panel | "agent") => (away.includes(t) ? void invoke("panel_close", { panel: t }).catch(fail) : openPanel(t));
+
   // Handlers read the latest state through a ref, so listeners are attached
   // once instead of on every position update.
   const actions: Record<string, () => unknown> = {
@@ -679,6 +724,7 @@ function App() {
     import: importMedia,
     import_on_top: importOnTop,
     add_title: () => addTitle(),
+    // These show over the main window's page.
     export: () => latest.current.hasClips && latest.current.exporting === null && setDialog("export"),
     project_settings: () => setDialog("project"),
     undo,
@@ -703,9 +749,30 @@ function App() {
     toggle_proxies: () => setUseProxies(!latest.current.useProxies),
     settings: () => setSettings((s) => s ?? "Appearance"),
     toggle_safe_areas: () => setSafeAreas(!latest.current.safeAreas),
+    show_media: toggleMedia,
+    show_inspector: () => {
+      if (page === "script" && !away.includes("inspector")) {
+        setPage("edit");
+        setSide("inspector");
+        setDocks((d) => ({ ...d, edit: true }));
+      } else toggle("inspector");
+    },
+    show_agent: () => toggle("agent"),
+    pop_media: () => pop("media"),
+    pop_inspector: () => pop("inspector"),
+    pop_agent: () => pop("agent"),
+    pop_timeline: () => pop("timeline"),
+    pop_preview: () => invoke(previewHost === "main" ? "preview_detach" : "preview_attach").catch(fail),
   };
-  const latest = useRef({ snapshot, selection, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, page, useProxies, safeAreas, settings, dialog, proposedShown, reviewKey, playable, shownDuration });
-  latest.current = { snapshot, selection, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, page, useProxies, safeAreas, settings, dialog, proposedShown, reviewKey, playable, shownDuration };
+  /// Runs an action in the main window, in front.
+  const inMain = (action: string) => {
+    emitTo("main", "menu", action)
+      .then(() => Window.getByLabel("main"))
+      .then((w) => w?.setFocus())
+      .catch(fail);
+  };
+  const latest = useRef({ snapshot, selection, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, page, useProxies, safeAreas, settings, dialog, covered, proposedShown, reviewKey, playable, shownDuration });
+  latest.current = { snapshot, selection, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, page, useProxies, safeAreas, settings, dialog, covered, proposedShown, reviewKey, playable, shownDuration };
 
   useEffect(() => {
     const changes = listen<Snapshot>("project://changed", (e) => applySnapshot(e.payload));
@@ -713,7 +780,7 @@ function App() {
     changes
       .then(() => invoke<Snapshot>("project_snapshot"))
       .then(applySnapshot)
-      .then(offerRecovery)
+      .then(() => (main ? offerRecovery() : undefined))
       .catch(fail);
     const proxyEvents = listen<ProxyEvent>("proxy://status", (e) => {
       const { original, ...status } = e.payload;
@@ -732,8 +799,10 @@ function App() {
     const unlisten = [
       changes,
       listen<Position>("preview://position", (e) => setPosition(e.payload)),
-      listen<string>("preview://error", (e) => setError(e.payload)),
-      listen<string>("menu", (e) => {
+      // Those the backend sends this window, not the ones for another.
+      getCurrentWindow().listen<string>("menu", (e) => {
+        if (!main && DIALOG_ACTIONS.has(e.payload)) return inMain(e.payload);
+        if (!main && latest.current.covered) return;
         if (latest.current.page === "script" && TIMELINE_ACTIONS.has(e.payload)) return;
         // Settings sits over the page; edits wait until it's closed.
         if (latest.current.dialog) return;
@@ -741,16 +810,6 @@ function App() {
         latest.current.actions[e.payload]?.();
       }),
       proxyEvents,
-      listen<{ fraction: number }>("export://progress", (e) => setExporting(e.payload.fraction)),
-      listen<Exported>("export://done", (e) => {
-        setExporting(null);
-        setExported(e.payload);
-      }),
-      listen("export://cancelled", () => setExporting(null)),
-      listen<string>("export://failed", (e) => {
-        setExporting(null);
-        setError(e.payload);
-      }),
       getCurrentWebview().onDragDropEvent((e) => {
         if (e.payload.type !== "drop") return;
         const paths = e.payload.paths;
@@ -762,6 +821,20 @@ function App() {
           const unplaced = document.elementFromPoint(at.x, at.y)?.closest(".bin") != null;
           latest.current.importPaths(paths, undefined, unplaced);
         }
+      }),
+    ];
+    // What is about all of Montague shows in the main window.
+    if (main) unlisten.push(
+      listen<string>("preview://error", (e) => setError(e.payload)),
+      listen<{ fraction: number }>("export://progress", (e) => setExporting(e.payload.fraction)),
+      listen<Exported>("export://done", (e) => {
+        setExporting(null);
+        setExported(e.payload);
+      }),
+      listen("export://cancelled", () => setExporting(null)),
+      listen<string>("export://failed", (e) => {
+        setExporting(null);
+        setError(e.payload);
       }),
       getCurrentWindow().onCloseRequested(async (e) => {
         if (latest.current.exporting !== null) {
@@ -786,15 +859,15 @@ function App() {
           if (!discard) e.preventDefault();
         }
       }),
-    ];
+    );
     return () => unlisten.forEach((p) => p.then((f) => f()));
-  }, [fail, applySnapshot]);
+  }, [main, fail, applySnapshot]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const { togglePlay, shuttle, seekTo, toggleMute, actions, fps, shownDuration } = latest.current;
       // Keys typed into the script, a field or anything editable are text.
-      if (latest.current.page === "script" || latest.current.settings || latest.current.dialog) return;
+      if (latest.current.page === "script" || latest.current.covered) return;
       const target = e.target instanceof HTMLElement ? e.target : null;
       if (target?.closest(TEXT)) return;
       // So has a control reached in the inspector; Escape leaves it.
@@ -875,9 +948,9 @@ function App() {
     window.addEventListener("keydown", onKey);
     // Picked from the Edit menu, they come as these instead.
     const onClipboard = (e: ClipboardEvent) => {
-      const { page, settings, dialog, actions } = latest.current;
+      const { page, covered, actions } = latest.current;
       const target = e.target instanceof HTMLElement ? e.target : null;
-      if (page === "script" || settings || dialog || target?.closest(TEXT)) return;
+      if (page === "script" || covered || target?.closest(TEXT)) return;
       if (e.type === "copy" && window.getSelection()?.isCollapsed === false) return;
       e.preventDefault();
       actions[e.type]();
@@ -936,12 +1009,12 @@ function App() {
   );
   const { tried, attempt, place } = usePlacing(project, fail);
   /// The transition last pressed, for the inspector to bring into view.
-  const [asked, setAsked] = useState<{ clip: number; edge: ClipEdge } | null>(null);
+  const [asked, setAsked] = useShared<{ clip: number; edge: ClipEdge } | null>("transition", null);
   const showTransition = useCallback((clip: number, at: ClipEdge) => {
     setSelection(new Set([clip]));
     setAsked({ clip, edge: at });
     openSide("inspector");
-  }, [openSide]);
+  }, [openSide, setAsked, setSelection]);
   /// The clip with handles on the picture: the only one selected, when it
   /// is on screen.
   const only = useMemo(() => {
@@ -957,7 +1030,7 @@ function App() {
   const titleSize = useTitleSize(placing?.title, project?.settings);
 
   /// Opens the agent panel, wherever it is.
-  const openAgent = () => (agentDetached ? detachAgent() : openSide("agent"));
+  const openAgent = () => (agentDetached ? openPanel("agent") : openSide("agent"));
 
   /// Has the agent build a first cut from a script, in a conversation of
   /// its own, with the panel open on it.
@@ -979,9 +1052,7 @@ function App() {
 
   const muted = audio.muted || audio.volume === 0;
   // The Script page has no clips to inspect.
-  const tabs = (["inspector", "agent"] as const).filter((t) => (t === "agent" ? !agentDetached : page === "edit"));
-  const tab = tabs.includes(chosenSide) ? chosenSide : tabs[0];
-  const sideOpen = sideShown ? tab : undefined;
+  const tabs = (page === "edit" ? (["inspector", "agent"] as const) : (["agent"] as const)).filter((t) => !away.includes(t));
   const sideHead = (
     <div className="side-tabs" role="tablist" aria-label="Side panel">
       {tabs.map((t) => (
@@ -992,7 +1063,189 @@ function App() {
       ))}
     </div>
   );
-  const toggle = (t: Side) => (sideOpen === t ? setSideShown(false) : openSide(t));
+
+  const mediaPanel = project && (
+<MediaBin
+                key={session}
+                project={project}
+                missing={missing}
+                onImport={importUnplaced}
+                onEdit={edit}
+                onPlace={placeMedia}
+                onRelink={relink}
+                onCarry={carry}
+                onDetach={main ? () => openPanel("media") : undefined}
+                onClose={main ? () => setBinShown(false) : undefined}
+              />
+  );
+  const inspectorPanel = (
+<Inspector
+              head={
+                <div className="agent-head" data-tauri-drag-region={main ? undefined : true}>
+                  {main ? sideHead : <span className="agent-title">Inspector</span>}
+                  <span className="spacer" />
+                  {main && (
+                    <>
+                      <button className="ghost icon" onClick={() => openPanel("inspector")} aria-label="Pop out" title="Open the inspector in a window of its own, for another screen (⇧⌥⌘2). Closing it puts it back.">
+                        <Icon name="pop" />
+                      </button>
+                      <button className="ghost icon" onClick={() => setSideShown(false)} aria-label="Hide" title="Hide this panel">
+                        <Icon name="close" />
+                      </button>
+                    </>
+                  )}
+                </div>
+              }
+              project={project}
+              selection={selection}
+              away={proposedShown}
+              tried={tried}
+              onTry={attempt}
+              onPlace={place}
+              onEdit={edit}
+              asked={asked}
+              onProject={() => (main ? setDialog("project") : inMain("project_settings"))}
+            />
+  );
+  const timelinePanel = (
+<section className="timeline-pane" aria-label="Timeline">
+            {snapshot && shown && (
+              <Timeline
+                project={shown}
+                duration={shownDuration}
+                fps={fps}
+                selection={selection}
+                onSelect={setSelection}
+                onSeek={seekTo}
+                onEdit={edit}
+                onTransition={showTransition}
+                marks={marks}
+                fitKey={snapshot.path ?? ""}
+                cuts={snapshot.cuts}
+                changes={changes}
+                picture={proposedShown}
+                dropAt={dropAt}
+                dropping={dropping}
+                solo={!main}
+                onDetach={main ? () => openPanel("timeline") : undefined}
+                tools={
+                  <>
+                    {!main && (
+                      <>
+                        <Timecode fps={fps} disabled={!playable} onSeek={seekTo} onError={setError} />
+                        <button className="ghost icon" onClick={togglePlay} disabled={!playable} aria-label={playing ? "Pause" : "Play"} title="Play or pause (Space); J, K and L shuttle">
+                          <Icon name={playing ? "pause" : "play"} />
+                        </button>
+                        <span className="divider" />
+                      </>
+                    )}
+                    <button className="ghost icon" onClick={split} disabled={!hasClips || proposedShown} aria-label="Split" title="Split at the playhead (S)">
+                      <Icon name="split" />
+                    </button>
+                    <button className="ghost icon" onClick={() => remove(false)} disabled={!selection.size || proposedShown} aria-label="Delete" title="Delete, leaving a gap (⌫)">
+                      <Icon name="trash" />
+                    </button>
+                    <button className="ghost icon" onClick={() => remove(true)} disabled={!selection.size || proposedShown} aria-label="Ripple delete" title="Delete and close the gap on every track (Shift+⌫)">
+                      <Icon name="ripple" />
+                    </button>
+                    <button className="ghost icon" onClick={detachSound} disabled={!selectedVideoWithSound || proposedShown} aria-label="Detach sound" title="Move the clip's sound to an audio track">
+                      <Icon name="detach" />
+                    </button>
+                    <button
+                      className="ghost icon"
+                      onClick={freeze}
+                      disabled={!hasClips || proposedShown}
+                      aria-label="Freeze frame"
+                      title="Hold the frame at the playhead for 2 seconds, then play on"
+                    >
+                      <Icon name="freeze" />
+                    </button>
+                    <span className="divider" />
+                    <TitleMenu disabled={!project || proposedShown} onAdd={addTitle} />
+                    <Menu
+                      label={
+                        <>
+                          <Icon name="tracks" /> Tracks
+                        </>
+                      }
+                      title="Add or delete tracks"
+                      align="left"
+                      disabled={!project || proposedShown}
+                    >
+                      {(close) => {
+                        const run = (e: Edit) => {
+                          edit(e);
+                          close();
+                        };
+                        return (
+                          <>
+                            <button role="menuitem" onClick={() => run({ kind: "addTrack", track: "video" })}>
+                              Add video track <small>On top</small>
+                            </button>
+                            <button role="menuitem" onClick={() => run({ kind: "addTrack", track: "audio" })}>
+                              Add audio track <small>At the bottom</small>
+                            </button>
+                            <button
+                              role="menuitem"
+                              onClick={() => {
+                                close();
+                                importOnTop();
+                              }}
+                            >
+                              Add files on top… <small>At the playhead</small>
+                            </button>
+                            <hr />
+                            {project!.tracks.map((t) => (
+                              <button
+                                key={t.id}
+                                role="menuitem"
+                                disabled={t.locked || project!.tracks.filter((o) => o.kind === t.kind).length < 2}
+                                onClick={() => run({ kind: "removeTrack", track: t.id })}
+                              >
+                                Delete {t.name} <small>{t.clips.length ? `${t.clips.length} clip${t.clips.length > 1 ? "s" : ""}` : "Empty"}</small>
+                              </button>
+                            ))}
+                          </>
+                        );
+                      }}
+                    </Menu>
+                  </>
+                }
+                notice={
+                  review && (
+                    <ReviewBar
+                      review={review}
+                      proposed={proposedShown}
+                      onProposed={(proposed) => setPicked({ key: reviewKey, proposed })}
+                      onShow={showReview}
+                      onHide={() => hideReview(review.changeset.id)}
+                    />
+                  )
+                }
+              />
+            )}
+            <Meters />
+          </section>
+  );
+  const ghost = carried && !carried.drop?.track && (
+        <div className={`carried${carried.drop ? "" : " nowhere"}`} style={{ left: carried.x, top: carried.y }}>
+          {baseName(carried.media.path)}
+        </div>
+      );
+  const toast = error && (
+        <div className="toast error" role="alert" onClick={() => setError(null)}>
+          {error}
+        </div>
+      );
+
+  if (panel)
+    return (
+      <div className="app solo" ref={root}>
+        {panel === "timeline" ? timelinePanel : panel === "inspector" ? inspectorPanel : mediaPanel}
+        {ghost}
+        {toast}
+      </div>
+    );
 
   return (
     <div className="app" ref={root}>
@@ -1044,7 +1297,8 @@ function App() {
               className="ghost warn"
               onClick={() => {
                 setPage("edit");
-                setBinShown(true);
+                if (away.includes("media")) openPanel("media");
+                else setBinShown(true);
               }}
               title="Show the project's files, to find the ones that have moved"
             >
@@ -1066,22 +1320,22 @@ function App() {
         </button>
         <span className="divider" />
         {page === "edit" && (
-          <button className="ghost icon" onClick={() => setBinShown(!binShown)} aria-pressed={binShown} aria-label="Media" title="Show or hide the project's files">
+          <button className="ghost icon" onClick={toggleMedia} aria-pressed={binShown && !away.includes("media")} aria-label="Media" title={away.includes("media") ? "The media is in its own window" : "Show or hide the project's files (⌥⌘1)"}>
             <Icon name="bin" />
           </button>
         )}
         <button
           className="ghost icon"
-          onClick={() => (agentDetached ? detachAgent() : toggle("agent"))}
+          onClick={() => toggle("agent")}
           aria-pressed={sideOpen === "agent"}
           aria-label="Agent"
-          title={agentDetached ? "The agent is in its own window" : changesets.length ? "Changes the agent proposed, waiting for you" : "Show or hide the agent"}
+          title={agentDetached ? "The agent is in its own window" : changesets.length ? "Changes the agent proposed, waiting for you" : "Show or hide the agent (⌥⌘3)"}
         >
           <Icon name="chat" />
           {changesets.length > 0 && <b className="count">{changesets.length}</b>}
         </button>
         {page === "edit" && (
-          <button className="ghost icon" onClick={() => toggle("inspector")} aria-pressed={sideOpen === "inspector"} aria-label="Inspector" title="Show or hide the selected clips' settings">
+          <button className="ghost icon" onClick={() => toggle("inspector")} aria-pressed={sideOpen === "inspector"} aria-label="Inspector" title={away.includes("inspector") ? "The inspector is in its own window" : "Show or hide the selected clips' settings (⌥⌘2)"}>
             <Icon name="inspect" />
           </button>
         )}
@@ -1094,19 +1348,9 @@ function App() {
       </header>
 
       <div className="upper">
-        {page === "edit" && binShown && project && (
+        {page === "edit" && binShown && !away.includes("media") && project && (
           <>
-              <MediaBin
-                key={session}
-                project={project}
-                missing={missing}
-                onImport={importUnplaced}
-                onEdit={edit}
-                onPlace={placeMedia}
-                onRelink={relink}
-                onCarry={carry}
-                onClose={() => setBinShown(false)}
-              />
+            {mediaPanel}
             <Splitter name="media" side="before" label="Resize the media" now={layout.media} onResize={resize} />
           </>
         )}
@@ -1234,10 +1478,10 @@ function App() {
                 />
                 <button
                   className="ghost icon"
-                  onClick={() => (previewHost === "main" ? invoke("preview_detach") : invoke("preview_attach")).catch(fail)}
+                  onClick={() => actions.pop_preview()}
                   aria-pressed={previewHost !== "main"}
                   aria-label="Pop out the preview"
-                  title={previewHost === "main" ? "Open the preview in a window of its own, for another screen or full screen" : "Put the preview back in this window"}
+                  title={previewHost === "main" ? "Open the preview in a window of its own, for another screen or full screen (⇧⌥⌘5)" : "Put the preview back in this window"}
                 >
                   <Icon name="pop" />
                 </button>
@@ -1247,159 +1491,34 @@ function App() {
         )}
         {sideOpen && <Splitter name="side" side="after" label="Resize the side panel" now={layout.side} onResize={resize} />}
         <aside className="side" hidden={!sideOpen}>
-          {sideOpen === "inspector" && (
-            <Inspector
-              head={
-                <div className="agent-head">
-                  {sideHead}
-                  <span className="spacer" />
-                  <button className="ghost icon" onClick={() => setSideShown(false)} aria-label="Hide" title="Hide this panel">
-                    <Icon name="close" />
-                  </button>
-                </div>
-              }
-              project={project}
-              selection={selection}
-              away={proposedShown}
-              tried={tried}
-              onTry={attempt}
-              onPlace={place}
-              onEdit={edit}
-              asked={asked}
-              onProject={() => setDialog("project")}
-            />
-          )}
+          {sideOpen === "inspector" && inspectorPanel}
           <AgentPanel
             changesets={changesets}
             session={session}
             shown={sideOpen === "agent"}
             head={sideHead}
             onError={fail}
-            onDetach={detachAgent}
+            onDetach={() => openPanel("agent")}
             onFold={() => setSideShown(false)}
             onSettings={() => setSettings("Agents")}
           />
         </aside>
       </div>
 
-      {page === "edit" && (
+      {page === "edit" && away.includes("timeline") && (
+        <div className="timeline-away">
+          The timeline is in its own window.
+          <button onClick={() => pop("timeline")}>Bring it back</button>
+        </div>
+      )}
+      {page === "edit" && !away.includes("timeline") && (
         <>
           <Splitter name="timeline" side="after" label="Resize the timeline" now={layout.timeline} onResize={resize} />
-          <section className="timeline-pane" aria-label="Timeline">
-            {snapshot && shown && (
-              <Timeline
-                project={shown}
-                duration={shownDuration}
-                fps={fps}
-                selection={selection}
-                onSelect={setSelection}
-                onSeek={seekTo}
-                onEdit={edit}
-                onTransition={showTransition}
-                marks={marks}
-                fitKey={snapshot.path ?? ""}
-                cuts={snapshot.cuts}
-                changes={changes}
-                picture={proposedShown}
-                dropAt={dropAt}
-                dropping={dropping}
-                tools={
-                  <>
-                    <button className="ghost icon" onClick={split} disabled={!hasClips || proposedShown} aria-label="Split" title="Split at the playhead (S)">
-                      <Icon name="split" />
-                    </button>
-                    <button className="ghost icon" onClick={() => remove(false)} disabled={!selection.size || proposedShown} aria-label="Delete" title="Delete, leaving a gap (⌫)">
-                      <Icon name="trash" />
-                    </button>
-                    <button className="ghost icon" onClick={() => remove(true)} disabled={!selection.size || proposedShown} aria-label="Ripple delete" title="Delete and close the gap on every track (Shift+⌫)">
-                      <Icon name="ripple" />
-                    </button>
-                    <button className="ghost icon" onClick={detachSound} disabled={!selectedVideoWithSound || proposedShown} aria-label="Detach sound" title="Move the clip's sound to an audio track">
-                      <Icon name="detach" />
-                    </button>
-                    <button
-                      className="ghost icon"
-                      onClick={freeze}
-                      disabled={!hasClips || proposedShown}
-                      aria-label="Freeze frame"
-                      title="Hold the frame at the playhead for 2 seconds, then play on"
-                    >
-                      <Icon name="freeze" />
-                    </button>
-                    <span className="divider" />
-                    <TitleMenu disabled={!project || proposedShown} onAdd={addTitle} />
-                    <Menu
-                      label={
-                        <>
-                          <Icon name="tracks" /> Tracks
-                        </>
-                      }
-                      title="Add or delete tracks"
-                      align="left"
-                      disabled={!project || proposedShown}
-                    >
-                      {(close) => {
-                        const run = (e: Edit) => {
-                          edit(e);
-                          close();
-                        };
-                        return (
-                          <>
-                            <button role="menuitem" onClick={() => run({ kind: "addTrack", track: "video" })}>
-                              Add video track <small>On top</small>
-                            </button>
-                            <button role="menuitem" onClick={() => run({ kind: "addTrack", track: "audio" })}>
-                              Add audio track <small>At the bottom</small>
-                            </button>
-                            <button
-                              role="menuitem"
-                              onClick={() => {
-                                close();
-                                importOnTop();
-                              }}
-                            >
-                              Add files on top… <small>At the playhead</small>
-                            </button>
-                            <hr />
-                            {project!.tracks.map((t) => (
-                              <button
-                                key={t.id}
-                                role="menuitem"
-                                disabled={t.locked || project!.tracks.filter((o) => o.kind === t.kind).length < 2}
-                                onClick={() => run({ kind: "removeTrack", track: t.id })}
-                              >
-                                Delete {t.name} <small>{t.clips.length ? `${t.clips.length} clip${t.clips.length > 1 ? "s" : ""}` : "Empty"}</small>
-                              </button>
-                            ))}
-                          </>
-                        );
-                      }}
-                    </Menu>
-                  </>
-                }
-                notice={
-                  review && (
-                    <ReviewBar
-                      review={review}
-                      proposed={proposedShown}
-                      onProposed={(proposed) => setPicked({ key: reviewKey, proposed })}
-                      onShow={showReview}
-                      onHide={() => hideReview(review.changeset.id)}
-                    />
-                  )
-                }
-              />
-            )}
-            <Meters />
-          </section>
+          {timelinePanel}
         </>
       )}
 
-      {carried && !carried.drop?.track && (
-        <div className={`carried${carried.drop ? "" : " nowhere"}`} style={{ left: carried.x, top: carried.y }}>
-          {baseName(carried.media.path)}
-        </div>
-      )}
+      {ghost}
       {dialog === "project" && project && <ProjectSettings project={project} onEdit={setFormat} onClose={() => setDialog(null)} />}
       {dialog === "export" && project && (
         <ExportDialog settings={project.settings} fps={fps} duration={duration} marks={marks} onExport={exportVideo} onClose={() => setDialog(null)} />
@@ -1414,11 +1533,7 @@ function App() {
         />
       )}
 
-      {error && (
-        <div className="toast error" role="alert" onClick={() => setError(null)}>
-          {error}
-        </div>
-      )}
+      {toast}
     </div>
   );
 }

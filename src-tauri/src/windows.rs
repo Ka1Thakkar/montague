@@ -10,12 +10,14 @@ use std::time::Duration;
 
 use tauri::{AppHandle, Manager, Monitor, PhysicalPosition, PhysicalSize, WebviewWindow};
 
-use crate::agents::AGENT_WINDOW;
 use crate::layout::{self, Layout, Layouts, Place, Rect, Screen};
+use crate::panels;
 use crate::preview::PREVIEW_WINDOW;
 
 /// The windows whose places are remembered.
-const WINDOWS: [&str; 3] = ["main", PREVIEW_WINDOW, AGENT_WINDOW];
+fn windows() -> impl Iterator<Item = &'static str> {
+    ["main", PREVIEW_WINDOW].into_iter().chain(panels::labels())
+}
 
 /// How often to save changes and look for display changes.
 const TICK: Duration = Duration::from_millis(500);
@@ -43,7 +45,7 @@ impl WindowLayouts {
 
 /// A window moved, resized, opened or closed.
 pub fn changed(app: &AppHandle, label: &str) {
-    if WINDOWS.contains(&label)
+    if windows().any(|l| l == label)
         && let Some(layouts) = app.try_state::<WindowLayouts>()
     {
         layouts.lock().changed = true;
@@ -155,7 +157,7 @@ fn screens(app: &AppHandle) -> Result<(Vec<Screen>, Option<Screen>), String> {
 /// minimised one, say) keeps the place it had in `before`.
 fn capture(app: &AppHandle, before: &Layout) -> Layout {
     let mut layout = Layout::new();
-    for label in WINDOWS {
+    for label in windows() {
         let Some(window) = app.get_webview_window(label) else { continue };
         let place = observe(&window, before.get(label)).or_else(|| before.get(label).cloned());
         if let Some(place) = place {
@@ -183,7 +185,7 @@ fn observe(window: &WebviewWindow, before: Option<&Place>) -> Option<Place> {
 
 /// Opens, places and closes the windows as `layout` has them.
 fn apply(app: &AppHandle, layout: &Layout) {
-    for label in WINDOWS {
+    for label in windows() {
         let window = app.get_webview_window(label);
         let Some(place) = layout.get(label) else {
             if label != "main"
@@ -198,8 +200,8 @@ fn apply(app: &AppHandle, layout: &Layout) {
             None => {
                 let opened = match label {
                     PREVIEW_WINDOW => crate::preview::preview_detach(app.clone()),
-                    AGENT_WINDOW => crate::agents::agent_detach(app.clone()),
-                    _ => Ok(()),
+                    "main" => Ok(()),
+                    panel => panels::panel_open(app.clone(), panel.into()),
                 };
                 if let Err(e) = opened {
                     eprintln!("[windows] couldn't open {label}: {e}");
@@ -242,7 +244,7 @@ fn put(app: &AppHandle, window: &WebviewWindow, place: &Place) -> Result<(), Str
 /// For displays with no layout and nothing remembered at all: brings any
 /// window whose title bar is on no display back onto one.
 fn rescue(app: &AppHandle, screens: &[Screen], primary: Option<&Screen>) {
-    for label in WINDOWS {
+    for label in windows() {
         let Some(window) = app.get_webview_window(label) else { continue };
         if window.is_fullscreen().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
             continue;
