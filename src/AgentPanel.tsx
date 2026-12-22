@@ -46,7 +46,6 @@ type Entry =
   | { kind: "tool"; id: string; tool: string; input: unknown; result?: { error: boolean; summary: string } }
   | { kind: "error"; text: string };
 
-type Connection = { url: string | null; token: string };
 
 /// The log with one more event in it.
 function addEvent(log: Entry[], e: RunEvent): Entry[] {
@@ -102,7 +101,6 @@ export function AgentPanel({
   const selected = current?.id ?? null;
   const running = current?.running ?? null;
   const [prompt, setPrompt] = useState("");
-  const [connecting, setConnecting] = useState<Connection | null>(null);
   /// Proposals left unticked, by id; everything else is applied.
   const [skipped, setSkipped] = useState<Set<number>>(new Set());
   const logRef = useRef<HTMLDivElement>(null);
@@ -191,14 +189,6 @@ export function AgentPanel({
         <span className="spacer" />
         <button className="ghost icon" onClick={newConversation} aria-label="New conversation" title="Start another conversation; others carry on">
           <Icon name="plus" />
-        </button>
-        <button
-          className="ghost icon"
-          onClick={() => invoke<Connection>("agent_connection").then(setConnecting).catch(onError)}
-          aria-label="Connect another agent app"
-          title="Use Montague from another agent app"
-        >
-          <Icon name="link" />
         </button>
         {onDetach && (
           <button className="ghost icon" onClick={onDetach} aria-label="Pop out" title="Open the agent panel in a window of its own, for another screen">
@@ -319,57 +309,6 @@ export function AgentPanel({
           </button>
         )}
       </div>
-
-      {connecting && <ConnectDialog connection={connecting} onClose={() => setConnecting(null)} />}
     </aside>
-  );
-}
-
-function ConnectDialog({ connection, onClose }: { connection: Connection; onClose: () => void }) {
-  const url = connection.url ?? "(the server hasn't started)";
-  const claude = `claude mcp add --transport http montague ${url} --header "Authorization: Bearer ${connection.token}"`;
-  const json = JSON.stringify(
-    { mcpServers: { montague: { type: "http", url, headers: { Authorization: `Bearer ${connection.token}` } } } },
-    null,
-    2,
-  );
-  return (
-    <div className="dialog-backdrop" onClick={onClose}>
-      <div className="dialog" onClick={(e) => e.stopPropagation()} role="dialog" aria-label="Connect an agent">
-        <h2>Connect an agent</h2>
-        <p className="meta">
-          Agent apps that speak MCP can edit in Montague while it's open. Their changes arrive as proposals here, like
-          the built-in agent's. Montague can't turn off their own shell and file tools.
-        </p>
-        <Copyable label="Claude Code" text={claude} />
-        <Copyable label="Other apps (MCP config)" text={json} />
-        <p className="meta">Keep the token private: anything with it can propose edits.</p>
-        <div className="changeset-actions">
-          <button onClick={onClose}>Done</button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function Copyable({ label, text }: { label: string; text: string }) {
-  const [copied, setCopied] = useState(false);
-  return (
-    <div className="copyable">
-      <div className="copyable-head">
-        <span>{label}</span>
-        <button
-          onClick={() =>
-            navigator.clipboard.writeText(text).then(() => {
-              setCopied(true);
-              setTimeout(() => setCopied(false), 1500);
-            })
-          }
-        >
-          {copied ? "Copied" : "Copy"}
-        </button>
-      </div>
-      <pre className="mono">{text}</pre>
-    </div>
   );
 }

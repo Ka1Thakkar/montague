@@ -8,13 +8,14 @@ import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { duration as projectDuration, fps as rateFps, projectName, Snapshot, type Edit } from "./project";
 import { Timeline } from "./Timeline";
 import { AgentPanel } from "./AgentPanel";
-import { Speech } from "./Speech";
+import { SpeechStatus, useSpeech } from "./Speech";
+import { Settings, type Section } from "./Settings";
+import { useProxiesPref } from "./prefs";
 import { nextShuttleRate } from "./shuttle";
 import { SafeAreas } from "./SafeAreas";
 import { ScriptPage } from "./ScriptPage";
 import { editorUndo } from "./ScriptEditor";
 import { Icon } from "./Icon";
-import { THEMES, loadTheme, saveTheme, type Mode } from "./theme";
 import appIcon from "../src-tauri/icons/icon.svg";
 import "./App.css";
 
@@ -35,20 +36,11 @@ type ProxyStatus =
   | { state: "notNeeded" }
   | { state: "failed"; error: string };
 type ProxyEvent = ProxyStatus & { original: string };
-const PROXIES_KEY = "montague.proxies";
 const PAGE_KEY = "montague.page";
 type Page = "script" | "edit";
 /// Menu actions that act on the timeline; on the Script page they'd change
 /// something out of sight, so they wait for the Edit page.
 const TIMELINE_ACTIONS = new Set(["split", "delete", "ripple_delete", "detach_sound", "mark_in", "mark_out", "clear_marks", "go_in", "go_out", "toggle_loop", "toggle_safe_areas"]);
-
-function loadProxiesEnabled(): boolean {
-  try {
-    return localStorage.getItem(PROXIES_KEY) !== "off";
-  } catch {
-    return true;
-  }
-}
 
 const DOCKS_KEY = "montague.docks";
 /// Whether the agent dock is open, for each page. Folded, it's a rail that
@@ -146,7 +138,9 @@ function App() {
   const [audio, setAudio] = useState<AudioPrefs>(loadAudioPrefs);
   /// Proxy status by media file path, and whether the preview uses them.
   const [proxies, setProxies] = useState<Record<string, ProxyStatus>>({});
-  const [useProxies, setUseProxies] = useState(loadProxiesEnabled);
+  const [useProxies, setUseProxies] = useProxiesPref();
+  /// The open Settings section, or null when Settings is closed.
+  const [settings, setSettings] = useState<Section | null>(null);
   const [docks, setDocks] = useState<Docks>(loadDocks);
   /// The agent panel is in a window of its own.
   const [agentDetached, setAgentDetached] = useState(false);
@@ -219,11 +213,6 @@ function App() {
 
   useEffect(() => {
     invoke("proxy_set_enabled", { enabled: useProxies }).catch(fail);
-    try {
-      localStorage.setItem(PROXIES_KEY, useProxies ? "on" : "off");
-    } catch {
-      // Not remembered across launches; still applied.
-    }
   }, [useProxies, fail]);
 
   // The backend only knows one number: mute is volume 0.
@@ -452,11 +441,12 @@ function App() {
     go_in: () => goToMark("in"),
     go_out: () => goToMark("out"),
     toggle_loop: () => setLooping((l) => !l),
-    toggle_proxies: () => setUseProxies((p) => !p),
+    toggle_proxies: () => setUseProxies(!latest.current.useProxies),
+    settings: () => setSettings((s) => s ?? "Appearance"),
     toggle_safe_areas: () => setGuides((g) => !g),
   };
-  const latest = useRef({ snapshot, selection, position, duration, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, typedTime, page });
-  latest.current = { snapshot, selection, position, duration, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, typedTime, page };
+  const latest = useRef({ snapshot, selection, position, duration, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, typedTime, page, useProxies, settings });
+  latest.current = { snapshot, selection, position, duration, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, typedTime, page, useProxies, settings };
 
   useEffect(() => {
     const changes = listen<Snapshot>("project://changed", (e) => applySnapshot(e.payload));
@@ -484,6 +474,8 @@ function App() {
       listen<string>("preview://error", (e) => setError(e.payload)),
       listen<string>("menu", (e) => {
         if (latest.current.page === "script" && TIMELINE_ACTIONS.has(e.payload)) return;
+        // Settings sits over the page; edits wait until it's closed.
+        if (latest.current.settings && e.payload !== "settings" && e.payload !== "toggle_proxies") return;
         latest.current.actions[e.payload]?.();
       }),
       proxyEvents,
@@ -535,7 +527,7 @@ function App() {
     const onKey = (e: KeyboardEvent) => {
       const { position, togglePlay, shuttle, seekTo, toggleMute, actions, fps, duration } = latest.current;
       // Keys typed into the script, a field or anything editable are text.
-      if (latest.current.page === "script") return;
+      if (latest.current.page === "script" || latest.current.settings) return;
       const target = e.target instanceof HTMLElement ? e.target : null;
       if (target?.closest('input[type="text"], input[type="number"], textarea, [contenteditable="true"], .cm-editor')) return;
       // Modified keys belong to the menu.
@@ -618,6 +610,7 @@ function App() {
   );
 
   const speechMedia = useMemo(() => Object.values(project?.media ?? {}), [project]);
+  const speech = useSpeech(speechMedia, fail);
 
   const selectedVideoWithSound = useMemo(() => {
     if (!project) return false;
@@ -630,8 +623,6 @@ function App() {
 
   /// Steps from the exact frame start, as the arrow keys do.
   const step = (frames: number) => seekTo(Math.round(position.time * fps) / fps + frames / fps);
-  /// Proxies only matter once there is footage to preview.
-  const hasVideo = Object.values(project?.media ?? {}).some((m) => m.hasVideo);
   const resolution = project && hasClips ? `${project.settings.width}×${project.settings.height} · ${Number(fps.toFixed(3))} fps · ${formatTime(duration, fps)}` : null;
   const finder = navigator.userAgent.includes("Mac") ? "Show in Finder" : "Show in Folder";
 
@@ -658,7 +649,7 @@ function App() {
         <button className="ghost" onClick={importMedia} title="Import media (⌘I)">
           <Icon name="import" /> Import
         </button>
-        <Speech media={speechMedia} onError={fail} />
+        <SpeechStatus speech={speech} onOpen={() => setSettings("Speech")} />
         {changesets.length > 0 && (
           <button
             className="runs"
@@ -668,6 +659,9 @@ function App() {
             <span className="dot wait" /> {changesets.length} to review
           </button>
         )}
+        <button className="ghost icon" onClick={() => setSettings("Appearance")} title="Settings (⌘,)" aria-label="Settings">
+          <Icon name="settings" />
+        </button>
       </header>
 
       <div className={`body${agentShown && !agentDetached ? "" : " rail"}`}>
@@ -874,24 +868,22 @@ function App() {
           </span>
         )}
         <span className="spacer" />
-        {hasVideo && (
-          <button
-            className="ghost"
-            onClick={() => setUseProxies((p) => !p)}
-            aria-pressed={useProxies}
-            title={
-              (useProxies
-                ? "Previewing from small copies of the footage where they are ready. Export always uses the originals."
-                : "Previewing from the original footage.") +
-              (proxyFailures.length ? `\nCould not make proxies for ${proxyFailures.join("; ")}` : "")
-            }
-          >
-            Proxies {useProxies ? "on" : "off"}
-            {proxyFailures.length ? " ⚠" : ""}
+        {proxyFailures.length > 0 && (
+          <button className="ghost warn" onClick={() => setSettings("Playback")} title={`Could not make proxies for ${proxyFailures.join("; ")}`}>
+            ⚠ {proxyFailures.length} without proxies
           </button>
         )}
-        <ThemePicker />
       </footer>
+
+      {settings && (
+        <Settings
+          section={settings}
+          onSection={setSettings}
+          onClose={() => setSettings(null)}
+          speech={speech}
+          proxyFailures={proxyFailures}
+        />
+      )}
 
       {error && (
         <div className="toast error" role="alert" onClick={() => setError(null)}>
@@ -899,31 +891,6 @@ function App() {
         </div>
       )}
     </div>
-  );
-}
-
-/// The theme and whether it's dark, light or follows the system.
-function ThemePicker() {
-  const [{ id, mode }, setChoice] = useState(loadTheme);
-  const choose = (next: { id: string; mode: Mode }) => {
-    setChoice(next);
-    saveTheme(next.id, next.mode);
-  };
-  return (
-    <span className="theme-picker">
-      <select aria-label="Theme" value={id} onChange={(e) => choose({ id: e.currentTarget.value, mode })}>
-        {THEMES.map((t) => (
-          <option key={t.id} value={t.id}>
-            {t.name}
-          </option>
-        ))}
-      </select>
-      <select aria-label="Light or dark" value={mode} onChange={(e) => choose({ id, mode: e.currentTarget.value as Mode })}>
-        <option value="dark">Dark</option>
-        <option value="light">Light</option>
-        <option value="system">System</option>
-      </select>
-    </span>
   );
 }
 

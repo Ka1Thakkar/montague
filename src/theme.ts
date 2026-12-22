@@ -110,6 +110,51 @@ export function check(v: Tokens): string[] {
 
 const THEME_KEY = "montague.theme";
 const MODE_KEY = "montague.theme.mode";
+const ACCENT_KEY = "montague.theme.accent";
+
+/// Accents to pick from; any colour works too. Each is tuned to pass the
+/// contrast rules in every theme, light and dark (see `fitAccent`).
+export const ACCENTS: { name: string; color: string }[] = [
+  { name: "Amber", color: "#e8a33d" },
+  { name: "Coral", color: "#f07a5a" },
+  { name: "Rose", color: "#e86a92" },
+  { name: "Violet", color: "#a98bf5" },
+  { name: "Blue", color: "#5b9cf0" },
+  { name: "Teal", color: "#3fbfae" },
+  { name: "Green", color: "#7cc65a" },
+];
+
+/// The chosen accent, or null for the theme's own.
+export function loadAccent(): string | null {
+  const a = localStorage.getItem(ACCENT_KEY);
+  return a && /^#[0-9a-f]{6}$/i.test(a) ? a.toLowerCase() : null;
+}
+
+export function saveAccent(accent: string | null) {
+  if (accent) localStorage.setItem(ACCENT_KEY, accent);
+  else localStorage.removeItem(ACCENT_KEY);
+  applyTheme();
+}
+
+const hex = (rgb: number[]) => "#" + rgb.map((c) => Math.round(Math.min(255, Math.max(0, c))).toString(16).padStart(2, "0")).join("");
+const rgbOf = (h: string) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
+
+/// `accent`, made lighter (on dark panels) or darker (on light ones) until
+/// it stands out from the panel as the rules ask, with the ink on it that
+/// reads best.
+export function fitAccent(accent: string, v: Tokens): { accent: string; accentInk: string } {
+  const toward = luminance(v.panel) < 0.3 ? 255 : 0;
+  let rgb = rgbOf(accent);
+  const ink = (c: string) => (contrast("#111111", c) >= contrast("#ffffff", c) ? "#111111" : "#ffffff");
+  // Moving away from the panel also moves away from the ink that suits it,
+  // so the same steps fix both.
+  const fits = (c: string) => contrast(c, v.panel) >= 3 && contrast(ink(c), c) >= 4.5;
+  for (let step = 0; step < 30 && !fits(hex(rgb)); step++) {
+    rgb = rgb.map((c) => c + (toward - c) * 0.08);
+  }
+  const color = hex(rgb);
+  return { accent: color, accentInk: ink(color) };
+}
 
 export function loadTheme(): { id: string; mode: Mode } {
   const id = localStorage.getItem(THEME_KEY) ?? "montague";
@@ -134,7 +179,10 @@ export function applyTheme() {
   const { id, mode } = loadTheme();
   const theme = THEMES.find((t) => t.id === id) ?? THEMES[0];
   const light = mode === "light" || (mode === "system" && prefersLight());
-  const v = light ? theme.light : theme.dark;
+  const base = light ? theme.light : theme.dark;
+  const accent = loadAccent();
+  // A chosen accent also marks in/out ranges where the theme's did.
+  const v = accent ? { ...base, ...fitAccent(accent, base), ...(base.mark === base.accent ? { mark: fitAccent(accent, base).accent } : {}) } : base;
   const root = document.documentElement.style;
   for (const [k, c] of Object.entries(v)) root.setProperty("--" + kebab(k), c);
   root.colorScheme = light ? "light" : "dark";
@@ -145,7 +193,7 @@ export function applyTheme() {
 export function followTheme() {
   applyTheme();
   window.addEventListener("storage", (e) => {
-    if (e.key === THEME_KEY || e.key === MODE_KEY) applyTheme();
+    if (e.key === THEME_KEY || e.key === MODE_KEY || e.key === ACCENT_KEY) applyTheme();
   });
   matchMedia("(prefers-color-scheme: light)").addEventListener("change", applyTheme);
 }

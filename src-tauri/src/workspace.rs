@@ -318,12 +318,15 @@ pub fn menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         b.build(app)
     };
     let quit = item("quit", "Quit Montague", Some("CmdOrCtrl+Q"))?;
+    let settings = item("settings", "Settings…", Some("CmdOrCtrl+Comma"))?;
 
     let menu = Menu::new(app)?;
     #[cfg(target_os = "macos")]
     {
         let app_menu = SubmenuBuilder::new(app, "Montague")
             .about(None)
+            .separator()
+            .item(&settings)
             .separator()
             .services()
             .separator()
@@ -362,9 +365,11 @@ pub fn menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         .item(&item("split", "Split at Playhead (S)", None)?)
         .item(&item("delete", "Delete (⌫)", None)?)
         .item(&item("ripple_delete", "Ripple Delete (⇧⌫)", None)?)
-        .item(&item("detach_sound", "Detach Sound", None)?)
-        .build()?;
-    menu.append(&edit)?;
+        .item(&item("detach_sound", "Detach Sound", None)?);
+    // Elsewhere settings live at the foot of the Edit menu.
+    #[cfg(not(target_os = "macos"))]
+    let edit = edit.separator().item(&settings);
+    menu.append(&edit.build()?)?;
 
     let mark = SubmenuBuilder::new(app, "Mark")
         .item(&item("mark_in", "Set Range Start (I)", None)?)

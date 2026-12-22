@@ -1,0 +1,55 @@
+// Preferences kept in localStorage, readable as React state anywhere: a
+// change made in Settings shows at once on the page that uses it, and in the
+// app's other windows.
+
+import { useCallback, useSyncExternalStore } from "react";
+
+const CHANGED = "montague:prefs";
+
+function subscribe(onChange: () => void) {
+  window.addEventListener(CHANGED, onChange);
+  window.addEventListener("storage", onChange);
+  return () => {
+    window.removeEventListener(CHANGED, onChange);
+    window.removeEventListener("storage", onChange);
+  };
+}
+
+function read(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+export function setPref(key: string, value: string | null) {
+  try {
+    if (value === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, value);
+  } catch {
+    // Not remembered, but this window still hears about it below.
+  }
+  window.dispatchEvent(new Event(CHANGED));
+}
+
+/// A stored preference, parsed, with a setter that stores it.
+export function usePref<T>(key: string, parse: (raw: string | null) => T, show: (value: T) => string): [T, (value: T) => void] {
+  const raw = useSyncExternalStore(subscribe, () => read(key));
+  const set = useCallback((value: T) => setPref(key, show(value)), [key, show]);
+  return [parse(raw), set];
+}
+
+// The app's preferences, one place each.
+const onOff = (fallback: boolean) => (raw: string | null) => (raw === null ? fallback : raw === "on" || raw === "1");
+const showOnOff = (on: boolean) => (on ? "on" : "off");
+const wpm = (raw: string | null) => {
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 60 && n <= 300 ? n : 150;
+};
+const view = (raw: string | null): "read" | "markdown" => (raw === "read" ? "read" : "markdown");
+
+export const useVim = () => usePref("montague.script.vim", onOff(false), showOnOff);
+export const useWpm = () => usePref("montague.script.wpm", wpm, String);
+export const useScriptView = () => usePref("montague.script.view", view, (v) => v);
+export const useProxiesPref = () => usePref("montague.proxies", onOff(true), showOnOff);

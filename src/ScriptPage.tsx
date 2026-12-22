@@ -7,19 +7,12 @@ import { invoke } from "@tauri-apps/api/core";
 import { ask, open, save } from "@tauri-apps/plugin-dialog";
 import { ScriptEditor, revealInScript } from "./ScriptEditor";
 import { ScriptRead, revealInRead } from "./ScriptRead";
+import { useScriptView, useVim, useWpm } from "./prefs";
 import type { Parsed, ScriptDoc } from "./project";
 import { Icon } from "./Icon";
 
-const WPM_KEY = "montague.script.wpm";
-const VIM_KEY = "montague.script.vim";
 const SCRIPT_KEY = "montague.script.current";
-const VIEW_KEY = "montague.script.view";
-type View = "read" | "markdown";
 
-function loadNumber(key: string, fallback: number) {
-  const n = Number(localStorage.getItem(key));
-  return Number.isFinite(n) && n > 0 ? n : fallback;
-}
 
 /// "1:05" for 65 seconds.
 const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${String(Math.round(seconds % 60)).padStart(2, "0")}`;
@@ -41,11 +34,10 @@ export function ScriptPage({
     return Number.isFinite(saved) && saved > 0 ? saved : null;
   });
   const [parsed, setParsed] = useState<Parsed | null>(null);
-  const [vimMode, setVimMode] = useState(() => localStorage.getItem(VIM_KEY) === "1");
-  const [wpm, setWpm] = useState(() => loadNumber(WPM_KEY, 150));
+  const [vimMode, setVimMode] = useVim();
+  const [wpm, setWpm] = useWpm();
   const [renaming, setRenaming] = useState<number | null>(null);
-  const [view, setView] = useState<View>(() => (localStorage.getItem(VIEW_KEY) === "read" ? "read" : "markdown"));
-  useEffect(() => localStorage.setItem(VIEW_KEY, view), [view]);
+  const [view, setView] = useScriptView();
   const readRef = useRef<HTMLDivElement>(null);
   /// Shows a place in the script, in whichever view is open.
   const show = (from: number, to: number) => (view === "read" ? revealInRead(readRef.current, from) : revealInScript(from, to));
@@ -55,8 +47,6 @@ export function ScriptPage({
     requestAnimationFrame(() => revealInScript(from, to));
   };
 
-  useEffect(() => localStorage.setItem(VIM_KEY, vimMode ? "1" : "0"), [vimMode]);
-  useEffect(() => localStorage.setItem(WPM_KEY, String(wpm)), [wpm]);
 
   // The script shown: the one picked, or the first if that one is gone.
   const script = scripts.find((s) => s.id === current) ?? scripts[0] ?? null;
@@ -234,7 +224,7 @@ export function ScriptPage({
             className="ghost"
             hidden={view === "read"}
             aria-pressed={vimMode}
-            onClick={() => setVimMode((v) => !v)}
+            onClick={() => setVimMode(!vimMode)}
             title="Vim motions: normal, insert and visual modes, operators, text objects, registers, macros and :w to save"
           >
             Vim
@@ -340,7 +330,7 @@ export function ScriptPage({
 
 /// The speaking speed, typed freely and clamped to 60–300 once it's done
 /// (Enter or leaving the field); Escape puts the old value back.
-function WpmInput({ wpm, onChange }: { wpm: number; onChange: (wpm: number) => void }) {
+export function WpmInput({ wpm, onChange }: { wpm: number; onChange: (wpm: number) => void }) {
   const [draft, setDraft] = useState<string | null>(null);
   const commit = (text: string) => {
     setDraft(null);
