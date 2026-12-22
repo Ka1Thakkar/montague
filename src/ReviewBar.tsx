@@ -1,21 +1,19 @@
 // Above the timeline while proposals wait: which ones it's showing, what
 // they'd do, and a switch between the timeline now and as they'd leave it.
 
-import { duration, type Project } from "./project";
+import { clock } from "./project";
 import { Icon } from "./Icon";
 import type { Focus, Review } from "./review";
 
-const length = (seconds: number) => (seconds >= 60 ? `${Math.floor(seconds / 60)}:${String(Math.round(seconds % 60)).padStart(2, "0")}` : `${seconds.toFixed(1)} s`);
+const length = (seconds: number) => (seconds >= 60 ? clock(seconds) : `${seconds.toFixed(1)} s`);
 
 export function ReviewBar({
-  project,
   review,
   proposed,
   onProposed,
   onShow,
   onHide,
 }: {
-  project: Project;
   review: Review;
   /// Whether the timeline shows how it would be, rather than how it is.
   proposed: boolean;
@@ -23,15 +21,14 @@ export function ReviewBar({
   onShow: (focus: Focus) => void;
   onHide: () => void;
 }) {
-  const { changeset, focus, removed, added, rearranged, withEarlier } = review;
+  const { changeset, focus, removed, added, rearranged, lengths, withEarlier } = review;
   const all = changeset.proposals;
   const index = all.findIndex((p) => p.id === focus.proposal);
-  // One before the first is all of them together.
-  const step = (by: number) => {
-    const next = ((index + 1 + by + all.length + 1) % (all.length + 1)) - 1;
-    onShow({ changeset: changeset.id, proposal: next < 0 ? null : all[next].id });
-  };
-  const [before, after] = [duration(project), duration(review.after)];
+  // All of them together, then each that still fits.
+  const stops = [null, ...all.filter((p) => !p.conflict).map((p) => p.id)];
+  const step = (by: number) =>
+    onShow({ changeset: changeset.id, proposal: stops[(stops.indexOf(focus.proposal) + by + stops.length) % stops.length] });
+  const [before, after] = lengths;
   const parts = [
     removed.length && `${removed.length} ${removed.length === 1 ? "part" : "parts"} removed`,
     added.length && `${added.length} added`,

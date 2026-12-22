@@ -490,6 +490,7 @@ export function Timeline({ project, duration, fps, time, playing, selection, onS
                 />
               ))}
             {!drag &&
+              !picture &&
               seams
                 .filter((c) => c.track === track.id)
                 .map((c) => {

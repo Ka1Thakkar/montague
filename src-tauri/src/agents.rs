@@ -19,7 +19,7 @@ use crate::index::Index;
 use crate::index::transcript::Transcripts;
 use crate::speech::Speech;
 use crate::mcp::{self, Callers, Changed, Desk};
-use crate::project::session::Session;
+use crate::project::session::{Preview, Session};
 use crate::workspace::Workspace;
 
 /// Where agent apps find Montague, unless something else has the port.
@@ -185,11 +185,11 @@ pub fn changeset_apply(app: AppHandle, workspace: State<'_, Workspace>, id: u64,
     inner.publish(&app, true)
 }
 
-/// The project as changeset `id` would leave it, with only the proposals in
-/// `only` when given, to show on the timeline before applying.
+/// The project as changeset `id`, or one of its proposals, would leave it,
+/// to show on the timeline before applying. Async to stay off the main thread.
 #[tauri::command]
-pub fn changeset_preview(workspace: State<'_, Workspace>, id: u64, only: Option<Vec<u64>>) -> Result<crate::project::Project, String> {
-    workspace.lock().session.preview(id, only.as_deref()).map_err(|e| e.to_string())
+pub async fn changeset_preview(workspace: State<'_, Workspace>, id: u64, proposal: Option<u64>) -> Result<Preview, String> {
+    workspace.lock().session.preview(id, proposal).map_err(|e| e.to_string())
 }
 
 #[tauri::command]

@@ -117,6 +117,15 @@ pub struct Snapshot<'a> {
     pub cuts: Vec<edit::Cut>,
 }
 
+/// How the project would be with proposals applied.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Preview {
+    pub project: Project,
+    /// The proposal couldn't be shown without the ones before it.
+    pub with_earlier: bool,
+}
+
 /// Ops built up against a scratch copy, so later steps of one edit see the
 /// earlier ones. The ops are then applied to the real project in one go.
 struct Draft {
@@ -491,21 +500,32 @@ impl Session {
         Ok(&self.changeset(id)?.staged)
     }
 
-    /// The project as it would be with only the proposals in `only` from
-    /// changeset `id` (all of them when `None`), to show before applying.
-    /// An error when one of them doesn't fit without the ones left out.
-    pub fn preview(&self, id: u64, only: Option<&[u64]>) -> Result<Project, SessionError> {
+    /// The project as changeset `id` would leave it, or as just one of its
+    /// proposals would, to show before applying. A proposal that builds on
+    /// earlier ones (naming a clip they make) is shown with them.
+    pub fn preview(&self, id: u64, proposal: Option<u64>) -> Result<Preview, SessionError> {
         let changeset = self.changeset(id)?;
-        let Some(only) = only else { return Ok(changeset.staged.clone()) };
+        let Some(proposal) = proposal else { return Ok(Preview { project: changeset.staged.clone(), with_earlier: false }) };
+        let last = changeset.proposals.iter().position(|p| p.id == proposal).ok_or(SessionError::Nothing("that proposal is gone"))?;
+        let upto = &changeset.proposals[..=last];
+        match self.with_proposals(&upto[last..]) {
+            Ok(draft) => Ok(Preview { project: draft.project, with_earlier: false }),
+            Err(_) => Ok(Preview { project: self.with_proposals(upto)?.project, with_earlier: true }),
+        }
+    }
+
+    /// `proposals` worked out again on the project, without any others.
+    fn with_proposals<'a>(&self, proposals: impl IntoIterator<Item = &'a Proposal>) -> Result<Draft, SessionError> {
         let mut draft = Draft::new(&self.project);
-        for p in changeset.proposals.iter().filter(|p| only.contains(&p.id)) {
+        for p in proposals {
+            let conflict = |error: SessionError| SessionError::Conflict { label: p.label.clone(), error: Box::new(error) };
             match intent_ops(&draft.project, &p.intent, &p.made) {
-                Ok(ops) => draft.apply(ops)?,
+                Ok(ops) => draft.apply(ops).map_err(|e| conflict(e.into()))?,
                 Err(SessionError::Nothing(_)) => {}
-                Err(e) => return Err(e),
+                Err(e) => return Err(conflict(e)),
             }
         }
-        Ok(draft.project)
+        Ok(draft)
     }
 
     /// Adds a proposal to changeset `id`, checked against the project with
@@ -537,16 +557,7 @@ impl Session {
             changeset.proposals.iter().flat_map(|p| p.ops.iter().cloned()).collect()
         } else {
             // Worked out again without the proposals left out.
-            let mut draft = Draft::new(&self.project);
-            for p in changeset.proposals.iter().filter(chosen) {
-                let conflict = |error: SessionError| SessionError::Conflict { label: p.label.clone(), error: Box::new(error) };
-                match intent_ops(&draft.project, &p.intent, &p.made) {
-                    Ok(ops) => draft.apply(ops).map_err(|e| conflict(e.into()))?,
-                    Err(SessionError::Nothing(_)) => {}
-                    Err(e) => return Err(conflict(e)),
-                }
-            }
-            draft.ops
+            self.with_proposals(changeset.proposals.iter().filter(chosen))?.ops
         };
         let title = changeset.title.clone();
         self.changesets.retain(|c| c.id != id);
@@ -637,17 +648,15 @@ fn restore(project: &Project, media: MediaId, from: f64, to: f64, at: Option<f64
     if !(from.is_finite() && to.is_finite() && from < to) {
         return Err(SessionError::Nothing("say which stretch to bring back"));
     }
-    let (mut from, mut to) = (Time::from_secs_f64(from), Time::from_secs_f64(to));
-    // A frame's slack, so a stretch read off the timeline finds its cut.
+    let (from, to) = (Time::from_secs_f64(from), Time::from_secs_f64(to));
+    // A frame's slack, so a stretch read off the timeline finds its cut, and
+    // close to the cut's edge means all the way to it.
     let slack = project.settings.rate.frame();
     let near = Time::from_secs_f64(at.filter(|t| t.is_finite()).unwrap_or(0.0));
-    let holds = |c: &edit::Cut| c.media == media && c.from <= from + slack && to <= c.to + slack && from < c.to && c.from < to;
-    if let Some(c) = edit::cuts(project).into_iter().filter(holds).min_by_key(|c| (c.at.0 - near.0).abs()) {
-        // Close to the cut's edge means all the way to it.
-        from = if from - c.from < slack { c.from } else { from };
-        to = if c.to - to < slack { c.to } else { to };
-    }
-    edit::restore(project, media, from, to, near).ok_or(SessionError::Nothing("nothing was cut there"))
+    let cut = edit::find_cut(project, media, from, to, near, slack).ok_or(SessionError::Nothing("nothing was cut there"))?;
+    let from = if from - cut.from < slack { cut.from } else { from };
+    let to = if cut.to - to < slack { cut.to } else { to };
+    Ok(edit::restore(project, &cut, from, to))
 }
 
 fn delete(project: &Project, clips: &[ClipId]) -> Result<Vec<Op>, SessionError> {

@@ -145,56 +145,71 @@ pub fn cuts(project: &Project) -> Vec<Cut> {
     out
 }
 
-/// Brings back `[from, to)` of `media` where a cut took it out, making
-/// room for it on every track so they stay in sync. A track cut at the same
-/// time gets the same stretch of its own back (the music under a cut talk,
-/// or the talk's detached sound). When it was cut in more than one place, the
-/// one nearest timeline time `near`. `None` when no cut holds that stretch.
-pub fn restore(project: &Project, media: MediaId, from: Time, to: Time, near: Time) -> Option<Vec<Op>> {
-    let all = cuts(project);
-    let first = all
-        .iter()
-        .filter(|c| c.media == media && c.from <= from && to <= c.to && from < to)
-        .min_by_key(|c| (c.at.0 - near.0).abs())?;
-    let (at, offset, len) = (first.at, from - first.from, to - from);
+/// The cut that took out `[from, to)` of `media`, give or take `slack` at
+/// its ends; the one nearest timeline time `near` when there are several.
+pub fn find_cut(project: &Project, media: MediaId, from: Time, to: Time, near: Time, slack: Time) -> Option<Cut> {
+    let holds = |c: &Cut| c.media == media && c.from <= from + slack && to <= c.to + slack && from < c.to && c.from < to;
+    cuts(project).into_iter().filter(holds).min_by_key(|c| (c.at.0 - near.0).abs())
+}
+
+/// Brings back `[from, to)`, all or part of what `cut` took out. Every track
+/// makes room, so they stay in sync, and one cut at the same time gets the
+/// same stretch of its own back (the music under a cut talk, or the talk's
+/// detached sound). What was cut off the end of a track just grows into the
+/// space after it.
+pub fn restore(project: &Project, cut: &Cut, from: Time, to: Time) -> Vec<Op> {
+    let (at, offset, len) = (cut.at, from - cut.from, to - from);
+    let here: Vec<Cut> = cuts(project).into_iter().filter(|c| c.at == at && c.to - c.from >= offset + len).collect();
+    let cut_on = |track: &Track| here.iter().find(|c| c.track == track.id);
+    let ripple = project.tracks.iter().any(|t| cut_on(t).is_some() && t.clips.iter().any(|c| c.start == at));
 
     let mut removes = Vec::new();
     let mut shifts = Vec::new();
     let mut places = Vec::new();
     for track in &project.tracks {
         // What this track gets back, if it was cut here too.
-        let back = all
-            .iter()
-            .find(|c| c.track == track.id && c.at == at && c.to - c.from >= offset + len)
-            .map(|c| (c.media, c.from + offset, c.from + offset + len));
-        let side = |pick: &dyn Fn(&Clip) -> bool| back.and_then(|(m, _, _)| track.clips.iter().find(|c| c.media == m && pick(c)));
-        let before = side(&|c| c.end() == at);
-        let after = side(&|c| c.start == at);
-        // Joins the clips either side when it fills the cut.
-        let join_before = before.filter(|b| back.is_some_and(|(_, f, _)| b.source_in + b.duration == f));
-        let join_after = after.filter(|a| back.is_some_and(|(_, _, t)| a.source_in == t));
-        for c in track.clips.iter().rev() {
+        let back = cut_on(track).map(|c| (c.media, c.from + offset, c.from + offset + len));
+        let beside = |edge: &dyn Fn(&Clip) -> Time| back.and_then(|(m, _, _)| track.clips.iter().find(|c| c.media == m && edge(c) == at));
+        let (before, after) = (beside(&Clip::end), beside(&|c| c.start));
+        let sound = before.or(after).is_none_or(|c| c.sound);
+        // It joins the clips either side when it reaches them.
+        let join_before = before.filter(|b| back.is_some_and(|(_, from, _)| b.source_in + b.duration == from));
+        let join_after = after.filter(|a| a.sound == sound && back.is_some_and(|(_, _, to)| a.source_in == to));
+        for c in track.clips.iter().filter(|_| ripple) {
             if c.start >= at && Some(c.id) != join_after.map(|a| a.id) {
                 shifts.push((c.start, Op::SetClip { track: track.id, clip: Clip { start: c.start + len, ..c.clone() } }));
+            } else if c.start < at && c.end() > at {
+                // Lies across the cut: what follows it moves with the rest.
+                let head = at - c.start;
+                places.push(Op::SetClip { track: track.id, clip: Clip { duration: head, ..c.clone() } });
+                places.push(Op::AddClip {
+                    track: track.id,
+                    clip: Clip {
+                        id: ClipId(project.new_id()),
+                        start: at + len,
+                        source_in: c.source_in + head,
+                        duration: c.duration - head,
+                        ..c.clone()
+                    },
+                });
             }
         }
         let Some((media, from, _)) = back else { continue };
-        let extra = join_after.map_or(Time::ZERO, |a| a.duration);
         if let Some(a) = join_after {
             removes.push(Op::RemoveClip { id: a.id });
         }
+        let duration = len + join_after.map_or(Time::ZERO, |a| a.duration);
         places.push(match join_before {
-            Some(b) => Op::SetClip { track: track.id, clip: Clip { duration: b.duration + len + extra, ..b.clone() } },
-            None => {
-                let sound = before.or(after).is_none_or(|c| c.sound);
-                let clip = Clip { id: ClipId(project.new_id()), media, start: at, source_in: from, duration: len + extra, sound };
-                Op::AddClip { track: track.id, clip }
-            }
+            Some(b) => Op::SetClip { track: track.id, clip: Clip { duration: b.duration + duration, ..b.clone() } },
+            None => Op::AddClip {
+                track: track.id,
+                clip: Clip { id: ClipId(project.new_id()), media, start: at, source_in: from, duration, sound },
+            },
         });
     }
     // Latest first, so nothing lands on a clip that hasn't moved yet.
     shifts.sort_by_key(|(start, _)| std::cmp::Reverse(*start));
-    Some(removes.into_iter().chain(shifts.into_iter().map(|(_, op)| op)).chain(places).collect())
+    removes.into_iter().chain(shifts.into_iter().map(|(_, op)| op)).chain(places).collect()
 }
 
 /// Moves a clip's own sound to a clip of its own on `audio_track`, at the

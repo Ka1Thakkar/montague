@@ -814,13 +814,16 @@ fn one_proposal_can_be_previewed_without_the_others() {
     let tail = clip_ids(&staged, TrackKind::Video)[2];
     let three = s.propose(c, "Drop the end", Intent::Edit { edit: Edit::Delete { clips: vec![tail], ripple: false } }).unwrap();
 
-    let length = |p: Project| track(&p, TrackKind::Video, 0).clips.iter().map(|c| c.duration.0).sum::<i64>();
-    assert_eq!(length(s.preview(c, Some(&[one])).unwrap()), secs(9.0).0);
-    assert_eq!(length(s.preview(c, Some(&[two])).unwrap()), secs(8.0).0);
-    assert_eq!(length(s.preview(c, None).unwrap()), secs(5.0).0);
-    // The third names a clip the second makes: alone, it says so.
-    assert!(s.preview(c, Some(&[three])).is_err());
-    assert_eq!(length(s.preview(c, Some(&[one, two, three])).unwrap()), secs(5.0).0);
+    let shown = |proposal| {
+        let p = s.preview(c, proposal).unwrap();
+        let length = track(&p.project, TrackKind::Video, 0).clips.iter().map(|c| c.duration.0).sum::<i64>();
+        (Time(length), p.with_earlier)
+    };
+    assert_eq!(shown(Some(one)), (secs(9.0), false));
+    assert_eq!(shown(Some(two)), (secs(8.0), false));
+    assert_eq!(shown(None), (secs(5.0), false));
+    // The third names a clip the second makes, so they come with it.
+    assert_eq!(shown(Some(three)), (secs(5.0), true));
     assert_eq!(s.project(), &before, "looking changes nothing");
 }
 
@@ -840,4 +843,51 @@ fn the_same_stretch_cut_twice_comes_back_where_asked() {
     s.edit(&Edit::Restore { media: second, from: 2.0, to: 3.0, at: Some(11.0) }).unwrap();
     let starts: Vec<f64> = track(s.project(), TrackKind::Video, 0).clips.iter().map(|c| c.start.as_secs_f64()).collect();
     assert_eq!(starts, vec![0.0, 2.0, 9.0], "the second copy is whole again, the first still cut");
+}
+
+#[test]
+fn a_clip_lying_across_a_restored_cut_is_split_so_the_rest_stays_in_sync() {
+    let mut s = Session::default();
+    s.import(&[video("talk", 10.0)]).unwrap();
+    s.edit(&Edit::Split { at: 4.0, clips: vec![] }).unwrap();
+    s.edit(&Edit::Split { at: 6.0, clips: vec![] }).unwrap();
+    let middle = clip_ids(s.project(), TrackKind::Video)[1];
+    s.edit(&Edit::Delete { clips: vec![middle], ripple: true }).unwrap();
+    // Music laid over the cut afterwards.
+    s.import(&[music("song", 8.0)]).unwrap();
+    let talk = media_id(s.project(), "talk");
+    s.edit(&Edit::Restore { media: talk, from: 4.0, to: 6.0, at: None }).unwrap();
+    s.project().validate().unwrap();
+    let song: Vec<(f64, f64)> =
+        track(s.project(), TrackKind::Audio, 0).clips.iter().map(|c| (c.start.as_secs_f64(), c.source_in.as_secs_f64())).collect();
+    assert_eq!(song, vec![(0.0, 0.0), (6.0, 4.0)], "what played over the talk after the cut still does");
+}
+
+#[test]
+fn restoring_the_end_of_a_clip_leaves_the_other_tracks_alone() {
+    let mut s = Session::default();
+    s.import(&[video("talk", 10.0), music("song", 20.0)]).unwrap();
+    let clip = clip_ids(s.project(), TrackKind::Video)[0];
+    s.edit(&Edit::Trim { clip, edge: Edge::End, to: 7.0 }).unwrap();
+    let talk = media_id(s.project(), "talk");
+    s.edit(&Edit::Restore { media: talk, from: 7.0, to: 10.0, at: None }).unwrap();
+    assert_eq!(track(s.project(), TrackKind::Video, 0).clips[0].duration, secs(10.0));
+    let song = &track(s.project(), TrackKind::Audio, 0).clips;
+    assert_eq!((song.len(), song[0].duration), (1, secs(20.0)));
+}
+
+#[test]
+fn a_restored_cut_keeps_each_sides_sound() {
+    let mut s = Session::default();
+    s.import(&[video("talk", 10.0)]).unwrap();
+    s.edit(&Edit::Split { at: 4.0, clips: vec![] }).unwrap();
+    s.edit(&Edit::Split { at: 6.0, clips: vec![] }).unwrap();
+    let ids = clip_ids(s.project(), TrackKind::Video);
+    s.edit(&Edit::Delete { clips: vec![ids[1]], ripple: true }).unwrap();
+    s.edit(&Edit::DetachSound { clips: vec![ids[0]] }).unwrap();
+    let talk = media_id(s.project(), "talk");
+    s.edit(&Edit::Restore { media: talk, from: 4.0, to: 6.0, at: None }).unwrap();
+    s.project().validate().unwrap();
+    let clips: Vec<(f64, bool)> = track(s.project(), TrackKind::Video, 0).clips.iter().map(|c| (c.duration.as_secs_f64(), c.sound)).collect();
+    assert_eq!(clips, vec![(6.0, false), (4.0, true)]);
 }

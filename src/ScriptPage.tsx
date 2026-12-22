@@ -9,7 +9,7 @@ import { ScriptEditor, revealInScript } from "./ScriptEditor";
 import { ScriptRead, revealInRead } from "./ScriptRead";
 import { usePaceFromTakes, useScriptView, useVim, useWpm } from "./prefs";
 import { listen } from "@tauri-apps/api/event";
-import { filled, markerTimes, secs, type Cue, type CueEntry, type Pace, type CueKind, type Parsed, type Project, type ScriptDoc } from "./project";
+import { clock, filled, markerTimes, secs, type Cue, type CueEntry, type Pace, type CueKind, type Parsed, type Project, type ScriptDoc } from "./project";
 import { Icon } from "./Icon";
 
 const SCRIPT_KEY = "montague.script.current";
@@ -37,8 +37,6 @@ const STATUS: Record<CueKind, [string, string]> = {
 };
 
 /// "1:05" for 65 seconds.
-const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${String(Math.round(seconds % 60)).padStart(2, "0")}`;
-
 export function ScriptPage({
   scripts,
   project,
@@ -163,11 +161,12 @@ export function ScriptPage({
     const applied = cues.find(match);
     return pending ? { entry: pending, pending: true } : { entry: applied ?? null, pending: false };
   };
+  const markersOf = (number: number) => project?.markers.filter((m) => m.cue?.script === script?.id && m.cue?.number === number) ?? [];
   /// Where cue `number`'s shot stands: no placeholder yet (null), waiting,
   /// or placed.
   const shotOf = (number: number): "waiting" | "placed" | null => {
     if (!project || !script) return null;
-    const slots = project.markers.filter((m) => m.length != null && m.cue?.script === script.id && m.cue.number === number);
+    const slots = markersOf(number).filter((m) => m.length != null);
     if (!slots.length) return null;
     return slots.every((m) => filled(project, m)) ? "placed" : "waiting";
   };
@@ -213,7 +212,8 @@ export function ScriptPage({
   const hasFootage = Object.values(project?.media ?? {}).some((m) => m.hasAudio);
   /// A link to where the cue is on the timeline, once the cut has it.
   const jump = (cue: Cue) => {
-    const marker = project?.markers.find((m) => m.cue?.script === script.id && m.cue.number === cue.number && m.label === cue.text);
+    // The words too: cues are renumbered as the script changes.
+    const marker = markersOf(cue.number).find((m) => m.label === cue.text);
     const at = marker && project ? markerTimes(project, marker)[0] : undefined;
     if (at === undefined) return null;
     return (

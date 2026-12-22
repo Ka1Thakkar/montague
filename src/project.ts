@@ -108,6 +108,11 @@ export type Edit =
   | { kind: "restore"; media: number; from: number; to: number; at: number | null };
 
 export const secs = (flicks: number) => flicks / FLICKS_PER_SECOND;
+/// "1:05" for 65 seconds.
+export const clock = (seconds: number) => {
+  const s = Math.round(seconds);
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+};
 export const fps = (rate: Rate) => rate.num / rate.den;
 
 export function duration(project: Project) {

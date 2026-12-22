@@ -5,7 +5,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ask, open, save } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
-import { duration as projectDuration, fps as rateFps, projectName, Snapshot, type Cut, type Edit, type ScriptDoc } from "./project";
+import { duration as projectDuration, fps as rateFps, projectName, Snapshot, type Edit, type ScriptDoc } from "./project";
 import { Timeline } from "./Timeline";
 import { ReviewBar } from "./ReviewBar";
 import { SHOW_PROPOSAL, useReview, type Focus } from "./review";
@@ -121,8 +121,6 @@ async function offerRecovery() {
   }
 }
 
-const NO_CUTS: Cut[] = [];
-
 const firstCutPrompt = (script: ScriptDoc) =>
   `Build a first cut from the script “${script.name}” (id ${script.id}).
 
@@ -188,6 +186,17 @@ function App() {
     () => review && (proposedShown ? { kind: "added" as const, spans: review.added } : { kind: "removed" as const, spans: review.removed }),
     [review, proposedShown],
   );
+  /// Playing, seeking and editing are about the timeline as it is, so they
+  /// bring it back rather than act on it out of sight. Says whether it was
+  /// away.
+  const showCurrent = useCallback(() => {
+    const { proposedShown, reviewKey } = latest.current;
+    if (proposedShown) setSide({ key: reviewKey, proposed: false });
+    return proposedShown;
+  }, []);
+  useEffect(() => {
+    if (position.playing) showCurrent();
+  }, [position.playing, showCurrent]);
   const timelineProject = proposedShown && review ? review.after : project;
   useEffect(() => {
     const asked = listen<Focus>(SHOW_PROPOSAL, (e) => {
@@ -419,11 +428,11 @@ function App() {
 
   const edit = useCallback(
     (edit: Edit) => {
-      // The clips to edit aren't on screen while the proposed timeline is.
-      if (latest.current.proposedShown) return;
+      // The clips to edit aren't on screen yet: a second press does it.
+      if (showCurrent()) return;
       invoke("project_edit", { edit }).catch(fail);
     },
-    [fail],
+    [fail, showCurrent],
   );
   const selected = () => [...latest.current.selection];
   const split = () => edit({ kind: "split", at: latest.current.position.time, clips: selected() });
@@ -433,8 +442,13 @@ function App() {
   const detachSound = () => edit({ kind: "detachSound", clips: selected() });
   // While the script editor has focus, Undo and Redo are its own: finer
   // steps than the project's, and they never touch the timeline.
-  const undo = () => editorUndo("undo") || invoke("project_undo").catch(fail);
-  const redo = () => editorUndo("redo") || invoke("project_redo").catch(fail);
+  const history = (step: "undo" | "redo") => {
+    if (editorUndo(step)) return;
+    showCurrent();
+    invoke(`project_${step}`).catch(fail);
+  };
+  const undo = () => history("undo");
+  const redo = () => history("redo");
 
   const togglePlay = useCallback(() => {
     if (!latest.current.hasClips) return;
@@ -453,11 +467,12 @@ function App() {
 
   const seekTo = useCallback(
     (time: number) => {
+      showCurrent();
       const t = Math.min(Math.max(0, time), latest.current.duration);
       setPosition((p) => ({ ...p, time: t }));
       invoke("preview_seek", { time: t }).catch(fail);
     },
-    [fail],
+    [fail, showCurrent],
   );
 
   // Handlers read the latest state through a ref, so listeners are attached
@@ -485,8 +500,8 @@ function App() {
     settings: () => setSettings((s) => s ?? "Appearance"),
     toggle_safe_areas: () => setGuides((g) => !g),
   };
-  const latest = useRef({ snapshot, selection, position, duration, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, typedTime, page, useProxies, settings, proposedShown });
-  latest.current = { snapshot, selection, position, duration, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, typedTime, page, useProxies, settings, proposedShown };
+  const latest = useRef({ snapshot, selection, position, duration, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, typedTime, page, useProxies, settings, proposedShown, reviewKey });
+  latest.current = { snapshot, selection, position, duration, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, typedTime, page, useProxies, settings, proposedShown, reviewKey };
 
   useEffect(() => {
     const changes = listen<Snapshot>("project://changed", (e) => applySnapshot(e.payload));
@@ -669,14 +684,16 @@ function App() {
     );
   }, [project, selection]);
 
+  /// Opens the agent panel, wherever it is.
+  const openAgent = () => (agentDetached ? detachAgent() : setAgentShown(true));
+
   /// Has the agent build a first cut from a script, in a conversation of
   /// its own, with the panel open on it.
   const buildFirstCut = async (script: ScriptDoc) => {
     try {
       const conversation = await invoke<number>("agent_new_conversation");
       await emit("agent://show", conversation);
-      if (agentDetached) detachAgent();
-      else setAgentShown(true);
+      openAgent();
       await invoke("agent_start", { conversation, prompt: firstCutPrompt(script) });
     } catch (e) {
       fail(e);
@@ -715,7 +732,7 @@ function App() {
         {changesets.length > 0 && (
           <button
             className="runs"
-            onClick={() => (agentDetached ? detachAgent() : setAgentShown(true))}
+            onClick={openAgent}
             title="Changes the agent proposed, waiting for you"
           >
             <span className="dot wait" /> {changesets.length} to review
@@ -869,9 +886,8 @@ function App() {
                     <Icon name="redo" />
                   </button>
                 </div>
-                {project && review && (
+                {review && (
                   <ReviewBar
-                    project={project}
                     review={review}
                     proposed={proposedShown}
                     onProposed={(proposed) => setSide({ key: reviewKey, proposed })}
@@ -879,7 +895,7 @@ function App() {
                     onHide={() => hideReview(review.changeset.id)}
                   />
                 )}
-                {timelineProject && (
+                {snapshot && timelineProject && (
                   <Timeline
                     project={timelineProject}
                     duration={proposedShown ? projectDuration(timelineProject) : duration}
@@ -892,7 +908,7 @@ function App() {
                     onEdit={edit}
                     marks={marks}
                     fitKey={snapshot?.path ?? ""}
-                    cuts={proposedShown ? NO_CUTS : (snapshot?.cuts ?? NO_CUTS)}
+                    cuts={snapshot.cuts}
                     changes={changes}
                     picture={proposedShown}
                   />
@@ -906,7 +922,7 @@ function App() {
           {agentShown && !agentDetached ? null : (
             <div className="railbar">
               <button
-                onClick={() => (agentDetached ? detachAgent() : setAgentShown(true))}
+                onClick={openAgent}
                 aria-label="Open the agent"
                 title={agentDetached ? "The agent is in its own window" : "Agent"}
               >

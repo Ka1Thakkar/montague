@@ -4,7 +4,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emit } from "@tauri-apps/api/event";
-import { secs, type Changeset, type Project } from "./project";
+import { duration, secs, type Changeset, type Project } from "./project";
 
 /// A stretch of a track (timeline seconds) that only one side has.
 export type Span = { track: number; start: number; end: number };
@@ -54,6 +54,8 @@ export type Review = {
   added: Span[];
   /// Clips differ in some way the stretches don't show, such as a move.
   rearranged: boolean;
+  /// How long the timeline is now, and would be, seconds.
+  lengths: [number, number];
   /// The proposal needs earlier ones, so those are shown with it.
   withEarlier: boolean;
 };
@@ -75,25 +77,13 @@ export function useReview(project: Project | undefined, changesets: Changeset[])
   useEffect(() => {
     if (!project || !changeset) return setReview(null);
     let alive = true;
-    const preview = (only: number[] | null) => invoke<Project>("changeset_preview", { id: changeset.id, only });
     const load = async () => {
-      let withEarlier = false;
-      let after: Project;
-      if (proposal === null) after = await preview(null);
-      else {
-        try {
-          after = await preview([proposal]);
-        } catch {
-          // It builds on an earlier proposal's clips.
-          const ids = changeset.proposals.map((p) => p.id);
-          after = await preview(ids.slice(0, ids.indexOf(proposal) + 1));
-          withEarlier = true;
-        }
-      }
+      const { project: after, withEarlier } = await invoke<{ project: Project; withEarlier: boolean }>("changeset_preview", { id: changeset.id, proposal });
       if (!alive) return;
       const [removed, added] = [onlyIn(project, after), onlyIn(after, project)];
       const rearranged = !removed.length && !added.length && layout(project) !== layout(after);
-      setReview({ changeset, focus: { changeset: changeset.id, proposal }, after, removed, added, rearranged, withEarlier });
+      const lengths: [number, number] = [duration(project), duration(after)];
+      setReview({ changeset, focus: { changeset: changeset.id, proposal }, after, removed, added, rearranged, lengths, withEarlier });
     };
     // A proposal that no longer fits has nothing to show; the panel says why.
     load().catch(() => alive && setReview(null));
