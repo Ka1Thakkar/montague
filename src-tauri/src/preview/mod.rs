@@ -245,7 +245,7 @@ pub fn setup(app: &AppHandle) -> Result<(), String> {
                     Ok(v) => v,
                     Err(e) => return eprintln!("[preview] native view: {e}"),
                 };
-                let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+                let instance = renderer::instance();
                 let target = wgpu::SurfaceTargetUnsafe::RawHandle {
                     raw_display_handle: Some(RawDisplayHandle::AppKit(AppKitDisplayHandle::new())),
                     raw_window_handle: RawWindowHandle::AppKit(AppKitWindowHandle::new(native.ns_view_ptr())),
@@ -276,7 +276,7 @@ pub fn setup(app: &AppHandle) -> Result<(), String> {
                 }
             })
             .map_err(|e| e.to_string())?;
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let instance = renderer::instance();
         let output = renderer::Output::Offscreen(Box::new(linux::show));
         let render_app = app.clone();
         std::thread::Builder::new()

@@ -4,7 +4,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use montague_lib::preview::renderer::{Compositor, Image, Output, Renderer, View};
+use montague_lib::preview::renderer::{instance, Compositor, Image, Output, Renderer, View};
 use montague_lib::preview::lut::Cube;
 use montague_lib::preview::{Effect, Layer, Look, Picture, Plane, VideoFrame};
 use montague_lib::project::{Color, Crop, Grade, Lut, Placement};
@@ -40,8 +40,7 @@ fn draw_view(frame: Option<VideoFrame>, width: u32, height: u32, view: View) -> 
         let drawn = drawn.clone();
         Box::new(move |image| *drawn.lock().unwrap() = Some(image))
     };
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let mut renderer = Renderer::new(instance, Output::Offscreen(sink)).expect("a GPU adapter, or a software one");
+    let mut renderer = Renderer::new(instance(), Output::Offscreen(sink)).expect("a GPU adapter, or a software one");
     renderer.resize(width, height);
     renderer.set_view(view);
     if let Some(frame) = frame {

@@ -107,6 +107,18 @@ fn planes_of(frame: &VideoFrame) -> [&Plane; 4] {
     [y, u, v, frame.alpha.as_ref().unwrap_or(&SOLID)]
 }
 
+/// A connection to the graphics drivers.
+pub fn instance() -> wgpu::Instance {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    // Debug builds would name each object they make for graphics debuggers.
+    // Many versions of Linux's Vulkan loader crash on that when another
+    // thread makes or drops a device just then.
+    if cfg!(target_os = "linux") {
+        desc.flags.remove(wgpu::InstanceFlags::DEBUG);
+    }
+    wgpu::Instance::new(desc)
+}
+
 pub struct Renderer {
     target: Target,
     device: wgpu::Device,
@@ -696,8 +708,7 @@ pub struct Compositor(Renderer);
 
 impl Compositor {
     pub fn new(width: u32, height: u32) -> Result<Self, String> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let mut renderer = Renderer::new(instance, Output::Offscreen(Box::new(|_| {})))?;
+        let mut renderer = Renderer::new(instance(), Output::Offscreen(Box::new(|_| {})))?;
         renderer.resize(width, height);
         if renderer.size != (width, height) {
             return Err(format!("{width}x{height} is larger than this GPU can draw"));
