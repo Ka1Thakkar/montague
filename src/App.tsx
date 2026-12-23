@@ -1408,6 +1408,9 @@ function App({ panel }: { panel?: Panel }) {
       onJump={goTo}
       solo={!main}
       onDetach={main ? () => openPanel("script") : undefined}
+      onEdit={main ? () => setPage("edit") : undefined}
+      layout={layout}
+      onResize={resize}
     />
   );
   const palette = dialog === "palette" && (

@@ -4,7 +4,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { ACCENTS, THEMES, loadAccent, loadTheme, saveAccent, saveTheme, type Mode, type Theme } from "./theme";
+import { accentNow, ACCENTS, THEMES, loadAccent, loadTheme, saveAccent, saveTheme, type Mode, type Theme } from "./theme";
 import { usePaceFromTakes, useProxiesPref, useScriptView, useVim, useWpm } from "./prefs";
 import { SpeechSettings, type Speech } from "./Speech";
 import { WpmInput } from "./ScriptPage";
@@ -111,7 +111,7 @@ function Appearance() {
             aria-checked={accent === a.color}
             aria-label={a.name}
             title={a.name}
-            style={{ background: a.color }}
+            style={{ background: accentNow(a.color) }}
             onClick={() => pickAccent(a.color)}
           />
         ))}

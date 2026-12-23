@@ -114,9 +114,10 @@ const ACCENT_KEY = "montague.theme.accent";
 
 /// Accents to pick from; any colour works too. Each is tuned to pass the
 /// contrast rules in every theme, light and dark (see `fitAccent`).
+const RED = "#e5484d";
 export const ACCENTS: { name: string; color: string }[] = [
   { name: "Amber", color: "#e8a33d" },
-  { name: "Red", color: "#e5484d" },
+  { name: "Red", color: RED },
   { name: "Coral", color: "#f07a5a" },
   { name: "Rose", color: "#e86a92" },
   { name: "Violet", color: "#a98bf5" },
@@ -141,21 +142,30 @@ const hex = (rgb: number[]) => "#" + rgb.map((c) => Math.round(Math.min(255, Mat
 const rgbOf = (h: string) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
 
 /// `accent`, made lighter (on dark panels) or darker (on light ones) until
-/// it stands out from the panel as the rules ask, with the ink on it that
-/// reads best.
+/// it stands out from the panel, and the theme's ink from it, as the rules
+/// ask. Red is the theme's own red.
 export function fitAccent(accent: string, v: Tokens): { accent: string; accentInk: string } {
   const toward = luminance(v.panel) < 0.3 ? 255 : 0;
-  let rgb = rgbOf(accent);
-  const ink = (c: string) => (contrast("#111111", c) >= contrast("#ffffff", c) ? "#111111" : "#ffffff");
-  // Moving away from the panel also moves away from the ink that suits it,
-  // so the same steps fix both.
-  const fits = (c: string) => contrast(c, v.panel) >= 3 && contrast(ink(c), c) >= 4.5;
+  let rgb = rgbOf(accent === RED ? v.playhead : accent);
+  // Moving away from the panel also moves away from the theme's ink, which
+  // is near it, so the same steps fix both.
+  const fits = (c: string) => contrast(c, v.panel) >= 3 && contrast(v.accentInk, c) >= 4.5;
   for (let step = 0; step < 30 && !fits(hex(rgb)); step++) {
     rgb = rgb.map((c) => c + (toward - c) * 0.08);
   }
-  const color = hex(rgb);
-  return { accent: color, accentInk: ink(color) };
+  return { accent: hex(rgb), accentInk: v.accentInk };
 }
+
+/// The theme in use, light or dark.
+function current(): { v: Tokens; light: boolean } {
+  const { id, mode } = loadTheme();
+  const theme = THEMES.find((t) => t.id === id) ?? THEMES[0];
+  const light = mode === "light" || (mode === "system" && prefersLight());
+  return { v: light ? theme.light : theme.dark, light };
+}
+
+/// How an accent looks in the theme in use.
+export const accentNow = (accent: string) => fitAccent(accent, current().v).accent;
 
 export function loadTheme(): { id: string; mode: Mode } {
   const id = localStorage.getItem(THEME_KEY) ?? "montague";
@@ -177,10 +187,7 @@ const prefersLight = () => matchMedia("(prefers-color-scheme: light)").matches;
 
 /// Sets the saved theme's tokens on :root.
 export function applyTheme() {
-  const { id, mode } = loadTheme();
-  const theme = THEMES.find((t) => t.id === id) ?? THEMES[0];
-  const light = mode === "light" || (mode === "system" && prefersLight());
-  const base = light ? theme.light : theme.dark;
+  const { v: base, light } = current();
   const accent = loadAccent();
   // A chosen accent also marks in/out ranges where the theme's did.
   const v = accent ? { ...base, ...fitAccent(accent, base), ...(base.mark === base.accent ? { mark: fitAccent(accent, base).accent } : {}) } : base;

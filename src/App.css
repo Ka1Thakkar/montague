@@ -544,41 +544,15 @@ svg.i {
   align-items: center;
   gap: 4px;
   flex: none;
-  height: 30px;
-  padding: 0 6px 0 10px;
-  color: var(--text-faint);
-  font-size: 10.5px;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  border-bottom: 1px solid var(--line);
+  height: 34px;
+  padding: 0 6px 0 12px;
+  border-bottom: 1px solid var(--ground);
 }
 
-.head button {
-  text-transform: none;
-  letter-spacing: 0;
-}
-
-/* Tabs in a panel head, set like the head's own label. */
-.head.tabs {
-  gap: 12px;
-}
-
-.head.tabs [role="tab"] {
-  height: 100%;
-  padding: 0;
-  border: none;
-  border-radius: 0;
-  background: none;
-  color: var(--text-faint);
+.head h2 {
+  margin: 0;
   font-size: inherit;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  box-shadow: inset 0 -2px transparent;
-}
-
-.head.tabs [role="tab"][aria-selected="true"] {
-  color: var(--text);
-  box-shadow: inset 0 -2px var(--accent);
+  font-weight: 600;
 }
 
 .modebar {
@@ -586,10 +560,10 @@ svg.i {
   align-items: center;
   gap: 8px;
   flex: none;
-  height: 32px;
-  padding: 0 8px 0 12px;
+  height: 34px;
+  padding: 0 6px 0 8px;
   background: var(--panel);
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--ground);
 }
 
 .scroll {
@@ -1294,9 +1268,11 @@ input.timecode {
 }
 
 .cue-jump {
-  display: block;
+  position: absolute;
+  top: 6px;
+  right: 6px;
   height: 18px;
-  padding: 0;
+  padding: 0 5px;
   border: none;
   background: transparent;
   color: var(--text-dim);
@@ -2090,46 +2066,44 @@ input.timecode {
   cursor: pointer;
 }
 
-/* Script page: scripts and outline, the editor, the cue sheet */
+/* Script page: scripts and outline, the editor, the cues */
 .script-page {
+  display: flex;
   flex: 1;
   min-width: 0;
   min-height: 0;
-  display: grid;
-  grid-template-columns: 210px minmax(0, 1fr) 340px;
+  overflow-x: auto;
   background: var(--ground);
 }
 
-.script-side {
-  border-radius: 8px 0 0 8px;
-}
-
-.cue-sheet {
-  border-radius: 0 8px 8px 0;
-}
-
 .script-side,
+.script-main,
 .cue-sheet {
   display: flex;
   flex-direction: column;
   min-height: 0;
+  overflow: hidden;
+  border-radius: 8px;
   background: var(--panel);
 }
 
 .script-side {
-  border-right: 1px solid var(--line);
+  container-type: inline-size;
+  flex: 0 1 var(--scripts);
+  min-width: 140px;
 }
 
 .cue-sheet {
-  border-left: 1px solid var(--line);
+  flex: 0 1 var(--cues);
+  min-width: 200px;
 }
 
 .script-list {
   flex: none;
   max-height: 40%;
   overflow: auto;
-  padding: 4px 0;
-  border-bottom: 1px solid var(--line);
+  padding: 6px;
+  border-bottom: 1px solid var(--ground);
 }
 
 .list-row,
@@ -2140,7 +2114,7 @@ input.timecode {
   height: auto;
   text-align: left;
   border: none;
-  border-radius: 0;
+  border-radius: 5px;
   background: transparent;
   white-space: normal;
 }
@@ -2149,17 +2123,16 @@ input.timecode {
   grid-template-columns: 1fr auto;
   align-items: center;
   height: 28px;
-  padding: 0 6px 0 10px;
+  padding: 0 4px 0 8px;
   color: var(--text-dim);
 }
 
 .list-row[aria-current="true"] {
-  background: var(--raised);
+  background: color-mix(in srgb, var(--accent) 22%, var(--panel));
   color: var(--text);
-  box-shadow: inset 2px 0 0 var(--accent);
 }
 
-.list-row:hover:not(:disabled),
+.list-row:not([aria-current="true"]):hover,
 .outline-item:hover:not(:disabled),
 .warning-row:hover:not(:disabled) {
   background: var(--raised);
@@ -2192,21 +2165,28 @@ input.timecode {
 }
 
 input.rename {
-  margin: 2px 6px;
-  width: calc(100% - 12px);
+  width: 100%;
+  height: 28px;
 }
 
 .outline {
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: 4px 0;
+  padding: 6px;
+}
+
+.outline h3 {
+  margin: 4px 8px;
+  color: var(--text-faint);
+  font-size: 11px;
+  font-weight: 500;
 }
 
 .outline-item {
   grid-template-columns: 1fr auto;
   gap: 4px 8px;
-  padding: 7px 10px;
+  padding: 6px 8px;
 }
 
 .cov {
@@ -2227,24 +2207,76 @@ input.rename {
   grid-column: 1 / -1;
 }
 
-.side-foot {
-  display: grid;
-  gap: 3px;
-  padding: 8px 10px;
-  border-top: 1px solid var(--line);
+.script-foot {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  height: 36px;
+  padding: 0 8px 0 12px;
+  border-top: 1px solid var(--ground);
+  color: var(--text-faint);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.script-foot b {
+  color: var(--text);
+}
+
+@container (max-width: 200px) {
+  .said {
+    display: none;
+  }
+
+  .script-foot {
+    padding: 0 6px 0 8px;
+  }
+
+  .script-foot input.wpm {
+    width: 38px;
+    padding: 0 4px;
+    text-align: center;
+  }
+
+  /* Its arrows would cover the number; the arrow keys still work. */
+  .script-foot input.wpm::-webkit-inner-spin-button {
+    display: none;
+  }
 }
 
 input.wpm {
-  width: 52px;
+  width: 46px;
   height: 22px;
 }
 
 .script-main {
+  container-type: inline-size;
+  flex: 1 1 0;
+  min-width: 330px;
   background: var(--sunken);
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  min-height: 0;
+}
+
+/* It is also in Settings, so it goes first. */
+@container (max-width: 480px) {
+  .vim-toggle {
+    display: none;
+  }
+}
+
+/* The name is in the list beside it as well. */
+@container (max-width: 385px) {
+  .doc-name {
+    display: none;
+  }
+
+  .modebar {
+    gap: 4px;
+  }
+
+  .modebar button:not(.icon) {
+    padding: 0 6px;
+  }
 }
 
 .doc-name {
@@ -2621,102 +2653,91 @@ button[hidden] {
   text-underline-offset: 3px;
 }
 
-.sum {
-  display: flex;
-  gap: 14px;
-  flex: none;
-  padding: 8px 10px;
-  border-bottom: 1px solid var(--line);
-  font-size: 11px;
-  color: var(--text-faint);
-}
-
-.sum b {
-  color: var(--text);
-  margin-right: 4px;
-}
-
 .st-need,
 .st-need b {
   color: var(--warn);
 }
 
-.st-note {
-  color: var(--note);
-  font-style: italic;
-}
-
-.warnings {
-  border-bottom: 1px solid var(--line);
-}
-
 .warning-row {
-  padding: 7px 10px;
+  margin: 6px 6px 0;
+  width: calc(100% - 12px);
+  padding: 6px 8px;
   color: var(--warn);
   line-height: 1.45;
 }
 
-table.sheet {
+/* The cues in order, tagged as they are on the timeline's ruler. */
+.cue-list {
+  margin: 0;
+  padding: 6px;
+  list-style: none;
+}
+
+.cue-list:empty {
+  display: none;
+}
+
+.cue-row {
+  position: relative;
+}
+
+.cue-body {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  gap: 2px 8px;
   width: 100%;
-  table-layout: fixed;
-  border-collapse: collapse;
-  font-size: 11.5px;
-}
-
-.sheet th {
-  position: sticky;
-  top: 0;
-  z-index: 1;
-  padding: 6px 8px;
-  background: var(--panel);
-  text-align: left;
-  font-weight: 500;
-  font-size: 11px;
-  color: var(--text-faint);
-  border-bottom: 1px solid var(--line);
-}
-
-.sheet td {
+  height: auto;
   padding: 7px 8px;
-  vertical-align: top;
+  border: none;
+  border-radius: 5px;
+  background: none;
   line-height: 1.4;
-  border-bottom: 1px solid var(--line);
+  text-align: left;
+  white-space: normal;
 }
 
-.sheet tbody tr {
-  cursor: pointer;
-}
-
-.sheet tbody tr:hover td {
+.cue-row:hover .cue-body {
   background: var(--raised);
 }
 
-.sheet th:first-child {
-  width: 28px;
+.cue-body > * {
+  grid-column: 2;
 }
 
-.sheet th:nth-child(2) {
-  width: 78px;
+.cue-body small {
+  color: var(--text-faint);
+  font-size: 11px;
 }
 
-.sheet.shots th:nth-child(2) {
-  width: auto;
+.cue-body .cue-tag {
+  grid-column: 1;
+  align-self: start;
+  min-width: 16px;
+  height: 14px;
+  margin-top: 1px;
+  border-radius: 3px 3px 3px 0;
+  background: var(--cue);
+  color: var(--panel);
+  font: 600 10px/14px var(--mono);
+  text-align: center;
 }
 
-.sheet.shots th:nth-child(3) {
-  width: 52px;
+.cue-row.note .cue-tag {
+  background: var(--text-faint);
 }
 
-.sheet th:last-child {
-  width: 86px;
+.cue-row.note .cue-text {
+  color: var(--note);
+  font-style: italic;
 }
 
-.sheet td.ty {
+/* Room for the time beside it. */
+.cue-row:has(.cue-jump) .cue-text {
+  padding-right: 42px;
+}
+
+.cue-plan {
   color: var(--text-dim);
-}
-
-.sheet .plan {
-  margin-top: 2px;
 }
 
 .st-ok {
@@ -2727,23 +2748,9 @@ table.sheet {
   color: var(--change);
 }
 
-.cue-proposed {
-  font-style: italic;
-}
-
-.sheet td.n {
-  font-family: var(--mono);
-  color: var(--text-faint);
-}
-
-.sheet .cue-text {
-  color: var(--cue);
-}
-
 .empty-scripts {
   display: grid;
   place-items: center;
-  grid-template-columns: 1fr;
 }
 
 .empty-card {
@@ -3719,11 +3726,14 @@ button:active:not(:disabled) {
 }
 
 .bin > *,
-.side:not([hidden]) > * {
+.side:not([hidden]) > *,
+.script-side > *,
+.cue-sheet > * {
   animation: panel-in 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
-.side:not([hidden]) > * {
+.side:not([hidden]) > *,
+.cue-sheet > * {
   --from: 10px;
 }
 
@@ -4182,18 +4192,8 @@ div.insp-value {
   border-radius: 0;
 }
 
-.app.solo :is(.script-side, .cue-sheet) {
+.app.solo :is(.script-side, .script-main, .cue-sheet) {
   border-radius: 0;
-}
-
-.app.solo :is(.script-side .head:first-child, .modebar, .cue-sheet .head) {
-  height: 36px;
-}
-
-@media (max-width: 1040px) {
-  .app.solo .script-page {
-    grid-template-columns: 190px minmax(0, 1fr) 270px;
-  }
 }
 
 /* Where the timeline was. */

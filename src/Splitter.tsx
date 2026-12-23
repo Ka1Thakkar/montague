@@ -4,7 +4,7 @@ import { useCallback, useLayoutEffect, useRef, type RefObject } from "react";
 import { usePref } from "./prefs";
 
 /// Each panel's size, px: as it starts, the least and the most.
-const SIZES = { media: [272, 220, 520], side: [340, 280, 620], timeline: [340, 170, 760] } as const;
+const SIZES = { media: [272, 220, 520], side: [340, 280, 620], timeline: [340, 170, 760], scripts: [210, 140, 420], cues: [320, 200, 560] } as const;
 export type Sized = keyof typeof SIZES;
 /// Sent to the window when panels may have moved.
 export const PANELS = "panels";
@@ -23,7 +23,7 @@ function parse(raw: string | null): Layout {
   return Object.fromEntries(NAMES.map((n) => [n, fit(n, Number(saved[n]) || SIZES[n][0])])) as Layout;
 }
 
-/// The panels' sizes, set on `root` as --media, --side and --timeline.
+/// The panels' sizes, set on `root` as --media, --side and so on.
 export function useLayout(root: RefObject<HTMLElement | null>) {
   const [layout, save] = usePref("montague.layout", parse, JSON.stringify);
   const latest = useRef(layout);
@@ -36,12 +36,10 @@ export function useLayout(root: RefObject<HTMLElement | null>) {
     [root],
   );
   // Only when they change: drawing again mid-drag must not put them back.
-  const { media, side, timeline } = layout;
+  const sizes = JSON.stringify(layout);
   useLayoutEffect(() => {
-    show("media", media);
-    show("side", side);
-    show("timeline", timeline);
-  }, [show, media, side, timeline]);
+    for (const n of NAMES) show(n, latest.current[n]);
+  }, [show, sizes]);
   /// Resizes a panel; `keep` remembers it.
   const resize = useCallback(
     (name: Sized, size: number, keep: boolean) => {
