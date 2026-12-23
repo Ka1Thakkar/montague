@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Filmstrip, NARROW, Waveform } from "./ClipArt";
 import { Icon } from "./Icon";
+import { keyTimes, type Prop } from "./keys";
 import { onTime, position, usePlayback } from "./playback";
 import type { Span } from "./review";
 import type { Carried } from "./carry";
@@ -110,6 +111,65 @@ function rulerLabel(t: number, step: number) {
   return `${mm}:${String(s).padStart(2, "0")}${tenths}`;
 }
 
+/// The clip's keyframes, along its foot: press one to go to it, or drag it.
+function KeyMarks({ clip, pps, fps, trimmed, width, onSeek, onSelect, onEdit }: { clip: Clip; pps: number; fps: number; trimmed: number; width: number } & Pick<Props, "onSeek" | "onSelect" | "onEdit">) {
+  const [moved, setMoved] = useState<{ at: number; to: number } | null>(null);
+  // The project has it, or something else happened to the clip.
+  useEffect(() => setMoved(null), [clip]);
+  const last = secs(clip.duration) - 1 / fps;
+  const grab = (at: number) => (e: React.PointerEvent) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const [x0, pointer] = [e.clientX, e.pointerId];
+    let to: number | null = null;
+    const move = (m: PointerEvent) => {
+      if (m.pointerId !== pointer || (to === null && Math.abs(m.clientX - x0) < DRAG_PX)) return;
+      to = Math.min(last, Math.max(0, Math.round((secs(at) + (m.clientX - x0) / pps) * fps) / fps));
+      setMoved({ at, to });
+    };
+    const finish = (keep: boolean) => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", cancel);
+      window.removeEventListener("keydown", key, true);
+      if (!keep || (to !== null && Math.abs(to - secs(at)) < 0.5 / fps)) return setMoved(null);
+      onSelect(new Set([clip.id]));
+      if (to === null) onSeek(secs(clip.start + at));
+      else onEdit({ kind: "moveKeys", clip: clip.id, from: secs(clip.start + at), to: secs(clip.start) + to });
+    };
+    const up = (u: PointerEvent) => u.pointerId === pointer && finish(true);
+    const cancel = (c: PointerEvent) => c.pointerId === pointer && finish(false);
+    const key = (k: KeyboardEvent) => {
+      if (k.key !== "Escape") return;
+      k.preventDefault();
+      k.stopPropagation();
+      finish(false);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", cancel);
+    window.addEventListener("keydown", key, true);
+  };
+  return keyTimes(clip).map((at) => {
+    const x = ((moved?.at === at ? moved.to : secs(at)) - trimmed) * pps;
+    return x < -1 || x > width + 1 ? null : (
+      <span
+        key={at}
+        className="tl-key"
+        // Whole at the clip's ends.
+        style={{ left: Math.min(width - 6, Math.max(6, x)) }}
+        title="Drag to move this keyframe; right-click to remove it"
+        onPointerDown={grab(at)}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          onEdit({ kind: "key", clips: [clip.id], props: Object.keys(clip.keys!) as Prop[], at: secs(clip.start + at), on: false });
+        }}
+      />
+    );
+  });
+}
+
 const ClipBlock = memo(function ClipBlock({
   clip,
   track,
@@ -125,7 +185,11 @@ const ClipBlock = memo(function ClipBlock({
   to,
   trimmed,
   trimming,
+  fps,
   onGrab,
+  onSeek,
+  onSelect,
+  onEdit,
 }: {
   clip: Clip;
   track: number;
@@ -145,8 +209,9 @@ const ClipBlock = memo(function ClipBlock({
   to: number;
   trimmed: number;
   trimming: boolean;
+  fps: number;
   onGrab: (e: React.PointerEvent, clip: Clip, track: number, part: Part) => void;
-}) {
+} & Pick<Props, "onSeek" | "onSelect" | "onEdit">) {
   const isTitle = clip.title !== undefined;
   const width = Math.max(2, length * pps - 1);
   const sound = kind === "video" && clip.sound && (media?.hasAudio ?? false) && speedOf(clip) !== 0;
@@ -176,7 +241,7 @@ const ClipBlock = memo(function ClipBlock({
           {name}
         </span>
       )}
-      {audible && clip.level.gain !== 0 && <span className="tl-clip-gain">{clip.level.gain <= -60 ? "silent" : `${clip.level.gain > 0 ? "+" : "−"}${Math.abs(clip.level.gain)} dB`}</span>}
+      {audible && clip.level.gain !== 0 && !clip.keys?.gain && <span className="tl-clip-gain">{clip.level.gain <= -60 ? "silent" : `${clip.level.gain > 0 ? "+" : "−"}${Math.abs(clip.level.gain)} dB`}</span>}
       {audible && clip.level.fadeIn > 0 && <span className="tl-fade in" style={{ width: Math.min(length, secs(clip.level.fadeIn)) * pps }} />}
       {audible && clip.level.fadeOut > 0 && <span className="tl-fade out" style={{ width: Math.min(length, secs(clip.level.fadeOut)) * pps }} />}
       {length * pps >= 16 && (
@@ -185,6 +250,7 @@ const ClipBlock = memo(function ClipBlock({
           <div className="tl-trim end" onPointerDown={grab("end")} />
         </>
       )}
+      {clip.keys && !narrow && <KeyMarks {...{ clip, pps, fps, trimmed, width, onSeek, onSelect, onEdit }} />}
     </div>
   );
 });
@@ -682,7 +748,11 @@ export function Timeline({ project, duration, fps, selection, onSelect, onSeek, 
                   to={inside(far)}
                   trimmed={trimmed}
                   trimming={dragging && !moving}
+                  fps={fps}
                   onGrab={grab}
+                  onSeek={onSeek}
+                  onSelect={onSelect}
+                  onEdit={onEdit}
                 />
               );
             })}

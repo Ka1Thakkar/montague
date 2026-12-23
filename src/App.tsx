@@ -29,6 +29,7 @@ import { PANELS, Splitter, useLayout } from "./Splitter";
 import { Timecode } from "./Timecode";
 import { Meters } from "./Meters";
 import { Menu } from "./Menu";
+import { keyTimes, posed, type Prop } from "./keys";
 import { Placer } from "./Placer";
 import { TitleMenu } from "./TitleMenu";
 import { refreshPictures, retryMedia } from "./clipMedia";
@@ -62,7 +63,7 @@ const PAGE_KEY = "montague.page";
 type Page = "script" | "edit";
 /// Menu actions that act on the timeline; on the Script page they'd change
 /// something out of sight, so they wait for the Edit page.
-const TIMELINE_ACTIONS = new Set(["import_on_top", "add_title", "split", "delete", "ripple_delete", "detach_sound", "freeze", "paste_insert", "duplicate", "mark_in", "mark_out", "clear_marks", "go_in", "go_out", "toggle_loop", "toggle_safe_areas"]);
+const TIMELINE_ACTIONS = new Set(["import_on_top", "add_title", "split", "delete", "ripple_delete", "detach_sound", "freeze", "keyframe", "next_keyframe", "previous_keyframe", "paste_insert", "duplicate", "mark_in", "mark_out", "clear_marks", "go_in", "go_out", "toggle_loop", "toggle_safe_areas"]);
 
 /// Menu actions that open something over the main window's page.
 const DIALOG_ACTIONS = new Set(["export", "project_settings", "settings"]);
@@ -718,6 +719,25 @@ function App({ panel }: { panel?: Panel }) {
     const moves = clip && !clip.title && clip.speed !== 0 && !s!.project.media[String(clip.media)]?.still;
     edit({ kind: "freeze", at: p.time, clip: moves ? clip.id : null });
   };
+  const selectedClips = () => (latest.current.snapshot?.project.tracks ?? []).flatMap((t) => t.clips.filter((c) => latest.current.selection.has(c.id)).map((clip) => ({ clip, kind: t.kind })));
+  /// Adds a keyframe at the playhead for what already changes, or else for
+  /// where the picture is and how big, or how loud the sound; or takes the
+  /// one there away.
+  const keyframe = () => {
+    const on = selectedClips().filter(({ clip: c }) => c.start <= position().time * FLICKS_PER_SECOND + 1 && position().time * FLICKS_PER_SECOND < c.start + c.duration - 1);
+    if (!on.length) return setError("Select a clip under the playhead to add a keyframe to it.");
+    const has = [...new Set(on.flatMap(({ clip }) => Object.keys(clip.keys ?? {}) as Prop[]))];
+    const props: Prop[] = has.length ? has : on.some(({ kind }) => kind === "video") ? ["x", "y", "scale"] : ["gain"];
+    edit({ kind: "key", clips: on.map(({ clip }) => clip.id), props, at: position().time });
+  };
+  /// To the next keyframe of the selected clips, or of any with none selected.
+  const toKeyframe = (step: 1 | -1) => {
+    const { snapshot, selection, fps } = latest.current;
+    const clips = selection.size ? selectedClips().map(({ clip }) => clip) : (snapshot?.project.tracks ?? []).flatMap((t) => t.clips);
+    const now = position().time;
+    const times = clips.flatMap((c) => keyTimes(c).map((at) => secs(c.start + at))).filter((t) => (t - now) * step > 0.51 / fps);
+    if (times.length) latest.current.seekTo(step > 0 ? Math.min(...times) : Math.max(...times));
+  };
   const detachSound = () => edit({ kind: "detachSound", clips: selected() });
   // While the script editor has focus, Undo and Redo are its own: finer
   // steps than the project's, and they never touch the timeline.
@@ -786,6 +806,9 @@ function App({ panel }: { panel?: Panel }) {
     ripple_delete: () => remove(true),
     detach_sound: detachSound,
     freeze,
+    keyframe,
+    next_keyframe: () => toKeyframe(1),
+    previous_keyframe: () => toKeyframe(-1),
     copy,
     cut,
     paste: () => paste(false),
@@ -967,6 +990,12 @@ function App({ panel }: { panel?: Panel }) {
         }
         return;
       }
+      const keyframes = { KeyK: "keyframe", ArrowRight: "next_keyframe", ArrowLeft: "previous_keyframe" }[e.code];
+      if (keyframes && e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
+        e.preventDefault();
+        if (keyframes !== "keyframe" || !e.repeat) actions[keyframes]();
+        return;
+      }
       // Modified keys belong to the menu.
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.code === "KeyM") {
@@ -1104,7 +1133,8 @@ function App({ panel }: { panel?: Panel }) {
   const onScreen = usePlayback(
     (p) => only !== null && !p.playing && p.time >= secs(only.start) - 1e-3 && p.time < secs(only.start + only.duration) - 1e-3,
   );
-  const placing = onScreen ? only : null;
+  const placedAt = usePlayback((p) => (onScreen && only?.keys ? p.time : 0));
+  const placing = onScreen && only ? posed(only, placedAt, fps) : null;
 
   const titleSize = useTitleSize(placing?.title, project?.settings);
 
@@ -1269,6 +1299,7 @@ function App({ panel }: { panel?: Panel }) {
               onTryGrade={attemptGrade}
               onGrade={grade}
               onEdit={edit}
+              onSeek={seekTo}
               asked={asked}
               onProject={() => (main ? setDialog("project") : inMain("project_settings"))}
             />
@@ -1565,6 +1596,7 @@ function App({ panel }: { panel?: Panel }) {
                     size={titleSize ?? sizeIn(1, shapeOf(project, placing), project.settings.width / project.settings.height)}
                     view={view}
                     placement={(tried?.clip === placing.id && tried.placement) || placing.placement}
+                    turns={!!placing.keys?.rotation}
                     onTry={(placement) => attempt(placing.id, placement)}
                     onPlace={(change) => place([placing.id], change)}
                   />

@@ -89,7 +89,7 @@ const layout = (p: Project) => JSON.stringify(p.tracks.map((t) => [t.id, t.clips
 
 /// How many clips in both look or sound different.
 function adjustments(a: Project, b: Project) {
-  const looks = (p: Project) => new Map(p.tracks.flatMap((t) => t.clips.map((c) => [c.id, JSON.stringify([c.placement, c.grade, c.level, c.title, c.enter, c.exit])])));
+  const looks = (p: Project) => new Map(p.tracks.flatMap((t) => t.clips.map((c) => [c.id, JSON.stringify([c.placement, c.grade, c.level, c.title, c.enter, c.exit, c.keys])])));
   const after = looks(b);
   return [...looks(a)].filter(([id, look]) => after.has(id) && after.get(id) !== look).length;
 }

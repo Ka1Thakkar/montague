@@ -15,6 +15,7 @@ export function Placer({
   size,
   view,
   placement,
+  turns,
   onTry,
   onPlace,
 }: {
@@ -24,6 +25,8 @@ export function Placer({
   size: { width: number; height: number };
   view: View;
   placement: Placement;
+  /// Turning on past half way round counts, as it changes over time.
+  turns: boolean;
   /// Shows a placement while dragging; null puts it back.
   onTry: (placement: Placement | null) => void;
   onPlace: (change: PlacementChange) => void;
@@ -67,7 +70,8 @@ export function Placer({
         let turned = placement.rotation + angle(e) - angle(down);
         if (e.shiftKey) turned = Math.round(turned / 15) * 15;
         else if (!free && Math.abs(turned - Math.round(turned / 90) * 90) < 2) turned = Math.round(turned / 90) * 90;
-        change = { rotation: ((((turned + 180) % 360) + 360) % 360) - 180 };
+        const half = (a: number) => ((((a + 180) % 360) + 360) % 360) - 180;
+        change = { rotation: turns ? placement.rotation + half(turned - placement.rotation) : half(turned) };
       }
       onTry({ ...placement, ...change });
     };

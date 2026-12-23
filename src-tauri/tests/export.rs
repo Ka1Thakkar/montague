@@ -65,7 +65,7 @@ fn project(path: &Path) -> Project {
     p.apply(op).unwrap();
     for (start, source_in, duration) in [(0.0, 1.0, 1.0), (1.0, 3.0, 0.5), (2.0, 0.5, 0.5)] {
         let clip =
-            Clip { id: ClipId(p.new_id()), media, start: secs(start), source_in: secs(source_in), duration: secs(duration), sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, enter: None, exit: None, speed: Default::default() };
+            Clip { id: ClipId(p.new_id()), media, start: secs(start), source_in: secs(source_in), duration: secs(duration), sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, enter: None, exit: None, speed: Default::default(), keys: Default::default() };
         p.apply(Op::AddClip { track, clip }).unwrap();
     }
     p
@@ -220,7 +220,7 @@ fn an_sd_source_keeps_its_colours_in_the_bt709_export() {
     let Op::AddTrack { track: ref t, .. } = op else { unreachable!() };
     let track = t.id;
     p.apply(op).unwrap();
-    let clip = Clip { id: ClipId(p.new_id()), media, start: Time::ZERO, source_in: Time::ZERO, duration: secs(0.3), sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, enter: None, exit: None, speed: Default::default() };
+    let clip = Clip { id: ClipId(p.new_id()), media, start: Time::ZERO, source_in: Time::ZERO, duration: secs(0.3), sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, enter: None, exit: None, speed: Default::default(), keys: Default::default() };
     p.apply(Op::AddClip { track, clip }).unwrap();
 
     let out = dir().join("orange-export.mp4");
@@ -268,8 +268,8 @@ fn stills_and_layers_export_as_previewed() {
     assert_eq!(s.project().tracks.iter().filter(|t| t.kind == TrackKind::Video).count(), 3);
     let clips: Vec<ClipId> = s.project().tracks.iter().filter_map(|t| t.clips.first()).map(|c| c.id).collect();
     let place = |x: f64| PlacementChange { x: Some(x), scale: Some(0.5), ..Default::default() };
-    s.edit(&Edit::Place { clips: vec![clips[1]], change: place(-0.25), reset: false }).unwrap();
-    s.edit(&Edit::Place { clips: vec![clips[0]], change: place(0.25), reset: false }).unwrap();
+    s.edit(&Edit::Place { clips: vec![clips[1]], change: place(-0.25), reset: false, at: None }).unwrap();
+    s.edit(&Edit::Place { clips: vec![clips[0]], change: place(0.25), reset: false, at: None }).unwrap();
     let mut p = s.project().clone();
     p.apply(Op::SetSettings { settings: Settings { width: 640, height: 240, ..p.settings.clone() } }).unwrap();
     for id in clips {
@@ -404,7 +404,7 @@ fn colour_is_exported_and_a_lut_must_be_there() {
     let lut = dir().join("negative.cube");
     std::fs::write(&lut, "LUT_3D_SIZE 2\n1 1 1\n0 1 1\n1 0 1\n0 0 1\n1 1 0\n0 1 0\n1 0 0\n0 0 0\n").unwrap();
     let change = GradeChange { exposure: Some(1.0), lut: Some(Some(Lut { path: lut.clone(), amount: 1.0 })), ..Default::default() };
-    s.edit(&Edit::Grade { clips: vec![clip], change, reset: false }).unwrap();
+    s.edit(&Edit::Grade { clips: vec![clip], change, reset: false, at: None }).unwrap();
     let out = dir().join("graded.mp4");
     let options = Options { to: Some(0.2), ..Default::default() };
     export(Arc::new(s.project().clone()), &out, &options, &mut |_| true).unwrap();

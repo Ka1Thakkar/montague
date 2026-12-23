@@ -3,6 +3,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { position } from "./playback";
 import { useShared } from "./shared";
 import type { Clip, Edit, Grade, GradeChange, Placement, PlacementChange, Project, Title } from "./project";
 
@@ -99,8 +100,8 @@ export function usePlacing(project: Project | undefined, fail: (e: unknown) => v
     },
     [fail, show, setTried],
   );
-  const place = useCallback((clips: number[], change: PlacementChange, reset = false) => finish({ kind: "place", clips, change, reset }), [finish]);
-  const grade = useCallback((clips: number[], change: GradeChange, reset = false) => finish({ kind: "grade", clips, change, reset }), [finish]);
+  const place = useCallback((clips: number[], change: PlacementChange, reset = false) => finish({ kind: "place", clips, change, reset, at: reset ? undefined : position().time }), [finish]);
+  const grade = useCallback((clips: number[], change: GradeChange, reset = false) => finish({ kind: "grade", clips, change, reset, at: reset ? undefined : position().time }), [finish]);
   // The project changed some other way, such as an undo, mid-drag.
   useEffect(() => setTried(null), [project, setTried]);
   useEffect(() => () => cancelAnimationFrame(due.current), []);

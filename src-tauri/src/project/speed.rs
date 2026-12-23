@@ -106,14 +106,15 @@ impl Clip {
     /// media: its end, when that is backwards.
     pub(super) fn at_speed(&self, speed: Speed, duration: Time) -> Clip {
         let source_in = if speed.reversed() { (self.source_out() - speed.media(duration)).max(Time::ZERO) } else { self.source_in };
-        Clip { speed, duration, source_in, ..self.clone() }
+        let keys = self.keys.at_speed(self.speed.0.unsigned_abs(), speed.0.unsigned_abs());
+        Clip { speed, duration, source_in, keys, ..self.clone() }
     }
 
     /// The clip starting at `to` instead, playing the same from there on.
     pub(super) fn with_start(&self, to: Time) -> Clip {
         let duration = self.end() - to;
         let source_in = if self.speed.reversed() { self.source_in } else { (self.source_out() - self.speed.media(duration)).max(Time::ZERO) };
-        Clip { start: to, duration, source_in, ..self.clone() }
+        Clip { start: to, duration, source_in, keys: self.keys.shifted(self.start - to), ..self.clone() }
     }
 
     /// The clip ending at `to` instead, playing the same until then.

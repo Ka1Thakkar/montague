@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use super::keys::{Keys, Prop};
 use super::model::{Clip, ClipId, EditError, Level, Media, MediaId, Op, Project, Track, TrackId, TrackKind};
 use super::speed::Speed;
 use super::time::Time;
@@ -28,7 +29,7 @@ pub fn append(project: &Project, track: TrackId, media: MediaId) -> Result<Op, E
     let start = project.track(track).ok_or(EditError::UnknownTrack(track))?.end();
     let duration = project.media.get(&media).ok_or(EditError::UnknownMedia(media))?.duration;
     let id = ClipId(project.new_id());
-    Ok(Op::AddClip { track, clip: Clip { id, media, start, source_in: Time::ZERO, duration, sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, enter: None, exit: None, speed: Default::default() } })
+    Ok(Op::AddClip { track, clip: Clip { id, media, start, source_in: Time::ZERO, duration, sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, enter: None, exit: None, speed: Default::default(), keys: Default::default() } })
 }
 
 /// The track new footage or sound goes on: the lowest unlocked video track,
@@ -266,7 +267,8 @@ pub fn freeze(project: &Project, clip: ClipId, at: Time, length: Time) -> Result
         level: Level::default(),
         enter: None,
         exit: None,
-        ..c.clone()
+        keys: Keys::default(),
+        ..c.posed(at)
     };
     let (track, media) = (track.id, c.media);
     let mut ops = open_gap(project, at, length, &|other| other.id == clip || other.media == media);
@@ -384,10 +386,16 @@ pub fn restore(project: &Project, cut: &Cut, from: Time, to: Time) -> Vec<Op> {
         let gain = before.or(after).map_or(0.0, |c| c.level.gain);
         let placement = before.or(after).map(|c| c.placement).unwrap_or_default();
         let grade = before.or(after).map(|c| c.grade.clone()).unwrap_or_default();
+        // The keyframes around it, as that clip has them.
+        let keys = match (back, before.or(after)) {
+            (Some((_, from, _)), Some(c)) => c.keys.shifted(speed.timeline(c.source_in) - speed.timeline(from)),
+            _ => Keys::default(),
+        };
         // It joins the clips either side when it reaches them.
         let join_before = before.filter(|b| back.is_some_and(|(_, from, _)| b.source_out() == from));
         let join_after = after
             .filter(|a| a.sound == sound && a.level.gain == gain && a.placement == placement && a.grade == grade)
+            .filter(|a| back.is_some_and(|(_, from, _)| keys.carries_on(&a.keys, speed.timeline(a.source_in) - speed.timeline(from))))
             .filter(|a| {
                 let slack = if speed.is_normal() { Time::ZERO } else { speed.media(frame) };
                 back.is_some_and(|(_, _, to)| to <= a.source_in && a.source_in - to <= slack)
@@ -420,7 +428,7 @@ pub fn restore(project: &Project, cut: &Cut, from: Time, to: Time) -> Vec<Op> {
                 let level = Level { gain, fade_in: Time::ZERO, fade_out: join_after.map_or(Time::ZERO, |a| a.level.fade_out) };
                 // Before the clip after, it's that clip that must not move.
                 let source_in = join_after.map_or(from, |a| a.source_out() - speed.media(duration));
-                let clip = Clip { id: ClipId(project.new_id()), media, start: at, source_in, duration, sound, level, placement, grade, title: None, enter: join_after.and_then(|a| a.enter), exit, speed };
+                let clip = Clip { id: ClipId(project.new_id()), media, start: at, source_in, duration, sound, level, placement, grade, title: None, enter: join_after.and_then(|a| a.enter), exit, speed, keys };
                 Op::AddClip { track: track.id, clip }
             }
         });
@@ -442,9 +450,10 @@ pub fn detach_sound(project: &Project, clip: ClipId, audio_track: TrackId) -> Re
     }
     // Sound only fades: there is no picture to wipe or push.
     let fade = |t: Option<Transition>| t.map(|t| Transition { kind: if t.kind == TransitionKind::Dip { t.kind } else { TransitionKind::Dissolve }, ..t });
-    let sound = Clip { id: ClipId(project.new_id()), sound: true, enter: fade(c.enter), exit: fade(c.exit), ..c.clone() };
+    let heard = |p: Prop| p == Prop::Gain;
+    let sound = Clip { id: ClipId(project.new_id()), sound: true, enter: fade(c.enter), exit: fade(c.exit), keys: c.keys.only(heard), ..c.clone() };
     Ok(vec![
-        Op::SetClip { track: track.id, clip: Clip { sound: false, ..c.clone() } },
+        Op::SetClip { track: track.id, clip: Clip { sound: false, keys: c.keys.only(|p| !heard(p)), ..c.clone() } },
         Op::AddClip { track: audio_track, clip: sound },
     ])
 }

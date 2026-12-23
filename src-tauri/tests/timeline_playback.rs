@@ -11,7 +11,7 @@ use montague_lib::preview::audio::AudioSource;
 use montague_lib::preview::{Picture, Trying, decode};
 use montague_lib::preview::timeline_audio::TimelineAudio;
 use montague_lib::preview::timeline_video::TimelineVideo;
-use montague_lib::project::{Clip, ClipId, MediaId, Op, Placement, Project, Rate, Settings, Speed, Time, TrackId, TrackKind, Transition, TransitionKind, edit};
+use montague_lib::project::{Clip, ClipId, Ease, Key, Keys, MediaId, Op, Placement, Project, Rate, Settings, Speed, Time, TrackId, TrackKind, Transition, TransitionKind, edit};
 
 const FRAME: f64 = 1.0 / 30.0;
 /// Where the tone starts in the generated clip's audio.
@@ -97,6 +97,7 @@ impl Fixture {
             enter: None,
             exit: None,
             speed: Default::default(),
+            keys: Default::default(),
         };
         self.project.apply(Op::AddClip { track: self.tracks[track], clip }).unwrap();
         id
@@ -644,4 +645,69 @@ fn a_reversed_clip_is_silent_once_back_at_the_start() {
     let rest = read_all(&mut sound);
     let tail = &whole[whole.len() - rest.len()..];
     assert!(rest.iter().zip(tail).all(|(a, b)| (a - b).abs() < 1e-3));
+}
+
+/// Keyframes `at` seconds into the clip, going evenly from one to the next.
+fn keys(prop: &str, values: &[(f64, f64)]) -> Keys {
+    let list: Vec<Key> = values.iter().map(|&(at, value)| Key { at: secs(at), value, ease: Ease::Linear }).collect();
+    serde_json::from_value(serde_json::json!({ prop: list })).unwrap()
+}
+
+#[test]
+fn a_picture_with_keyframes_moves_as_it_plays() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let mut f = fixture(&make_clip(), &[TrackKind::Video, TrackKind::Video]);
+    f.clip(1, 0.0, 0.0, 2.0, false);
+    let top = f.clip(0, 0.0, 1.0, 2.0, false);
+    let clip = f.project.clip(top).unwrap().1.clone();
+    let clip = Clip { keys: keys("opacity", &[(0.5, 0.0), (1.5, 1.0)]), ..clip };
+    f.project.apply(Op::SetClip { track: f.tracks[0], clip }).unwrap();
+    let mut video = TimelineVideo::new(Arc::new(f.project));
+    let mut shown = video.seek(0.0, &|| false).unwrap().unwrap();
+    for index in 0..60 {
+        let t = index as f64 * FRAME;
+        let layers = &shown.picture.layers;
+        let want = (t - 0.5).clamp(0.0, 1.0);
+        // Unseen it isn't drawn, and solid it hides the one below.
+        let count = if want < 1e-9 || want > 1.0 - 1e-9 { 1 } else { 2 };
+        assert_eq!(layers.len(), count, "frame {index}");
+        if count == 2 {
+            assert!((layers[1].placement.opacity - want).abs() < 1e-6, "frame {index}: {}", layers[1].placement.opacity);
+        }
+        match video.next(None).unwrap() {
+            Some(next) => shown = next,
+            None => assert_eq!(index, 59),
+        }
+    }
+}
+
+#[test]
+fn a_volume_with_keyframes_changes_without_steps() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let mut f = fixture(&make_clip(), &[TrackKind::Audio]);
+    let plain = f.clip(0, 0.0, ONSET, 1.5, true);
+    let as_is = read_all(&mut TimelineAudio::new(Arc::new(f.project.clone()), RATE, 1));
+    let clip = f.project.clip(plain).unwrap().1.clone();
+    let clip = Clip { keys: keys("gain", &[(0.5, 0.0), (1.0, -20.0)]), ..clip };
+    f.project.apply(Op::SetClip { track: f.tracks[0], clip }).unwrap();
+    let project = Arc::new(f.project);
+    let changed = read_all(&mut TimelineAudio::new(project.clone(), RATE, 1));
+    assert_eq!(changed.len(), as_is.len());
+    for (i, (a, b)) in as_is.iter().zip(&changed).enumerate() {
+        let t = i as f64 / f64::from(RATE);
+        let want = a * 10f64.powf(-((t - 0.5) / 0.5).clamp(0.0, 1.0)) as f32;
+        assert!((b - want).abs() < 1e-3, "sample {i}: {b}, want {want}");
+    }
+    // The same from wherever it starts.
+    let mut audio = TimelineAudio::new(project, RATE, 1);
+    audio.seek(0.7).unwrap();
+    let from = (0.7 * f64::from(RATE)) as usize;
+    let late = read_all(&mut audio);
+    assert!(late.iter().zip(&changed[from..]).skip(2000).all(|(a, b)| (a - b).abs() < 1e-2));
 }

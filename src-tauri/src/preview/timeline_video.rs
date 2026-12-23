@@ -315,6 +315,7 @@ impl TimelineVideo {
                     .showing_at(t)
                     .into_iter()
                     .map(|(c, passage)| {
+                        let c = &c.posed(t);
                         let clip = match &self.tried {
                             Some((id, Trying::Placement(p))) if *id == c.id => Clip { placement: *p, ..c.clone() },
                             Some((id, Trying::Grade(g))) if *id == c.id => Clip { grade: g.clone(), ..c.clone() },

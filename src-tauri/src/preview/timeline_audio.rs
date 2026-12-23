@@ -9,10 +9,13 @@ use std::sync::Arc;
 use super::audio::{AudioDecoder, AudioSource};
 use super::decode::Error;
 use super::stretch::Stretch;
-use crate::project::{Clip, ClipId, MediaId, Passage, Project, Speed, Time, Track, TrackKind, TransitionKind, time::FLICKS_PER_SECOND};
+use crate::project::{Clip, ClipId, Level, MediaId, Passage, Project, Prop, Speed, Time, Track, TrackKind, TransitionKind, time::FLICKS_PER_SECOND};
 
 /// Frames mixed per read.
 const BLOCK_FRAMES: i64 = 1024;
+
+/// How often a volume with keyframes is worked out, frames.
+const GAIN_FRAMES: i64 = 64;
 
 /// Frames read at a time to play backwards.
 const BACKWARDS_FRAMES: i64 = 48_000;
@@ -210,10 +213,23 @@ impl TimelineAudio {
         let available = (voice.buffer.len() / ch).min(frames);
         let offset = (from - block) as usize * ch;
         let played = mix[offset..offset + available * ch].chunks_exact_mut(ch);
-        let (gain, length) = (clip.level.factor(), clip_end - clip_start);
+        let length = clip_end - clip_start;
+        // The volume, worked out every so often and even in between.
+        let gain_at = |sample: i64| {
+            let at = Time((i128::from(sample) * i128::from(FLICKS_PER_SECOND) / i128::from(self.rate)) as i64);
+            Level { gain: clip.keys.value(Prop::Gain, at).unwrap_or(clip.level.gain), ..clip.level }.factor()
+        };
+        let changes = clip.keys.has(Prop::Gain);
+        let mut gains = (gain_at(from - clip_start), 0.0);
         for (i, frame) in played.enumerate() {
             // How far into its fades the clip is, counting from either end.
             let at = from - clip_start + i as i64;
+            let step = at.rem_euclid(GAIN_FRAMES);
+            if changes && (i == 0 || step == 0) {
+                let start = at - step;
+                gains = (gain_at(start), gain_at(start + GAIN_FRAMES));
+            }
+            let gain = if changes { gains.0 + (gains.1 - gains.0) * step as f64 / GAIN_FRAMES as f64 } else { gains.0 };
             let fade = ramp(at, fade_in).min(ramp(length - at, fade_out));
             let mixed: f64 = mixing.iter().map(|m| m.at(from + i as i64)).product();
             let k = (gain * fade * mixed) as f32;

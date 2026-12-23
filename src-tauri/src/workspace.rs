@@ -497,7 +497,8 @@ pub fn menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         .item(&item("delete", "Delete (⌫)", None)?)
         .item(&item("ripple_delete", "Ripple Delete (⇧⌫)", None)?)
         .item(&item("detach_sound", "Detach Sound", None)?)
-        .item(&item("freeze", "Freeze Frame at Playhead", None)?);
+        .item(&item("freeze", "Freeze Frame at Playhead", None)?)
+        .item(&item("keyframe", "Add or Remove Keyframe (⌥K)", None)?);
     // Elsewhere settings live at the foot of the Edit menu.
     #[cfg(not(target_os = "macos"))]
     let edit = edit.separator().item(&settings);

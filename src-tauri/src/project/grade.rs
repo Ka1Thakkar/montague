@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
+use super::keys::Prop;
+
 /// How a clip's colours are changed. Everything at 0, and no LUT, is as shot.
 /// The LUT comes first, so the rest is judged on the picture it makes.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -103,6 +105,12 @@ fn given<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<Lut>>, D::Erro
 }
 
 impl GradeChange {
+    /// What it changes, the LUT aside.
+    pub(super) fn values(&self) -> Vec<(Prop, f64)> {
+        let all = [self.exposure, self.contrast, self.highlights, self.shadows, self.temperature, self.tint, self.saturation];
+        Prop::COLOUR.into_iter().zip(all).filter_map(|(p, v)| Some((p, v?))).collect()
+    }
+
     pub fn of(&self, g: Grade) -> Grade {
         Grade {
             exposure: self.exposure.unwrap_or(g.exposure),

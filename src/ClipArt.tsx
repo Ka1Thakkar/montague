@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useReducer, useRef } from "react";
 import { onMedia, PEAKS_PER_SECOND, picture, waveform, want, wantNothing } from "./clipMedia";
-import { type Clip, type Media, secs, sourceOut, speedOf } from "./project";
+import { valueAt } from "./keys";
+import { type Clip, FLICKS_PER_SECOND, type Media, secs, sourceOut, speedOf } from "./project";
 
 type Props = {
   clip: Clip;
@@ -62,7 +63,9 @@ export function Waveform(props: Props) {
   const canvas = useCanvas("waveform", props, (g, width, height) => {
     const peaks = waveform(props.media.path);
     if (!peaks?.length) return;
-    const gain = Math.sqrt(10 ** (props.clip.level.gain / 20)) / 255;
+    const loud = (decibels: number) => Math.sqrt(10 ** (decibels / 20)) / 255;
+    const over = props.clip.keys?.gain;
+    const own = loud(props.clip.level.gain);
     g.fillStyle = getComputedStyle(g.canvas).color;
     g.globalAlpha = 0.6;
     for (let x = 0; x < width; x++) {
@@ -76,6 +79,7 @@ export function Waveform(props: Props) {
       } else {
         for (let i = Math.max(0, Math.floor(first)); i < last && i < peaks.length; i++) if (peaks[i] > peak) peak = peaks[i];
       }
+      const gain = over ? loud(valueAt(over, ((props.from + x) / props.pps + props.trimmed) * FLICKS_PER_SECOND)) : own;
       const h = Math.min(1, peak * gain) * height;
       g.fillRect(x, height - h, 1, h);
     }

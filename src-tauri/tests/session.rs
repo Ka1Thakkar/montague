@@ -912,7 +912,7 @@ fn volume_and_fades_stay_at_the_clips_ends_when_it_is_cut() {
     let mut s = Session::default();
     s.import(&[video("a", 10.0)]).unwrap();
     let clip = clip_ids(s.project(), TrackKind::Video)[0];
-    s.edit(&Edit::SetLevel { clips: vec![clip], gain: Some(-6.0), fade_in: Some(1.0), fade_out: Some(2.0) }).unwrap();
+    s.edit(&Edit::SetLevel { clips: vec![clip], gain: Some(-6.0), fade_in: Some(1.0), fade_out: Some(2.0), at: None }).unwrap();
     s.edit(&Edit::Split { at: 4.0, clips: vec![] }).unwrap();
     let levels = |s: &Session| -> Vec<(f64, f64, f64)> {
         track(s.project(), TrackKind::Video, 0)
@@ -924,12 +924,12 @@ fn volume_and_fades_stay_at_the_clips_ends_when_it_is_cut() {
     assert_eq!(levels(&s), [(-6.0, 1.0, 0.0), (-6.0, 0.0, 2.0)]);
     // One field at a time, held to what makes sense.
     let tail = clip_ids(s.project(), TrackKind::Video)[1];
-    s.edit(&Edit::SetLevel { clips: vec![tail], gain: Some(900.0), fade_in: None, fade_out: Some(99.0) }).unwrap();
+    s.edit(&Edit::SetLevel { clips: vec![tail], gain: Some(900.0), fade_in: None, fade_out: Some(99.0), at: None }).unwrap();
     assert_eq!(levels(&s)[1], (24.0, 0.0, 6.0));
     s.undo();
     // Cut out of the middle and brought back, the clip is as it was.
     s.edit(&Edit::Trim { clip: tail, edge: Edge::Start, to: 6.0 }).unwrap();
-    assert!(s.edit(&Edit::SetLevel { clips: vec![tail], gain: Some(f64::NAN), fade_in: None, fade_out: None }).is_err());
+    assert!(s.edit(&Edit::SetLevel { clips: vec![tail], gain: Some(f64::NAN), fade_in: None, fade_out: None, at: None }).is_err());
     s.project().validate().unwrap();
 }
 
@@ -938,7 +938,7 @@ fn restoring_a_cut_keeps_the_volume_and_fades() {
     let mut s = Session::default();
     s.import(&[video("a", 10.0)]).unwrap();
     let clip = clip_ids(s.project(), TrackKind::Video)[0];
-    s.edit(&Edit::SetLevel { clips: vec![clip], gain: Some(-6.0), fade_in: Some(1.0), fade_out: Some(2.0) }).unwrap();
+    s.edit(&Edit::SetLevel { clips: vec![clip], gain: Some(-6.0), fade_in: Some(1.0), fade_out: Some(2.0), at: None }).unwrap();
     let before = track(s.project(), TrackKind::Video, 0).clips[0].clone();
     s.edit(&Edit::Split { at: 4.0, clips: vec![] }).unwrap();
     s.edit(&Edit::Split { at: 6.0, clips: vec![] }).unwrap();
@@ -976,7 +976,7 @@ fn pasting_replaces_what_is_there_and_inserting_makes_room() {
     s.undo();
     // Setting what is already so isn't an undo step.
     let clip = clip_ids(s.project(), TrackKind::Video)[0];
-    s.edit(&Edit::SetLevel { clips: vec![clip], gain: Some(0.0), fade_in: None, fade_out: None }).unwrap();
+    s.edit(&Edit::SetLevel { clips: vec![clip], gain: Some(0.0), fade_in: None, fade_out: None, at: None }).unwrap();
     assert_eq!(s.undo().as_deref(), Some("Paste"));
 }
 
@@ -998,7 +998,7 @@ fn a_locked_track_stays_put_and_refuses_edits() {
         Edit::Delete { clips: vec![song], ripple: true },
         Edit::Move { clips: vec![song], by: 1.0, track: None },
         Edit::Trim { clip: song, edge: Edge::End, to: 5.0 },
-        Edit::SetLevel { clips: vec![song], gain: Some(-3.0), fade_in: None, fade_out: None },
+        Edit::SetLevel { clips: vec![song], gain: Some(-3.0), fade_in: None, fade_out: None, at: None },
         Edit::Split { at: 2.0, clips: vec![song] },
     ];
     for edit in refused {
@@ -1035,7 +1035,7 @@ fn tracks_are_added_renamed_and_removed() {
 #[test]
 fn edits_read_as_the_ui_writes_them() {
     let edit: Edit = serde_json::from_str(r#"{"kind":"setLevel","clips":[7],"gain":-3,"fadeIn":0.5}"#).unwrap();
-    assert_eq!(edit, Edit::SetLevel { clips: vec![ClipId(7)], gain: Some(-3.0), fade_in: Some(0.5), fade_out: None });
+    assert_eq!(edit, Edit::SetLevel { clips: vec![ClipId(7)], gain: Some(-3.0), fade_in: Some(0.5), fade_out: None, at: None });
     // Projects saved before clips had levels and tracks had switches.
     let old = r#"{"id":1,"kind":"audio","name":"A1","clips":[{"id":2,"media":3,"start":0,"sourceIn":0,"duration":5}]}"#;
     let track: montague_lib::project::Track = serde_json::from_str(old).unwrap();
@@ -1053,7 +1053,7 @@ fn placing_a_picture_changes_only_what_is_given() {
     let id = clip_ids(s.project(), TrackKind::Video)[0];
     let song = clip_ids(s.project(), TrackKind::Audio)[0];
     let placement = |s: &Session| s.project().clip(id).unwrap().1.placement;
-    let place = |change| Edit::Place { clips: vec![id, song], change, reset: false };
+    let place = |change| Edit::Place { clips: vec![id, song], change, reset: false, at: None };
     s.edit(&place(PlacementChange { x: Some(0.25), scale: Some(0.5), ..Default::default() })).unwrap();
     s.edit(&place(PlacementChange { opacity: Some(0.5), rotation: Some(270.0), ..Default::default() })).unwrap();
     assert_eq!(placement(&s), Placement { x: 0.25, scale: 0.5, opacity: 0.5, rotation: -90.0, ..Default::default() });
@@ -1075,9 +1075,9 @@ fn placing_a_picture_changes_only_what_is_given() {
     let whole = track(s.project(), TrackKind::Video, 0);
     assert_eq!(whole.clips.len(), 1);
     assert_eq!(whole.clips[0].placement.opacity, 0.5);
-    s.edit(&Edit::Place { clips: vec![id], change: Default::default(), reset: true }).unwrap();
+    s.edit(&Edit::Place { clips: vec![id], change: Default::default(), reset: true, at: None }).unwrap();
     assert_eq!(placement(&s), Placement::default());
-    let only_sound = Edit::Place { clips: vec![song], change: Default::default(), reset: true };
+    let only_sound = Edit::Place { clips: vec![song], change: Default::default(), reset: true, at: None };
     assert!(matches!(s.edit(&only_sound), Err(SessionError::Nothing(_))));
     s.project().validate().unwrap();
 }
@@ -1540,7 +1540,7 @@ fn colours_change_and_come_back() {
     s.import(&[video("a", 4.0)]).unwrap();
     let id = clip_ids(s.project(), TrackKind::Video)[0];
     let grade = |s: &Session| s.project().clip(id).unwrap().1.grade.clone();
-    let edit = |change: GradeChange, reset: bool| Edit::Grade { clips: vec![id], change, reset };
+    let edit = |change: GradeChange, reset: bool| Edit::Grade { clips: vec![id], change, reset, at: None };
     s.edit(&edit(GradeChange { exposure: Some(9.0), contrast: Some(0.2), ..Default::default() }, false)).unwrap();
     let lut = Lut { path: "/luts/Warm.cube".into(), amount: 0.8 };
     s.edit(&edit(GradeChange { lut: Some(Some(lut.clone())), saturation: Some(-0.5), ..Default::default() }, false)).unwrap();

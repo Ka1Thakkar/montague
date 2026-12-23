@@ -1,6 +1,8 @@
 // The project as the backend sends it (see src-tauri/src/project). Times are
 // integer flicks; the UI converts to seconds only for display and input.
 
+import type { Ease, Keys, Prop } from "./keys";
+
 export const FLICKS_PER_SECOND = 705_600_000;
 
 export type Rate = { num: number; den: number };
@@ -35,6 +37,8 @@ export type Clip = {
   /// How it comes on, from the clip before it when they meet, and goes off.
   enter?: Transition;
   exit?: Transition;
+  /// What of it changes as it plays.
+  keys?: Keys;
 };
 /// See transition.rs. `length` is in flicks.
 export type Transition = { kind: "dissolve" | "dip" | "wipe" | "push"; length: number; direction: "left" | "right" | "up" | "down"; color: string };
@@ -173,13 +177,20 @@ export type Edit =
   | { kind: "move"; clips: number[]; by: number; track: number | null }
   /// `from` and `to` are seconds of the media's own time.
   | { kind: "restore"; media: number; from: number; to: number; at: number | null }
-  /// Decibels, and fades in seconds; what is left out stays as it is.
-  | { kind: "setLevel"; clips: number[]; gain?: number; fadeIn?: number; fadeOut?: number }
+  /// Decibels, and fades in seconds; what is left out stays as it is. With
+  /// `at`, here and below, what has keyframes gets one there; with none, it
+  /// stops having any.
+  | { kind: "setLevel"; clips: number[]; gain?: number; fadeIn?: number; fadeOut?: number; at?: number }
   /// What is left out of `change` stays as it is, or with `reset` goes back
   /// to filling the frame.
-  | { kind: "place"; clips: number[]; change: PlacementChange; reset: boolean }
+  | { kind: "place"; clips: number[]; change: PlacementChange; reset: boolean; at?: number }
   /// With `reset`, what is left out goes back to as shot.
-  | { kind: "grade"; clips: number[]; change: GradeChange; reset: boolean }
+  | { kind: "grade"; clips: number[]; change: GradeChange; reset: boolean; at?: number }
+  /// Adds keyframes at `at`, or with `on` false takes them away; left out,
+  /// whichever changes something.
+  | { kind: "key"; clips: number[]; props: Prop[]; at: number; on?: boolean }
+  | { kind: "moveKeys"; clip: number; from: number; to: number }
+  | { kind: "ease"; clips: number[]; at: number; ease: Ease }
   | { kind: "addTitle"; at: number; style: TitleStyle }
   /// What is left out of `change` stays as it is.
   | { kind: "setTitle"; clips: number[]; change: TitleChange }

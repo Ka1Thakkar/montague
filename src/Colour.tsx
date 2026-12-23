@@ -5,6 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Row, Section, Slide } from "./controls";
 import { Icon } from "./Icon";
+import { animated, COLOUR_PROPS } from "./keys";
 import { position } from "./playback";
 import { AS_SHOT, baseName, FLICKS_PER_SECOND, type Clip, type Grade, type GradeChange } from "./project";
 
@@ -43,6 +44,7 @@ export function Colour({
     onTry(clip.id, change && ({ ...(clip.grade ?? AS_SHOT), ...change } as Grade));
   };
   const part = (name: Part) => ({
+    keys: [name],
     home: 0,
     min: -100,
     max: 100,
@@ -55,9 +57,10 @@ export function Colour({
   const look = JSON.stringify(grade);
   const differ = clips.some((c) => JSON.stringify(c.grade ?? AS_SHOT) !== look);
   return (
-    <Section name="Colour" note={note} onReset={clips.some((c) => c.grade) ? () => onGrade(ids, {}, true) : undefined}>
+    <Section name="Colour" note={note} onReset={clips.some((c) => c.grade || animated(c, COLOUR_PROPS)) ? () => onGrade(ids, {}, true) : undefined}>
       <Slide
         label="Exposure"
+        keys={["exposure"]}
         digits={2}
         home={0}
         min={-5}

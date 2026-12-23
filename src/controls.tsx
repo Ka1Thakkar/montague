@@ -3,6 +3,7 @@
 
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { Icon } from "./Icon";
+import type { Keyed, Prop } from "./keys";
 import { useFolded } from "./prefs";
 
 export function Section({ name, note, onReset, children }: { name: string; note?: ReactNode; onReset?: () => void; children: ReactNode }) {
@@ -27,9 +28,30 @@ export function Section({ name, note, onReset, children }: { name: string; note?
   );
 }
 
-export function Row({ label, title, children }: { label: string; title?: string; children: ReactNode }) {
+/// Adds and removes the clips' keyframes at the playhead; null when it isn't
+/// over them.
+export const Keying = createContext<{ state: (props: readonly Prop[]) => Keyed; toggle: ((props: Prop[], on: boolean) => void) | null }>({ state: () => "none", toggle: null });
+
+/// Whether something changes over time, and has a keyframe at the playhead.
+function KeyDot({ label, props }: { label: string; props: Prop[] }) {
+  const { state, toggle } = useContext(Keying);
+  const now = state(props);
+  return (
+    <button
+      className={`insp-key ${now}`}
+      aria-pressed={now === "here"}
+      aria-label={`${label} keyframe`}
+      disabled={!toggle}
+      title={!toggle ? "Put the playhead over the clip to add keyframes" : now === "here" ? "Remove the keyframe here" : now === "some" ? "Add a keyframe here" : "Change it over time: adds a keyframe here"}
+      onClick={() => toggle?.(props, now !== "here")}
+    />
+  );
+}
+
+export function Row({ label, title, keys, children }: { label: string; title?: string; keys?: Prop[]; children: ReactNode }) {
   return (
     <div className="insp-row" title={title}>
+      {keys && <KeyDot label={label} props={keys} />}
       <span>{label}</span>
       {children}
     </div>
@@ -258,6 +280,7 @@ export function Slide({
   from = (v) => v,
   to = (v) => v,
   ends,
+  keys,
   ...shape
 }: {
   label: string;
@@ -266,6 +289,7 @@ export function Slide({
   to?: (v: number) => number;
   /// The colour tokens it goes from and to, for one about colour.
   ends?: [string, string];
+  keys?: Prop[];
 } & Shape) {
   const draft = useDraft(shape);
   const several = useContext(Several);
@@ -296,6 +320,7 @@ export function Slide({
   const changed = Math.abs(draft.now - shape.home) > 10 ** -(shape.digits ?? 0) / 2;
   return (
     <div className="insp-row">
+      {keys && <KeyDot label={label} props={keys} />}
       <span>{label}</span>
       <input
         type="range"

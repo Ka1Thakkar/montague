@@ -43,6 +43,7 @@ const PATHS = {
     </>
   ),
   freeze: <path d="M8 2v12M2.8 5l10.4 6M13.2 5 2.8 11" />,
+  keyframe: <path d="M8 2.5 13.5 8 8 13.5 2.5 8z" />,
   picture: (
     <>
       <rect x="2" y="3" width="12" height="10" rx="1" />

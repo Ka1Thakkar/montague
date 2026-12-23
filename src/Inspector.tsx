@@ -2,11 +2,13 @@
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Colour } from "./Colour";
-import { Amount, Check, Choices, Row, Section, Several, Slide } from "./controls";
+import { Amount, Check, Choices, Keying, Row, Section, Several, Slide } from "./controls";
 import { Icon } from "./Icon";
+import { animated, easeAt, EASES, into, keyed, keyTimes, PICTURE_PROPS, posed, slack, type Ease, type Prop } from "./keys";
 import { Thumb } from "./MediaBin";
 import { FILLING, fillScale, LARGEST, samePlacement, shapeOf, SMALLEST, type Tried } from "./placement";
-import { clipName, formatTime, fps as rateFps, secs, speedOf, type Clip, type Edit, type Grade, type GradeChange, type Placement, type PlacementChange, type Project, type Track, type Transition } from "./project";
+import { position, usePlayback } from "./playback";
+import { clipName, FLICKS_PER_SECOND, formatTime, fps as rateFps, secs, speedOf, type Clip, type Edit, type Grade, type GradeChange, type Placement, type PlacementChange, type Project, type Track, type Transition } from "./project";
 import { useFolded } from "./prefs";
 import { TitleLook } from "./TitleLook";
 import { transitionAt } from "./transitions";
@@ -49,6 +51,7 @@ type Props = {
   onTryGrade: (clip: number, grade: Grade | null) => void;
   onGrade: (clips: number[], change: GradeChange, reset?: boolean) => void;
   onEdit: (edit: Edit) => void;
+  onSeek: (time: number) => void;
   /// The transition last pressed on the timeline, to bring into view.
   asked: { clip: number; edge: ClipEdge } | null;
   onProject: () => void;
@@ -56,7 +59,7 @@ type Props = {
 
 /// With several clips selected each part starts from the first it's about,
 /// and changes only what is touched, on all of them.
-export function Inspector({ head, project, selection, away, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, asked, onProject }: Props) {
+export function Inspector({ head, project, selection, away, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, onSeek, asked, onProject }: Props) {
   const all = (project?.tracks ?? []).flatMap((track) => track.clips.filter((c) => selection.has(c.id)).map((clip) => ({ clip, track })));
   const picked = all.filter(({ track }) => !track.locked);
   // Once a control has been used with the pointer, the keys go back to the
@@ -79,7 +82,7 @@ export function Inspector({ head, project, selection, away, tried, onTry, onPlac
         {!project ? null : away ? (
           <p className="insp-empty">This is the timeline as the agent would leave it. Switch it to Current to change your clips.</p>
         ) : picked.length ? (
-          <Clips key={picked.map(({ clip }) => clip.id).join()} {...{ project, picked, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, asked }} />
+          <Clips key={picked.map(({ clip }) => clip.id).join()} {...{ project, picked, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, onSeek, asked }} />
         ) : all.length ? (
           <p className="insp-empty">{all.length > 1 ? "These clips are on locked tracks." : `${all[0].track.name} is locked. Unlock it to change this clip.`}</p>
         ) : (
@@ -118,10 +121,19 @@ function About({ project, onProject }: { project: Project; onProject: () => void
 
 type Picked = { clip: Clip; track: Track }[];
 
-function Clips({ project, picked, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, asked }: Pick<Props, "tried" | "onTry" | "onPlace" | "onTryGrade" | "onGrade" | "onEdit" | "asked"> & { project: Project; picked: Picked }) {
+function Clips({ project, picked: kept, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, onSeek, asked }: Pick<Props, "tried" | "onTry" | "onPlace" | "onTryGrade" | "onGrade" | "onEdit" | "onSeek" | "asked"> & { project: Project; picked: Picked }) {
   const fps = rateFps(project.settings.rate);
+  // Those that change over time show how they are at the playhead.
+  const moves = kept.some(({ clip }) => clip.keys);
+  const time = usePlayback((p) => (moves ? p.time : 0));
+  const picked = kept.map(({ clip, track }) => ({ clip: posed(clip, time, fps), track }));
   const clips = picked.map(({ clip }) => clip);
   const [first] = clips;
+  const over = usePlayback((p) => p.time * FLICKS_PER_SECOND >= first.start - 1 && p.time * FLICKS_PER_SECOND < first.start + first.duration - 1);
+  const keying = {
+    state: (props: readonly Prop[]) => keyed(first, props, into(first, time, fps), fps),
+    toggle: over ? (props: Prop[], on: boolean) => onEdit({ kind: "key", clips: ids(clips), props, at: position().time, on }) : null,
+  };
   const media = project.media[String(first.media)];
   const titles = clips.filter((c) => c.title);
   const pictures = picked.filter(({ track }) => track.kind === "video").map(({ clip }) => clip);
@@ -131,6 +143,7 @@ function Clips({ project, picked, tried, onTry, onPlace, onTryGrade, onGrade, on
   const start = Math.min(...clips.map((c) => c.start));
   const end = Math.max(...clips.map((c) => c.start + c.duration));
   return (
+    <Keying.Provider value={keying}>
     <Several.Provider value={clips.length > 1}>
       <div className="insp-who">
         {media ? (
@@ -147,6 +160,7 @@ function Clips({ project, picked, tried, onTry, onPlace, onTryGrade, onGrade, on
           </span>
         </div>
       </div>
+      {first.keys && <Keyframes {...{ clip: first, clips, time, fps, over, onEdit, onSeek }} />}
       {titles.length > 0 && (
         <Section name="Title" note={of(titles, clips)}>
           <TitleLook title={titles[0].title!} count={titles.length} onChange={(change) => onEdit({ kind: "setTitle", clips: ids(titles), change })} />
@@ -158,6 +172,40 @@ function Clips({ project, picked, tried, onTry, onPlace, onTryGrade, onGrade, on
       {heard.length > 0 && <Sound clips={heard} onEdit={onEdit} />}
       <Transitions {...{ picked, onEdit, asked }} />
     </Several.Provider>
+    </Keying.Provider>
+  );
+}
+
+/// Goes from one of the clip's keyframes to the next, and says how it does.
+function Keyframes({ clip, clips, time, fps, over, onEdit, onSeek }: { clip: Clip; clips: Clip[]; time: number; fps: number; over: boolean } & Pick<Props, "onEdit" | "onSeek">) {
+  const times = keyTimes(clip);
+  const now = into(clip, time, fps);
+  const near = slack(fps);
+  const here = over ? times.findIndex((t) => Math.abs(t - now) < near) : -1;
+  const outside = time * FLICKS_PER_SECOND - clip.start;
+  const before = times.filter((t) => t < outside - near).pop();
+  const after = times.find((t) => t > outside + near);
+  const go = (to: number | undefined) => to !== undefined && onSeek(secs(clip.start + to));
+  const ease = over ? easeAt(clip, into(clip, time, fps), fps) : null;
+  return (
+    <div className="insp-keys">
+      <button className="ghost icon" disabled={before === undefined} onClick={() => go(before)} aria-label="Previous keyframe" title="Previous keyframe (⌥←)">
+        <Icon name="back" />
+      </button>
+      <button className="ghost icon" disabled={after === undefined} onClick={() => go(after)} aria-label="Next keyframe" title="Next keyframe (⌥→)">
+        <Icon name="forward" />
+      </button>
+      <span>{here >= 0 ? `Keyframe ${here + 1} of ${times.length}` : `${times.length} ${times.length === 1 ? "keyframe" : "keyframes"}`}</span>
+      {ease && here < times.length - 1 && (
+        <select aria-label="How it goes on to the next keyframe" title="How it goes on to the next keyframe" value={ease} onChange={(e) => onEdit({ kind: "ease", clips: ids(clips), at: position().time, ease: e.currentTarget.value as Ease })}>
+          {EASES.map(([ease, name]) => (
+            <option key={ease} value={ease}>
+              {name}
+            </option>
+          ))}
+        </select>
+      )}
+    </div>
   );
 }
 
@@ -181,16 +229,19 @@ function Picture({ project, clips, note, tried, onTry, onPlace }: { project: Pro
     onTry: (v: number | null) => attempt(v === null ? null : change(v)),
     onSet: (v: number) => set(change(v)),
   });
+  // Over time, it can go all the way round, and again.
+  const most = clip.keys?.rotation ? 720 : 180;
   const far = { x: frame.width * 4, y: frame.height * 4 };
   return (
-    <Section name="Picture" note={note} onReset={clips.every((c) => samePlacement(c.placement, FILLING)) ? undefined : () => onPlace(ids(clips), {}, true)}>
-      <Row label="Position">
+    <Section name="Picture" note={note} onReset={clips.every((c) => samePlacement(c.placement, FILLING) && !animated(c, PICTURE_PROPS)) ? undefined : () => onPlace(ids(clips), {}, true)}>
+      <Row label="Position" keys={["x", "y"]}>
         <Amount label="X" prefix="X" home={0} min={-far.x} max={far.x} step={1} {...part((p) => p.x * frame.width, (v) => ({ x: v / frame.width }))} />
         <Amount label="Y" prefix="Y" home={0} min={-far.y} max={far.y} step={1} {...part((p) => p.y * frame.height, (v) => ({ y: v / frame.height }))} />
       </Row>
       {/* Even steps are even ratios, so small sizes get as much room. */}
       <Slide
         label="Size"
+        keys={["scale"]}
         unit="%"
         digits={1}
         home={100}
@@ -201,9 +252,9 @@ function Picture({ project, clips, note, tried, onTry, onPlace }: { project: Pro
         to={Math.log10}
         {...part((p) => p.scale * 100, (v) => ({ scale: v / 100 }))}
       />
-      <Slide label="Turn" unit="°" digits={1} home={0} min={-180} max={180} step={0.5} {...part((p) => p.rotation, (rotation) => ({ rotation }))} />
-      <Slide label="Opacity" unit="%" home={100} min={0} max={100} step={0.5} {...part((p) => p.opacity * 100, (v) => ({ opacity: v / 100 }))} />
-      <Row label="Crop">
+      <Slide label="Turn" keys={["rotation"]} unit="°" digits={1} home={0} min={-most} max={most} step={0.5} {...part((p) => p.rotation, (rotation) => ({ rotation }))} />
+      <Slide label="Opacity" keys={["opacity"]} unit="%" home={100} min={0} max={100} step={0.5} {...part((p) => p.opacity * 100, (v) => ({ opacity: v / 100 }))} />
+      <Row label="Crop" keys={["cropLeft", "cropTop", "cropRight", "cropBottom"]}>
         <div className="insp-four">
           {SIDES.map(([side, name]) => (
             <Amount
@@ -262,12 +313,12 @@ function Speed({ clips, onEdit }: { clips: Clip[]; onEdit: (edit: Edit) => void 
 
 function Sound({ clips, onEdit }: { clips: Clip[]; onEdit: (edit: Edit) => void }) {
   const { level, duration } = clips[0];
-  const set = (change: { gain?: number; fadeIn?: number; fadeOut?: number }) => onEdit({ kind: "setLevel", clips: ids(clips), ...change });
+  const set = (change: { gain?: number; fadeIn?: number; fadeOut?: number }) => onEdit({ kind: "setLevel", clips: ids(clips), at: position().time, ...change });
   const longest = Math.max(0.1, secs(duration));
-  const changed = clips.some((c) => c.level.gain || c.level.fadeIn || c.level.fadeOut);
+  const changed = clips.some((c) => c.level.gain || c.keys?.gain || c.level.fadeIn || c.level.fadeOut);
   return (
-    <Section name="Sound" onReset={changed ? () => set({ gain: 0, fadeIn: 0, fadeOut: 0 }) : undefined}>
-      <Slide label="Volume" digits={1} home={0} min={SILENT} max={LOUDEST} step={0.1} say={decibels} value={level.gain} onSet={(gain) => set({ gain })} />
+    <Section name="Sound" onReset={changed ? () => onEdit({ kind: "setLevel", clips: ids(clips), gain: 0, fadeIn: 0, fadeOut: 0 }) : undefined}>
+      <Slide label="Volume" keys={["gain"]} digits={1} home={0} min={SILENT} max={LOUDEST} step={0.1} say={decibels} value={level.gain} onSet={(gain) => set({ gain })} />
       <Slide label="Fade in" unit=" s" digits={2} home={0} min={0} max={longest} step={0.02} value={secs(level.fadeIn)} onSet={(fadeIn) => set({ fadeIn })} />
       <Slide label="Fade out" unit=" s" digits={2} home={0} min={0} max={longest} step={0.02} value={secs(level.fadeOut)} onSet={(fadeOut) => set({ fadeOut })} />
     </Section>

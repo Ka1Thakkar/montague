@@ -138,7 +138,7 @@ fn titles_are_redrawn_only_when_they_change() {
     let mut video = TimelineVideo::new(Arc::new(session.project().clone()));
     assert_eq!(video.seek(0.0, &|| false).unwrap().unwrap().decoded, 1);
     assert_eq!(video.seek(0.2, &|| false).unwrap().unwrap().decoded, 0, "kept");
-    session.edit(&Edit::Place { clips: vec![clip], change: PlacementChange { x: Some(0.2), ..Default::default() }, reset: false }).unwrap();
+    session.edit(&Edit::Place { clips: vec![clip], change: PlacementChange { x: Some(0.2), ..Default::default() }, reset: false, at: None }).unwrap();
     let mut video = TimelineVideo::reusing(Arc::new(session.project().clone()), Some(video), None);
     assert_eq!(video.seek(0.2, &|| false).unwrap().unwrap().decoded, 0, "moving it doesn't redraw it");
     session.edit(&Edit::SetTitle { clips: vec![clip], change: Box::new(TitleChange { text: Some("New".into()), ..Default::default() }) }).unwrap();
@@ -197,7 +197,7 @@ fn pictures_of_every_style() {
         let mut session = with_title(style, change);
         let clip = only_title(&session).id;
         if name == "outline" {
-            session.edit(&Edit::Place { clips: vec![clip], change: PlacementChange { rotation: Some(-8.0), scale: Some(1.4), ..Default::default() }, reset: false }).unwrap();
+            session.edit(&Edit::Place { clips: vec![clip], change: PlacementChange { rotation: Some(-8.0), scale: Some(1.4), ..Default::default() }, reset: false, at: None }).unwrap();
         }
         let mut image = composed(session.project(), 0.1);
         // Grey rather than black, to see shadows and backgrounds.

@@ -3301,6 +3301,37 @@ button[hidden] {
   opacity: 0.45;
 }
 
+/* A clip's keyframes, along its foot. */
+.tl-key {
+  position: absolute;
+  bottom: 0;
+  z-index: 2;
+  width: 12px;
+  height: 13px;
+  margin-left: -6px;
+  cursor: ew-resize;
+}
+
+.tl-key::before {
+  content: "";
+  position: absolute;
+  inset: 3px 2.5px;
+  border: 1px solid var(--sunken);
+  border-radius: 1px;
+  background: var(--text);
+  transform: rotate(45deg);
+  transition: transform 120ms ease-out;
+}
+
+.tl-key:hover::before {
+  background: var(--accent);
+  transform: rotate(45deg) scale(1.2);
+}
+
+.tl-row.locked .tl-key {
+  pointer-events: none;
+}
+
 /* A clip's volume, when changed, and its fades as the wedge they take off. */
 .tl-clip-gain {
   position: absolute;
@@ -3931,6 +3962,7 @@ button:active:not(:disabled) {
 }
 
 .insp-row {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -3938,8 +3970,75 @@ button:active:not(:disabled) {
   color: var(--text-dim);
 }
 
-.insp-row > span:first-child {
+.insp-row > span:first-of-type {
   flex: 0 0 68px;
+}
+
+/* Beside what it's for: hollow until that changes over time, and filled when
+   there is a keyframe at the playhead. */
+.insp-key {
+  position: absolute;
+  top: 0;
+  left: -20px;
+  width: 20px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  background: none;
+}
+
+.insp-key::before {
+  content: "";
+  display: block;
+  width: 7px;
+  height: 7px;
+  margin: auto;
+  border: 1px solid var(--text-faint);
+  border-radius: 1px;
+  transform: rotate(45deg);
+  transition: transform 120ms ease-out;
+}
+
+.insp-key:not(:disabled):hover::before {
+  border-color: var(--accent);
+  transform: rotate(45deg) scale(1.25);
+}
+
+.insp-key.some::before {
+  border-color: var(--accent);
+}
+
+.insp-key.here::before {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.insp-key:disabled::before {
+  opacity: 0.5;
+}
+
+.insp-keys {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 34px;
+  padding: 0 12px 0 6px;
+  border-top: 1px solid var(--ground);
+  color: var(--text-dim);
+}
+
+.insp-keys > span {
+  flex: 1;
+  min-width: 0;
+  margin-left: 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.insp-keys select {
+  max-width: 50%;
+  height: 24px;
 }
 
 .insp-row > input[type="range"] {
@@ -4024,10 +4123,10 @@ div.insp-value {
 
 @container (max-width: 260px) {
   .insp-rows {
-    padding-left: 12px;
+    padding-left: 20px;
   }
 
-  .insp-row > span:first-child {
+  .insp-row > span:first-of-type {
     flex-basis: 56px;
   }
 }

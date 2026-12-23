@@ -35,9 +35,9 @@ use crate::index::transcript::{Status as TranscriptStatus, Transcripts};
 use crate::project::changeset::{Intent, Mark};
 use crate::project::edit::Edge;
 use crate::project::grade::GradeChange;
-use crate::project::session::{CropChange, Edit, NewTransition, PlacementChange, Session};
+use crate::project::session::{Animation, CropChange, Edit, NewKey, NewTransition, PlacementChange, Session};
 use crate::project::{
-    Align, ClipId, CueClass, CueEntry, CueKey, CueKind, CueRef, Direction, MediaId, Passage, Placement, Project, TitleChange, TitleStyle, TrackId, TrackKind, TransitionKind,
+    Align, ClipId, CueClass, CueEntry, CueKey, CueKind, CueRef, Direction, Ease, MediaId, Passage, Placement, Project, Prop, TitleChange, TitleStyle, TrackId, TrackKind, TransitionKind,
 };
 
 /// What a call to [`Desk::with_session`] changed, so the app can tell the UI.
@@ -511,6 +511,39 @@ pub struct SetColour {
     label: Option<String>,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Animate {
+    clips: Vec<u64>,
+    /// Each thing to change, with all of its keyframes: these replace any it
+    /// has now.
+    animations: Vec<AnimationParam>,
+    label: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AnimationParam {
+    /// In the units set_picture, set_colour and set_volume take: x, y, scale,
+    /// rotation (which can go past a full turn), opacity, the crop's sides
+    /// from 0 to 1, the colours, and gain in decibels.
+    property: Prop,
+    /// Two or more to change it from one to the next. None at all stops it
+    /// changing.
+    keyframes: Vec<KeyframeParam>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct KeyframeParam {
+    /// Seconds from the clip's start, not the timeline's.
+    at: f64,
+    value: f64,
+    /// How it goes from this one to the next: smooth sets off and arrives
+    /// gently, and suits most things.
+    #[serde(default)]
+    ease: Ease,
+}
+
 /// How much to cut off each side, as a part of the picture's own width or
 /// height from 0 to 1. What is left stays where it was, and sides not given
 /// stay as they are.
@@ -949,6 +982,10 @@ fn describe(project: &Project) -> serde_json::Value {
                 "fadeOut": secs(c.level.fade_out),
                 "picture": (t.kind == TrackKind::Video && c.placement != Placement::default()).then_some(c.placement),
                 "colour": (t.kind == TrackKind::Video && !c.grade.is_neutral()).then_some(&c.grade),
+                "keyframes": (!c.keys.is_empty()).then(|| c.keys.iter().map(|(prop, keys)| json!({
+                    "property": prop,
+                    "keyframes": keys.iter().map(|k| json!({ "at": secs(k.at), "value": k.value, "ease": k.ease })).collect::<Vec<_>>(),
+                })).collect::<Vec<_>>()),
                 "transitionIn": t.entering(i).as_ref().map(transition),
                 "transitionOut": t.leaving(i).as_ref().map(transition),
             })).collect::<Vec<_>>(),
@@ -1652,7 +1689,7 @@ impl Tools {
     #[tool(description = "Propose changing how loud clips are: their volume in decibels, and fades at their ends, such as music brought down under speech or faded out at the end.")]
     fn set_volume(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<SetVolume>) -> Result<CallToolResult, ErrorData> {
         let clips = p.clips.into_iter().map(ClipId).collect();
-        self.propose_edit(&context, p.label, "Change volume", Edit::SetLevel { clips, gain: p.volume, fade_in: p.fade_in, fade_out: p.fade_out })
+        self.propose_edit(&context, p.label, "Change volume", Edit::SetLevel { clips, gain: p.volume, fade_in: p.fade_in, fade_out: p.fade_out, at: None })
     }
 
     #[tool(description = "Propose changing where and how clips' pictures are drawn: position, size, turn, opacity and crop. For picture in picture, punch-ins, split screens and see-through overlays. Clips on tracks listed first in get_timeline are drawn over those on later ones. Check the result with get_frames.")]
@@ -1660,7 +1697,15 @@ impl Tools {
         let clips = p.clips.into_iter().map(ClipId).collect();
         let crop = CropChange { left: p.crop.left, top: p.crop.top, right: p.crop.right, bottom: p.crop.bottom };
         let change = PlacementChange { x: p.x, y: p.y, scale: p.scale, rotation: p.rotation, opacity: p.opacity, crop };
-        self.propose_edit(&context, p.label, "Change the picture", Edit::Place { clips, change, reset: p.reset })
+        self.propose_edit(&context, p.label, "Change the picture", Edit::Place { clips, change, reset: p.reset, at: None })
+    }
+
+    #[tool(description = "Propose making something about clips change as they play, with keyframes: a slow push in (scale 1 to 1.15), a pan, a title that slides in, a picture that fades, music that dips under speech. It holds its first value before the first keyframe and its last after the last. set_picture, set_colour and set_volume take a property's keyframes off when they set it. Check it with get_frames at a few times.")]
+    fn animate(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<Animate>) -> Result<CallToolResult, ErrorData> {
+        let clips = p.clips.into_iter().map(ClipId).collect();
+        let key = |k: KeyframeParam| NewKey { at: k.at, value: k.value, ease: k.ease };
+        let changes = p.animations.into_iter().map(|a| Animation { prop: a.property, keys: a.keyframes.into_iter().map(key).collect() }).collect();
+        self.propose_edit(&context, p.label, "Animate", Edit::Animate { clips, changes })
     }
 
     #[tool(description = "Propose changing clips' colours: exposure, contrast, bright and dark parts, warmth, tint and saturation. For shots that are too dark, too blue, or don't match the ones beside them. Look at them with get_frames before and after.")]
@@ -1677,7 +1722,7 @@ impl Tools {
             saturation: or(p.saturation),
             lut: None,
         };
-        self.propose_edit(&context, p.label, "Change the colour", Edit::Grade { clips, change, reset: false })
+        self.propose_edit(&context, p.label, "Change the colour", Edit::Grade { clips, change, reset: false, at: None })
     }
 
     #[tool(description = "Propose laying a video or still image from the project over what is on the timeline at a time, on a track above it, moving nothing. It fills the frame at first: get_timeline shows the new clip, and set_picture makes it smaller or moves it. A video's sound plays too; set_volume turns it down.")]

@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use super::changeset::{Changeset, Intent, Proposal, intent_ops};
 use super::edit;
 use super::grade::{Grade, GradeChange};
+use super::keys::{Ease, Key, Prop};
 use super::model::{Clip, ClipId, Crop, EditError, History, Level, Media, MediaId, Placement, Op, Project, ScriptDoc, ScriptId, Settings, Track, TrackId, TrackKind, Transaction};
 use super::store::{self, StoreError};
 use super::speed::Speed;
@@ -89,6 +90,10 @@ pub enum Edit {
         fade_in: Option<f64>,
         #[serde(default)]
         fade_out: Option<f64>,
+        /// Where the playhead is: what has keyframes gets one there. With
+        /// none, what is changed stops having any.
+        #[serde(default)]
+        at: Option<f64>,
     },
     /// Changes where and how clips' pictures are drawn. What is left out
     /// stays as it is; with `reset`, it goes back to filling the frame.
@@ -98,6 +103,9 @@ pub enum Edit {
         change: PlacementChange,
         #[serde(default)]
         reset: bool,
+        /// As for `SetLevel`.
+        #[serde(default)]
+        at: Option<f64>,
     },
     /// Changes clips' colours. What is left out stays as it is; with `reset`,
     /// it goes back to as shot.
@@ -107,7 +115,30 @@ pub enum Edit {
         change: GradeChange,
         #[serde(default)]
         reset: bool,
+        /// As for `SetLevel`.
+        #[serde(default)]
+        at: Option<f64>,
     },
+    /// Gives clips keyframes at `at` for `props`, as they are then; or with
+    /// `on` false, takes them away. Left out, it does whichever changes
+    /// something.
+    Key {
+        clips: Vec<ClipId>,
+        props: Vec<Prop>,
+        at: f64,
+        #[serde(default)]
+        on: Option<bool>,
+    },
+    /// Takes all keyframes for `props` off clips: they stay as they are at
+    /// `at`.
+    Unkey { clips: Vec<ClipId>, props: Vec<Prop>, at: f64 },
+    /// Moves a clip's keyframes at one time to another.
+    MoveKeys { clip: ClipId, from: f64, to: f64 },
+    /// Sets how clips go on from their keyframes at `at`.
+    Ease { clips: Vec<ClipId>, at: f64, ease: Ease },
+    /// Replaces all of clips' keyframes for some things; with none given for
+    /// one, it goes back to its own value.
+    Animate { clips: Vec<ClipId>, changes: Vec<Animation> },
     /// Lays `media` over what is on the timeline at `at`: on the lowest
     /// video track above everything there with room for it, or a new one. It
     /// starts `from` seconds in and runs `length` seconds, or to its end.
@@ -228,6 +259,23 @@ fn yes() -> bool {
     true
 }
 
+/// One thing's keyframes, as asked for.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Animation {
+    pub prop: Prop,
+    pub keys: Vec<NewKey>,
+}
+
+/// A keyframe as asked for: `at` in seconds from its clip's start, so it
+/// goes wherever the clip does.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NewKey {
+    pub at: f64,
+    pub value: f64,
+    #[serde(default)]
+    pub ease: Ease,
+}
+
 /// Changes to a [`Placement`], in its units.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -251,6 +299,12 @@ pub struct CropChange {
 }
 
 impl PlacementChange {
+    fn values(&self) -> Vec<(Prop, f64)> {
+        let CropChange { left, top, right, bottom } = self.crop;
+        let all = [self.x, self.y, self.scale, self.rotation, self.opacity, left, top, right, bottom];
+        Prop::PICTURE.into_iter().zip(all).filter_map(|(p, v)| Some((p, v?))).collect()
+    }
+
     fn of(&self, p: Placement) -> Placement {
         Placement {
             x: self.x.unwrap_or(p.x),
@@ -963,9 +1017,14 @@ pub(super) fn edit_ops(project: &Project, edit: &Edit) -> Result<(&'static str, 
         Edit::Trim { clip, edge, to } => ("Trim", trim(project, *clip, *edge, *to)?),
         Edit::Move { clips, by, track } => ("Move", move_clips(project, clips, *by, *track)?),
         Edit::Restore { media, from, to, at } => ("Restore Cut", restore(project, *media, *from, *to, *at)?),
-        Edit::SetLevel { clips, gain, fade_in, fade_out } => ("Volume", set_level(project, clips, *gain, *fade_in, *fade_out)?),
-        Edit::Place { clips, change, reset } => ("Change Picture", place(project, clips, change, *reset)?),
-        Edit::Grade { clips, change, reset } => ("Change Colour", grade(project, clips, change, *reset)?),
+        Edit::SetLevel { clips, gain, fade_in, fade_out, at } => ("Volume", set_level(project, clips, *gain, *fade_in, *fade_out, *at)?),
+        Edit::Place { clips, change, reset, at } => ("Change Picture", place(project, clips, change, *reset, *at)?),
+        Edit::Grade { clips, change, reset, at } => ("Change Colour", grade(project, clips, change, *reset, *at)?),
+        Edit::Key { clips, props, at, on } => key(project, clips, props, *at, *on)?,
+        Edit::Unkey { clips, props, at } => ("Remove Keyframes", with_keys(project, clips, props, *at, |c, props, at, near| c.unkeyed(props, at, near, true))?),
+        Edit::MoveKeys { clip, from, to } => ("Move Keyframe", move_keys(project, *clip, *from, *to)?),
+        Edit::Ease { clips, at, ease } => ("Keyframe Easing", with_keys(project, clips, &[], *at, |c, _, at, near| Clip { keys: c.keys.eased(at, *ease, near), ..c.clone() })?),
+        Edit::Animate { clips, changes } => ("Animate", animate(project, clips, changes)?),
         Edit::Overlay { media, at, from, length } => ("Add on Top", overlay(project, *media, *at, *from, *length)?),
         Edit::PlaceMedia { media, at, track, insert } => ("Add Clip", place_media(project, *media, *at, *track, *insert)?),
         Edit::RemoveMedia { media } => ("Remove Media", remove_media(project, media)?),
@@ -1007,8 +1066,8 @@ fn set_format(project: &Project, width: u32, height: u32, rate: Rate) -> Result<
     Ok(if settings == project.settings { Vec::new() } else { vec![Op::SetSettings { settings }] })
 }
 
-fn set_level(project: &Project, clips: &[ClipId], gain: Option<f64>, fade_in: Option<f64>, fade_out: Option<f64>) -> Result<Vec<Op>, SessionError> {
-    if [gain, fade_in, fade_out].iter().flatten().any(|v| !v.is_finite()) {
+fn set_level(project: &Project, clips: &[ClipId], gain: Option<f64>, fade_in: Option<f64>, fade_out: Option<f64>, at: Option<f64>) -> Result<Vec<Op>, SessionError> {
+    if [gain, fade_in, fade_out, at].iter().flatten().any(|v| !v.is_finite()) {
         return Err(SessionError::Nothing("volume and fades must be numbers"));
     }
     let mut ops: Vec<Op> = Vec::new();
@@ -1022,14 +1081,17 @@ fn set_level(project: &Project, clips: &[ClipId], gain: Option<f64>, fade_in: Op
             continue;
         }
         let fade = |secs: Option<f64>, now: Time| secs.map_or(now, |s| Time::from_secs_f64(s.max(0.0)).min(c.duration));
+        let values: Vec<_> = gain.map(|g| (Prop::Gain, Prop::Gain.fit(g))).into_iter().collect();
+        let new = c.with_values(&values, at.map(|t| into(project, c, t)), near(project));
         let level = Level {
-            gain: gain.map_or(c.level.gain, |g| g.clamp(Level::SILENT, Level::LOUDEST)),
+            gain: new.level.gain,
             fade_in: fade(fade_in, c.level.fade_in),
             fade_out: fade(fade_out, c.level.fade_out),
         };
         heard = true;
-        if level != c.level {
-            ops.push(Op::SetClip { track: track.id, clip: Clip { level, ..c.clone() } });
+        let new = Clip { level, ..new };
+        if new != *c {
+            ops.push(Op::SetClip { track: track.id, clip: new });
         }
     }
     if !heard {
@@ -1038,7 +1100,8 @@ fn set_level(project: &Project, clips: &[ClipId], gain: Option<f64>, fade_in: Op
     Ok(ops)
 }
 
-fn place(project: &Project, clips: &[ClipId], change: &PlacementChange, reset: bool) -> Result<Vec<Op>, SessionError> {
+fn place(project: &Project, clips: &[ClipId], change: &PlacementChange, reset: bool, at: Option<f64>) -> Result<Vec<Op>, SessionError> {
+    finite(at)?;
     let mut ids = clips.to_vec();
     ids.sort();
     ids.dedup();
@@ -1049,19 +1112,22 @@ fn place(project: &Project, clips: &[ClipId], change: &PlacementChange, reset: b
     }
     let mut ops = Vec::new();
     for (track, c) in seen {
-        let placement = change.of(if reset { Placement::default() } else { c.placement });
-        if !placement.is_finite() {
+        let base = if reset { Clip { placement: Placement::default(), keys: c.keys.only(|p| !Prop::PICTURE.contains(&p)), ..c.clone() } } else { c.clone() };
+        let values = change.values();
+        if values.iter().any(|(_, v)| !v.is_finite()) {
             return Err(SessionError::Nothing("the picture's position and size must be numbers"));
         }
-        let placement = placement.clamped();
-        if placement != c.placement {
-            ops.push(Op::SetClip { track, clip: Clip { placement, ..c.clone() } });
+        let new = base.with_values(&values, at.map(|t| into(project, c, t)), near(project));
+        let new = Clip { placement: new.placement.clamped(), ..new };
+        if new != *c {
+            ops.push(Op::SetClip { track, clip: new });
         }
     }
     Ok(ops)
 }
 
-fn grade(project: &Project, clips: &[ClipId], change: &GradeChange, reset: bool) -> Result<Vec<Op>, SessionError> {
+fn grade(project: &Project, clips: &[ClipId], change: &GradeChange, reset: bool, at: Option<f64>) -> Result<Vec<Op>, SessionError> {
+    finite(at)?;
     let mut ids = clips.to_vec();
     ids.sort();
     ids.dedup();
@@ -1073,14 +1139,117 @@ fn grade(project: &Project, clips: &[ClipId], change: &GradeChange, reset: bool)
     }
     let mut ops = Vec::new();
     for (track, c) in seen {
-        let grade = change.of(if reset { Grade::default() } else { c.grade.clone() });
-        if !grade.is_finite() {
+        let base = if reset { Clip { grade: Grade::default(), keys: c.keys.only(|p| !Prop::COLOUR.contains(&p)), ..c.clone() } } else { c.clone() };
+        let lut = change.lut.clone().unwrap_or_else(|| base.grade.lut.clone());
+        let new = base.with_values(&change.values(), at.map(|t| into(project, c, t)), near(project));
+        let grade = Grade { lut, ..new.grade.clone() };
+        if !grade.is_finite() || change.values().iter().any(|(_, v)| !v.is_finite()) {
             return Err(SessionError::Nothing("changes to colour must be numbers"));
         }
-        let grade = grade.clamped();
-        if grade != c.grade {
-            ops.push(Op::SetClip { track, clip: Clip { grade, ..c.clone() } });
+        let new = Clip { grade: grade.clamped(), ..new };
+        if new != *c {
+            ops.push(Op::SetClip { track, clip: new });
         }
+    }
+    Ok(ops)
+}
+
+fn finite(at: Option<f64>) -> Result<(), SessionError> {
+    if at.is_some_and(|t| !t.is_finite()) { Err(SessionError::Nothing("times must be seconds on a timeline")) } else { Ok(()) }
+}
+
+/// A keyframe nearer than this counts as being at a time: up to half a frame
+/// away, as a change of speed can leave one half way between two.
+fn near(project: &Project) -> Time {
+    Time(project.settings.rate.frame().0 / 2 + 1)
+}
+
+/// How far into `c` timeline second `at` is, or the nearest frame of it.
+fn into(project: &Project, c: &Clip, at: f64) -> Time {
+    let rate = project.settings.rate;
+    (snap(at.min(1e6), rate) - c.start).min(c.duration - rate.frame()).max(Time::ZERO)
+}
+
+/// The clips as `change` has them, given which of `props` each one has, how
+/// far into it `at` is, and how near that a keyframe is there.
+fn with_keys(project: &Project, clips: &[ClipId], props: &[Prop], at: f64, change: impl Fn(&Clip, &[Prop], Time, Time) -> Clip) -> Result<Vec<Op>, SessionError> {
+    finite(Some(at))?;
+    let mut ids = clips.to_vec();
+    ids.sort();
+    ids.dedup();
+    let mut ops = Vec::new();
+    for (track, c) in ids.iter().filter_map(|&id| project.clip(id)) {
+        let new = change(c, &suited(project, track, c, props), into(project, c, at), near(project));
+        if new != *c {
+            ops.push(Op::SetClip { track: track.id, clip: new });
+        }
+    }
+    Ok(ops)
+}
+
+fn suited(project: &Project, track: &Track, c: &Clip, props: &[Prop]) -> Vec<Prop> {
+    props.iter().copied().filter(|&p| p.suits(track.kind, c) && (p != Prop::Gain || project.has_sound(c))).collect()
+}
+
+fn key(project: &Project, clips: &[ClipId], props: &[Prop], at: f64, on: Option<bool>) -> Result<(&'static str, Vec<Op>), SessionError> {
+    let add = |on: bool| {
+        with_keys(project, clips, props, at, |c, props, at, near| {
+            if !on {
+                return c.unkeyed(props, at, near, false);
+            }
+            // Those with one there keep it as it is.
+            let new: Vec<Prop> = props.iter().copied().filter(|&p| !c.keys.of(p).iter().any(|k| (k.at - at).0.abs() < near.0)).collect();
+            c.keyed(&new, at, near)
+        })
+    };
+    let ops = if on == Some(false) { Vec::new() } else { add(true)? };
+    if !ops.is_empty() {
+        return Ok(("Add Keyframe", ops));
+    }
+    let ops = if on == Some(true) { Vec::new() } else { add(false)? };
+    if ops.is_empty() {
+        return Err(SessionError::Nothing("there is nothing to add or remove a keyframe for there"));
+    }
+    Ok(("Remove Keyframe", ops))
+}
+
+fn move_keys(project: &Project, clip: ClipId, from: f64, to: f64) -> Result<Vec<Op>, SessionError> {
+    finite(Some(to))?;
+    let landing = project.clip(clip).map(|(_, c)| into(project, c, to)).ok_or(EditError::UnknownClip(clip))?;
+    with_keys(project, &[clip], &[], from, |c, _, at, near| Clip { keys: c.keys.moved(at, landing, near), ..c.clone() })
+}
+
+fn animate(project: &Project, clips: &[ClipId], changes: &[Animation]) -> Result<Vec<Op>, SessionError> {
+    if changes.iter().flat_map(|a| &a.keys).any(|k| !k.value.is_finite() || !k.at.is_finite() || !(0.0..=1e6).contains(&k.at)) {
+        return Err(SessionError::Nothing("a keyframe needs a value, and a time in seconds from the clip's start"));
+    }
+    let props: Vec<Prop> = changes.iter().map(|a| a.prop).collect();
+    let mut suits = false;
+    let mut ids = clips.to_vec();
+    ids.sort();
+    ids.dedup();
+    let mut ops = Vec::new();
+    for (track, c) in ids.iter().filter_map(|&id| project.clip(id)) {
+        let suited = suited(project, track, c, &props);
+        suits |= !suited.is_empty();
+        if changes.iter().flat_map(|a| &a.keys).any(|k| Time::from_secs_f64(k.at) > c.duration) {
+            return Err(SessionError::Nothing("a keyframe is past the clip's end; its time is in seconds from the clip's start"));
+        }
+        let mut keys = c.keys.clone();
+        for Animation { prop, keys: new } in changes.iter().filter(|a| suited.contains(&a.prop)) {
+            let mut all: Vec<Key> = new.iter().map(|k| Key { at: snap(k.at, project.settings.rate), value: prop.fit(k.value), ease: k.ease }).collect();
+            all.sort_by_key(|k| k.at);
+            if all.windows(2).any(|w| w[0].at == w[1].at) {
+                return Err(SessionError::Nothing("two keyframes for the same thing can't be on one frame"));
+            }
+            keys.replace(*prop, all);
+        }
+        if keys != c.keys {
+            ops.push(Op::SetClip { track: track.id, clip: Clip { keys, ..c.clone() } });
+        }
+    }
+    if !suits {
+        return Err(SessionError::Nothing("none of those clips has that to animate"));
     }
     Ok(ops)
 }
@@ -1116,6 +1285,7 @@ fn overlay(project: &Project, media: MediaId, at: f64, from: Option<f64>, length
         enter: None,
         exit: None,
         speed: Default::default(),
+        keys: Default::default(),
     };
     lay_on_top(project, clip)
 }
@@ -1220,6 +1390,7 @@ fn add_title(project: &Project, at: f64, length: Option<f64>, style: TitleStyle,
         enter: None,
         exit: None,
         speed: Default::default(),
+        keys: Default::default(),
     };
     lay_on_top(project, clip)
 }
