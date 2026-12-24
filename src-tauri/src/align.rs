@@ -162,7 +162,7 @@ pub fn pace(takes: &[Vec<Take>]) -> Option<Pace> {
         seconds += take.end - take.start;
         sentences += 1;
     }
-    (words >= PACE_MIN_WORDS && seconds > 0.0).then(|| Pace { wpm: words as f64 / seconds * 60.0, words, seconds, sentences })
+    (words >= PACE_MIN_WORDS && seconds > 0.0).then_some(Pace {wpm: words as f64 / seconds * 60.0, words, seconds, sentences })
 }
 
 /// When in a take of the sentence `range` a cue falls, in the media's own
