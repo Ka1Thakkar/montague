@@ -71,9 +71,11 @@ export type Title = {
 export type TitleChange = Partial<Title>;
 /// A graphic from a template, which comes on and goes off by itself (see
 /// card.rs).
-export type Template = "text" | "name";
+export type Template = "text" | "name" | "link" | "callout" | "quote" | "list" | "photo";
 export type Motion = "calm" | "snappy" | "none";
-export type Card = { template: Template; text: string; detail: string; motion: Motion };
+/// `picture` is a photo card's still image, by its media id. In a change, 0
+/// takes it off.
+export type Card = { template: Template; text: string; detail: string; motion: Motion; picture?: number };
 export type CardChange = Partial<Omit<Card, "template">>;
 /// What a new title starts as.
 export type TitleStyle = "title" | "card" | "lowerThird" | "caption";
@@ -209,7 +211,7 @@ export type Edit =
   /// What is left out of `change` stays as it is. For a subtitle, all but
   /// the words changes on every line.
   | { kind: "setTitle"; clips: number[]; change: TitleChange }
-  | { kind: "addCard"; at: number; template: Template }
+  | { kind: "addCard"; at: number; template: Template; card?: CardChange }
   | { kind: "setCard"; clips: number[]; change: CardChange }
   | { kind: "joinSubtitles"; clips: number[] }
   /// Null is a plain cut. `length` is in seconds.
@@ -269,8 +271,10 @@ export const isDrawn = (clip: Clip) => clip.title !== undefined || clip.card !==
 export function clipName(project: Project, clip: Clip) {
   const words = clip.title ?? clip.card;
   if (words) {
-    const lines = `${words.text}\n${words.detail}`.split("\n");
-    return lines.map((l) => l.trim()).find(Boolean) ?? (clip.title ? "Title" : "Card");
+    // A list goes by its heading.
+    const lines = (clip.card?.template === "list" ? `${words.detail}\n${words.text}` : `${words.text}\n${words.detail}`).split("\n");
+    const photo = clip.card?.picture && project.media[String(clip.card.picture)];
+    return lines.map((l) => l.trim()).find(Boolean) ?? (photo ? baseName(photo.path) : clip.title ? "Title" : "Card");
   }
   const media = project.media[String(clip.media)];
   return media ? baseName(media.path) : "missing";

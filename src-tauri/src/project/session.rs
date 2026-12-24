@@ -1414,7 +1414,7 @@ fn place_media(project: &Project, media: MediaId, at: Option<f64>, track: Option
 }
 
 fn remove_media(project: &Project, media: &[MediaId]) -> Result<Vec<Op>, SessionError> {
-    if project.tracks.iter().flat_map(|t| &t.clips).any(|c| media.contains(&c.media)) {
+    if project.tracks.iter().flat_map(|t| &t.clips).any(|c| media.iter().any(|&m| c.uses(m))) {
         return Err(SessionError::Nothing("clips still use that file; delete them first"));
     }
     let markers = project.markers.iter().filter(|m| media.contains(&m.media)).map(|m| Op::RemoveMarker { id: m.id });

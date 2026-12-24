@@ -8,12 +8,13 @@ use std::sync::Arc;
 use parley::{
     Alignment, AlignmentOptions, FontFamily, FontFamilyName, FontWeight, GenericFamily, Layout, LineHeight, OverflowWrap, PositionedLayoutItem, StyleProperty,
 };
-use vello_cpu::kurbo::{Affine, Rect, RoundedRect, Shape};
+use vello_cpu::kurbo::{Affine, BezPath, Circle, Point, Rect, RoundedRect, Shape, Stroke, Vec2};
+use vello_cpu::peniko::Fill;
 use vello_cpu::{Pixmap, RenderContext, Resources};
 
 use super::titles::{LARGEST, even, paint, paint_run, to_frame, with_fonts};
 use super::VideoFrame;
-use crate::project::{Card, Color, Motion, OnScreen, Template};
+use crate::project::{Card, Color, Crop, Motion, OnScreen, Placement, Template};
 
 /// The look all cards have.
 const INK: Color = Color::WHITE;
@@ -29,6 +30,16 @@ const TALL: f64 = 0.8;
 /// Seconds after the last word starts coming on that the first one did, at
 /// most, however many there are.
 const WORDS_SECS: f64 = 1.2;
+/// The same for a quote, which lights up at about the pace it is read.
+const QUOTE_SECS: f64 = 2.4;
+/// How solid a quote's words are before they light up.
+const UNLIT: f64 = 0.2;
+/// Seconds from one point of a list to the next, and from the first to the
+/// last at most.
+const POINT_SECS: f64 = 0.45;
+const POINTS_SECS: f64 = 3.0;
+/// How much a photo grows while it is on screen.
+const GROWS: f64 = 0.1;
 
 /// How long one part takes to come on, and the whole card to go off,
 /// seconds.
@@ -55,6 +66,14 @@ struct Part {
     delay: f64,
     color: Color,
     opacity: f64,
+    /// How solid it is before it comes on.
+    unlit: f64,
+}
+
+impl Part {
+    fn new(delay: f64, color: Color) -> Self {
+        Self { delay, color, opacity: 1.0, unlit: 0.0 }
+    }
 }
 
 struct Panel {
@@ -62,8 +81,28 @@ struct Panel {
     radius: f64,
     /// How wide the coloured edge on its left is.
     edge: f64,
-    /// How far it slides as it comes on.
-    slide: f64,
+    /// How far from its place it is as it starts coming on.
+    from: Vec2,
+}
+
+/// A ring, and a line from its edge to what is said about it.
+struct Ring {
+    middle: Point,
+    radius: f64,
+    width: f64,
+    line: Option<(Point, Point)>,
+}
+
+/// What comes on and goes off as one.
+#[derive(Default)]
+struct Group {
+    delay: f64,
+    /// Covers the whole frame behind the rest.
+    backdrop: bool,
+    ring: Option<Ring>,
+    /// Not drawn without words on it.
+    panel: Option<Panel>,
+    words: Vec<Words>,
 }
 
 /// A card laid out for a frame of some size, in its pixels.
@@ -75,9 +114,7 @@ pub struct Laid {
     inner: (f64, f64),
     /// Where the middle of it goes, from the frame's middle.
     home: (f64, f64),
-    /// None covers the whole frame.
-    panel: Option<Panel>,
-    words: Vec<Words>,
+    groups: Vec<Group>,
     motion: Motion,
 }
 
@@ -141,13 +178,16 @@ pub fn lay_out(card: &Card, frame: (u32, u32)) -> Laid {
     match card.template {
         Template::Text => text(card, frame),
         Template::Name => name(card, frame),
+        Template::Link => link(card, frame),
+        Template::Callout => callout(card, frame),
+        Template::Quote => quote(card, frame),
+        Template::List => list(card, frame),
+        Template::Photo => photo(card, frame),
     }
 }
 
-fn text(card: &Card, frame: (f64, f64)) -> Laid {
-    let (w, h) = frame;
-    let said = card.text.trim();
-    // Each word is a part, with the space after it.
+/// Where each word of `said` is, with the space after it.
+fn each_word(said: &str) -> Vec<std::ops::Range<usize>> {
     let mut starts: Vec<usize> = Vec::new();
     let mut gap = true;
     for (i, c) in said.char_indices() {
@@ -156,81 +196,386 @@ fn text(card: &Card, frame: (f64, f64)) -> Laid {
         }
         gap = c.is_whitespace();
     }
-    let count = starts.len();
-    let ranges: Vec<_> = starts.iter().enumerate().map(|(i, &s)| s..starts.get(i + 1).copied().unwrap_or(said.len())).collect();
-    // The second half stands out: after the first line break, or else half
-    // of the words.
-    let half = match said.find('\n') {
-        Some(at) => starts.iter().filter(|&&s| s < at).count(),
-        None => count.div_ceil(2),
-    };
-    let step = (WORDS_SECS / count.max(1) as f64).min(0.09);
-    let parts = (0..count).map(|i| Part { delay: 0.15 + i as f64 * step, color: if i >= half { ACCENT } else { INK }, opacity: 1.0 }).collect();
+    starts.iter().enumerate().map(|(i, &s)| s..starts.get(i + 1).copied().unwrap_or(said.len())).collect()
+}
 
-    let room = 0.84 * w;
-    let make = |by: f64| (0.12 * w.min(h) * by, lay(said, 0.12 * w.min(h) * by, 600.0, Alignment::Center, room, &ranges));
-    let (size, mut layout) = fitted(make, |(_, l)| f64::from(l.height()) <= 0.8 * h && widest_word(l) <= room);
-    // Lines of about the same length, rather than one word on the last: as
-    // narrow as it goes without another line.
-    let (lines, mut narrow, mut wide) = (layout.lines().count(), widest_word(&layout).min(room), room);
+/// Makes `layout` as narrow as it can be without needing another line, so its lines are
+/// about the same length, rather than one word on the last. Returns how
+/// wide that is: `room` when it is one line.
+fn balanced(layout: &mut Layout<usize>, room: f64) -> f64 {
+    let (lines, mut narrow, mut wide) = (layout.lines().count(), widest_word(layout).min(room), room);
     if lines > 1 {
         for _ in 0..8 {
             let middle = (narrow + wide) / 2.0;
             layout.break_all_lines(Some(middle as f32));
             if layout.lines().count() > lines { narrow = middle } else { wide = middle }
         }
-        layout = lay(said, size, 600.0, Alignment::Center, wide, &ranges);
+        layout.break_all_lines(Some(wide as f32));
     }
-    let at = ((w - if lines > 1 { wide } else { room }) / 2.0, (h - f64::from(layout.height())) / 2.0);
+    wide
+}
+
+/// How far across the letters of `layout` go.
+fn across(layout: &Layout<usize>) -> f64 {
+    layout.lines().map(|l| f64::from(l.metrics().advance - l.metrics().hanging_advance)).fold(0.0, f64::max)
+}
+
+/// A line of text that may have to wrap. The size is a part of the frame's
+/// shorter side.
+struct Line<'a> {
+    text: &'a str,
+    size: f64,
+    weight: f32,
+    color: Color,
+    opacity: f64,
+    delay: f64,
+}
+
+/// Lines under each other, laid out as large as they fit.
+struct Stack<'a> {
+    /// Each, and how far in from the left it is.
+    lines: Vec<(Layout<usize>, &'a Line<'a>, f64)>,
+    width: f64,
+    height: f64,
+    short: f64,
+}
+
+impl<'a> Stack<'a> {
+    /// Leaves out empty lines.
+    fn new(lines: &'a [Line], alignment: Alignment, room: f64, highest: f64, short: f64) -> Self {
+        let make = |by: f64| -> Vec<_> {
+            let shown = lines.iter().filter(|l| !l.text.is_empty());
+            shown.map(|l| (lay(l.text, l.size * short * by, l.weight, alignment, room, &[]), l, 0.0)).collect()
+        };
+        let high = |l: &[(Layout<usize>, &Line, f64)]| l.iter().map(|(l, ..)| f64::from(l.height())).sum::<f64>();
+        let laid = fitted(make, |l| {
+            // All on one line each, if that takes no more than a little
+            // shrinking.
+            let one = l.iter().all(|(l, ..)| l.lines().count() == 1);
+            let nearly = l.iter().all(|(l, ..)| f64::from(l.calculate_content_widths().max) <= room / 0.75);
+            high(l) <= highest && l.iter().all(|(l, ..)| widest_word(l) <= room) && (one || !nearly)
+        });
+        let width = laid.iter().map(|(l, ..)| across(l)).fold(0.0, f64::max);
+        Self { height: high(&laid), lines: laid, width, short }
+    }
+
+    /// The same, with lines of about the same length where one had to wrap,
+    /// each in the middle of the widest.
+    fn centred(lines: &'a [Line], room: f64, highest: f64, short: f64) -> Self {
+        let mut stack = Self::new(lines, Alignment::Center, room, highest, short);
+        let wide = |l: &mut Layout<usize>| {
+            if l.lines().count() > 1 {
+                return balanced(l, room);
+            }
+            // A little over, so that it stays on its line.
+            let wide = (across(l) + 1.0).min(room);
+            l.break_all_lines(Some(wide as f32));
+            wide
+        };
+        let widths: Vec<f64> = stack.lines.iter_mut().map(|(l, ..)| wide(l)).collect();
+        stack.width = widths.iter().copied().fold(0.0, f64::max);
+        for ((.., left), wide) in stack.lines.iter_mut().zip(widths) {
+            *left = (stack.width - wide) / 2.0;
+        }
+        stack
+    }
+
+    /// The words, from `x` and `y` on.
+    fn words(self, x: f64, mut y: f64) -> Vec<Words> {
+        let rise = 0.03 * self.short;
+        let place = |(layout, line, left): (Layout<usize>, &Line, f64)| {
+            let at = (x + left, y);
+            y += f64::from(layout.height());
+            Words { layout, at, parts: vec![Part { opacity: line.opacity, ..Part::new(line.delay, line.color) }], rise }
+        };
+        self.lines.into_iter().map(place).collect()
+    }
+}
+
+fn text(card: &Card, frame: (f64, f64)) -> Laid {
+    let (w, h) = frame;
+    let said = card.text.trim();
+    let ranges = each_word(said);
+    let count = ranges.len();
+    // The second half stands out: after the first line break, or else half
+    // of the words.
+    let half = match said.find('\n') {
+        Some(at) => ranges.iter().filter(|r| r.start < at).count(),
+        None => count.div_ceil(2),
+    };
+    let step = (WORDS_SECS / count.max(1) as f64).min(0.09);
+    let parts = (0..count).map(|i| Part::new(0.15 + i as f64 * step, if i >= half { ACCENT } else { INK })).collect();
+
+    let room = 0.84 * w;
+    let make = |by: f64| lay(said, 0.12 * w.min(h) * by, 600.0, Alignment::Center, room, &ranges);
+    let mut layout = fitted(make, |l| f64::from(l.height()) <= 0.8 * h && widest_word(l) <= room);
+    let wide = balanced(&mut layout, room);
+    let at = ((w - wide) / 2.0, (h - f64::from(layout.height())) / 2.0);
     let words = vec![Words { layout, at, parts, rise: 0.06 * w.min(h) }];
-    Laid { frame, whole: frame, inner: frame, home: (0.0, 0.0), panel: None, words, motion: card.motion }
+    Laid::whole(card, frame, vec![Group { backdrop: true, words, ..Default::default() }])
+}
+
+/// How far a card is from the frame's bottom, as a part of its height. More
+/// on a tall frame, whose bottom is covered with buttons and text where
+/// shorts are watched.
+fn from_bottom(tall: bool) -> f64 {
+    if tall { 0.24 } else { 0.09 }
+}
+
+fn is_tall((w, h): (f64, f64)) -> bool {
+    w / h < TALL
 }
 
 fn name(card: &Card, frame: (f64, f64)) -> Laid {
     let (w, h) = frame;
     let short = w.min(h);
-    let tall = w / h < TALL;
-    // Low on the left; higher on a tall frame, whose bottom is covered with
-    // buttons and text where shorts are watched.
-    let (most, from_left, from_bottom) = if tall { (0.88, 0.06, 0.24) } else { (0.42, 0.06, 0.09) };
+    let tall = is_tall(frame);
+    let (most, from_left) = (if tall { 0.88 } else { 0.42 }, 0.06);
     let (large, small) = if tall { (0.076, 0.048) } else { (0.062, 0.037) };
     let (left, right, top, bottom) = (0.04 * short, 0.034 * short, 0.02 * short, 0.022 * short);
-    let room = most * w - left - right;
 
-    let lines = [(card.text.trim(), large, 600.0, 0.12, 1.0), (card.detail.trim(), small, 400.0, 0.24, DETAIL)];
-    let make = |by: f64| -> Vec<(Layout<usize>, f64, f64)> {
-        let shown = lines.iter().filter(|l| !l.0.is_empty());
-        shown.map(|&(text, size, weight, delay, opacity)| (lay(text, size * short * by, weight, Alignment::Left, room, &[]), delay, opacity)).collect()
-    };
-    let high = |l: &[(Layout<usize>, f64, f64)]| l.iter().map(|(l, ..)| f64::from(l.height())).sum::<f64>();
-    let laid = fitted(make, |l| {
-        // On one line each if that takes no more than a little shrinking.
-        let one = l.iter().all(|(l, ..)| l.lines().count() == 1);
-        let size = l.iter().map(|(l, ..)| l.calculate_content_widths().max).fold(0.0, f32::max);
-        let nearly = f64::from(size) <= room / 0.75;
-        high(l) <= 0.4 * h && l.iter().all(|(l, ..)| widest_word(l) <= room) && (one || !nearly)
-    });
-    let across = laid.iter().flat_map(|(l, ..)| l.lines().map(|l| f64::from(l.metrics().advance - l.metrics().hanging_advance)).collect::<Vec<_>>()).fold(0.0, f64::max);
-    let inner = (left + across + right, top + high(&laid) + bottom);
+    let lines = [
+        Line { text: card.text.trim(), size: large, weight: 600.0, color: INK, opacity: 1.0, delay: 0.12 },
+        Line { text: card.detail.trim(), size: small, weight: 400.0, color: INK, opacity: DETAIL, delay: 0.24 },
+    ];
+    let stack = Stack::new(&lines, Alignment::Left, most * w - left - right, 0.4 * h, short);
+    let inner = (left + stack.width + right, top + stack.height + bottom);
+    let home = (from_left * w + inner.0 / 2.0 - w / 2.0, h / 2.0 - from_bottom(tall) * h - inner.1 / 2.0);
     // It slides in from the left, and has a soft shadow.
-    let around = 0.1 * short;
-    let whole = (even(inner.0 + 2.0 * around), even(inner.1 + 2.0 * around));
-    let (x, y) = ((whole.0 - inner.0) / 2.0, (whole.1 - inner.1) / 2.0);
-    let mut down = y + top;
-    let words = laid
-        .into_iter()
-        .map(|(layout, delay, opacity)| {
-            let at = (x + left, down);
-            down += f64::from(layout.height());
-            Words { layout, at, parts: vec![Part { delay, color: INK, opacity }], rise: 0.03 * short }
-        })
-        .collect();
-    let panel = Panel { rect: Rect::new(x, y, x + inner.0, y + inner.1), radius: 0.016 * short, edge: 0.01 * short, slide: 0.08 * short };
-    let home = (from_left * w + inner.0 / 2.0 - w / 2.0, h / 2.0 - from_bottom * h - inner.1 / 2.0);
-    Laid { frame, whole, inner, home, panel: Some(panel), words, motion: card.motion }
+    Laid::part(card, frame, inner, home, |x, y| {
+        let panel = Panel { rect: Rect::new(x, y, x + inner.0, y + inner.1), radius: 0.016 * short, edge: 0.01 * short, from: Vec2::new(-0.08 * short, 0.0) };
+        vec![Group { panel: Some(panel), words: stack.words(x + left, y + top), ..Default::default() }]
+    })
+}
+
+fn link(card: &Card, frame: (f64, f64)) -> Laid {
+    let (w, h) = frame;
+    let short = w.min(h);
+    let tall = is_tall(frame);
+    let (large, small) = if tall { (0.08, 0.048) } else { (0.064, 0.036) };
+    let (side, end) = (0.06 * short, 0.024 * short);
+
+    let lines = [
+        Line { text: card.detail.trim(), size: small, weight: 400.0, color: INK, opacity: DETAIL, delay: 0.12 },
+        Line { text: card.text.trim(), size: large, weight: 600.0, color: ACCENT, opacity: 1.0, delay: 0.24 },
+    ];
+    let stack = Stack::centred(&lines, 0.88 * w - 2.0 * side, 0.4 * h, short);
+    let inner = (stack.width + 2.0 * side, stack.height + 2.0 * end);
+    let home = (0.0, h / 2.0 - from_bottom(tall) * h - inner.1 / 2.0);
+    // Comes up from below.
+    Laid::part(card, frame, inner, home, |x, y| {
+        let panel = Panel { rect: Rect::new(x, y, x + inner.0, y + inner.1), radius: (inner.1 / 2.0).min(0.1 * short), edge: 0.0, from: Vec2::new(0.0, 0.08 * short) };
+        vec![Group { panel: Some(panel), words: stack.words(x + side, y + end), ..Default::default() }]
+    })
+}
+
+fn callout(card: &Card, frame: (f64, f64)) -> Laid {
+    let (w, h) = frame;
+    let short = w.min(h);
+    // What is said is up on the right of the ring, or above it where there
+    // is no room beside it.
+    let beside = w / h >= 1.4;
+    let radius = if is_tall(frame) { 0.31 } else if beside { 0.18 } else { 0.2 } * short;
+    let width = 0.011 * short;
+    let (side, end) = (0.03 * short, 0.018 * short);
+    let (right, up) = (0.284 * short, 0.22 * short);
+    let gap = 0.07 * short;
+    let (room, highest) = if beside { (0.44 * w - right, 0.34 * h) } else { (0.88 * w, 0.44 * h - radius - gap) };
+
+    let lines = [Line { text: card.text.trim(), size: if beside { 0.054 } else { 0.06 }, weight: 600.0, color: INK, opacity: 1.0, delay: 0.35 }];
+    let stack = Stack::centred(&lines, room - 2.0 * side, highest - 2.0 * end, short);
+    let said = !stack.lines.is_empty();
+    // From the middle of the ring.
+    let edge = radius + width / 2.0;
+    let mut bounds = Rect::new(-edge, -edge, edge, edge);
+    let (across, down) = (stack.width + 2.0 * side, stack.height + 2.0 * end);
+    let label = if beside { Rect::new(right, -up - down / 2.0, right + across, -up + down / 2.0) } else { Rect::new(-across / 2.0, -radius - gap - down, across / 2.0, -radius - gap) };
+    let line = if beside {
+        let away = Vec2::new(right, -up);
+        ((away * (radius / away.hypot())).to_point(), away.to_point())
+    } else {
+        (Point::new(0.0, -radius), Point::new(0.0, -radius - gap))
+    };
+    if said {
+        bounds = bounds.union(label);
+    }
+    // The ring is in the middle of the frame.
+    let home = bounds.center();
+    Laid::part(card, frame, (bounds.width(), bounds.height()), (home.x, home.y), |x, y| {
+        let middle = Point::new(x - bounds.x0, y - bounds.y0);
+        let to = middle.to_vec2();
+        let ring = Ring { middle, radius, width, line: said.then_some((line.0 + to, line.1 + to)) };
+        let rect = label + to;
+        let panel = Panel { rect, radius: 0.016 * short, edge: 0.0, from: Vec2::new(0.0, 0.03 * short) };
+        let words = stack.words(rect.x0 + side, rect.y0 + end);
+        vec![Group { ring: Some(ring), ..Default::default() }, Group { delay: 0.3, panel: Some(panel), words, ..Default::default() }]
+    })
+}
+
+fn quote(card: &Card, frame: (f64, f64)) -> Laid {
+    let (w, h) = frame;
+    let short = w.min(h);
+    let tall = is_tall(frame);
+    let (said, by) = (card.text.trim(), card.detail.trim());
+    let by = if by.is_empty() { String::new() } else { format!("— {by}") };
+    let pad = 0.055 * short;
+    let room = if tall { 0.88 } else { 0.72 } * w - 2.0 * pad;
+    let ranges = each_word(said);
+    let gap = 0.024 * short;
+    // The mark's own size, and how much of its line it takes up.
+    let (mark, marked) = (0.2 * short, 0.075 * short);
+
+    let make = |fit: f64| {
+        let words = lay(said, 0.066 * short * fit, 500.0, Alignment::Left, room, &ranges);
+        let who = lay(&by, if tall { 0.048 } else { 0.039 } * short * fit, 400.0, Alignment::Left, room, &[]);
+        (words, who)
+    };
+    let high = |(words, who): &(Layout<usize>, Layout<usize>)| {
+        let of = |text: &str, l: &Layout<usize>, over: f64| if text.is_empty() { 0.0 } else { over + f64::from(l.height()) };
+        of(said, words, marked) + of(&by, who, if said.is_empty() { 0.0 } else { gap })
+    };
+    let laid = fitted(make, |l| high(l) <= 0.7 * h && widest_word(&l.0) <= room && widest_word(&l.1) <= room);
+    let height = high(&laid);
+    let (mut words, who) = laid;
+    balanced(&mut words, room);
+    let mark = lay("“", mark, 700.0, Alignment::Left, room, &[]);
+    let width = across(&words).max(across(&who)).max(across(&mark));
+    let inner = (width + 2.0 * pad, height + 2.0 * pad);
+
+    let step = (QUOTE_SECS / ranges.len().max(1) as f64).min(0.11);
+    let last = 0.3 + ranges.len() as f64 * step;
+    Laid::part(card, frame, inner, (0.0, 0.0), |x, y| {
+        let panel = Panel { rect: Rect::new(x, y, x + inner.0, y + inner.1), radius: 0.016 * short, edge: 0.0, from: Vec2::new(0.0, 0.05 * short) };
+        let mut group = Group { panel: Some(panel), ..Default::default() };
+        let (x, mut down) = (x + pad, y + pad);
+        if !said.is_empty() {
+            // The mark is only at the top of its letter's height.
+            let line = mark.lines().next().map_or(0.0, |l| f64::from(l.metrics().baseline));
+            let top = down - line + 0.72 * 0.2 * short;
+            group.words.push(Words { layout: mark, at: (x, top), parts: vec![Part::new(0.1, ACCENT)], rise: 0.0 });
+            down += marked;
+            let parts = (0..ranges.len()).map(|i| Part { unlit: UNLIT, ..Part::new(0.3 + i as f64 * step, INK) }).collect();
+            let height = f64::from(words.height());
+            group.words.push(Words { layout: words, at: (x, down), parts, rise: 0.0 });
+            down += height + gap;
+        }
+        if !by.is_empty() {
+            group.words.push(Words { layout: who, at: (x, down), parts: vec![Part { opacity: DETAIL, ..Part::new(last, INK) }], rise: 0.02 * short });
+        }
+        vec![group]
+    })
+}
+
+fn list(card: &Card, frame: (f64, f64)) -> Laid {
+    let (w, h) = frame;
+    let short = w.min(h);
+    let tall = is_tall(frame);
+    let points: Vec<&str> = card.text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let heading = card.detail.trim();
+    let pad = 0.04 * short;
+    let (room, highest) = if tall { (0.88 * w, 0.5 * h) } else { ((0.36 * w).max(0.55 * short), 0.82 * h) };
+    let (room, highest) = (room - 2.0 * pad, highest - 2.0 * pad);
+    let (size, small) = if tall { (0.058, 0.048) } else { (0.05, 0.042) };
+
+    /// Everything of it, and how much is between.
+    struct Points {
+        heading: Option<Layout<usize>>,
+        rows: Vec<(Layout<usize>, Layout<usize>)>,
+        /// How far the points are from their numbers' left.
+        indent: f64,
+        gap: f64,
+    }
+    let make = |by: f64| {
+        let size = size * short * by;
+        let numbers: Vec<_> = (1..=points.len()).map(|i| lay(&i.to_string(), size, 600.0, Alignment::Left, room, &[])).collect();
+        let indent = numbers.iter().map(across).fold(0.0, f64::max) + 0.45 * size;
+        let rows = numbers.into_iter().zip(&points).map(|(n, p)| (n, lay(p, size, 500.0, Alignment::Left, (room - indent).max(1.0), &[]))).collect();
+        let heading = (!heading.is_empty()).then(|| lay(heading, small * short * by, 600.0, Alignment::Left, room, &[]));
+        Points { heading, rows, indent, gap: 0.35 * size }
+    };
+    let high = |p: &Points| {
+        let parts = p.heading.iter().chain(p.rows.iter().map(|(_, l)| l));
+        let (count, sum) = parts.fold((0, 0.0), |(n, sum), l| (n + 1, sum + f64::from(l.height())));
+        sum + p.gap * f64::from((count - 1).max(0))
+    };
+    let laid = fitted(make, |p| high(p) <= highest && p.heading.iter().all(|l| widest_word(l) <= room) && p.rows.iter().all(|(_, l)| widest_word(l) <= room - p.indent));
+    let width = laid.heading.iter().map(across).chain(laid.rows.iter().map(|(_, l)| laid.indent + across(l))).fold(0.0, f64::max);
+    let inner = (width + 2.0 * pad, high(&laid) + 2.0 * pad);
+    // On the right of a wide frame, coming from there, and low on a tall one.
+    let home = if tall { (0.0, h / 2.0 - from_bottom(tall) * h - inner.1 / 2.0) } else { (w / 2.0 - 0.06 * w - inner.0 / 2.0, 0.0) };
+    let from = if tall { Vec2::new(0.0, 0.08 * short) } else { Vec2::new(0.08 * short, 0.0) };
+    let step = (POINTS_SECS / points.len().max(1) as f64).min(POINT_SECS);
+    Laid::part(card, frame, inner, home, |x, y| {
+        let panel = Panel { rect: Rect::new(x, y, x + inner.0, y + inner.1), radius: 0.016 * short, edge: 0.0, from };
+        let (x, mut down) = (x + pad, y + pad);
+        let rise = 0.03 * short;
+        let mut words = Vec::new();
+        if let Some(layout) = laid.heading {
+            let at = (x, down);
+            down += f64::from(layout.height()) + laid.gap;
+            words.push(Words { layout, at, parts: vec![Part::new(0.12, ACCENT)], rise });
+        }
+        for (i, (number, point)) in laid.rows.into_iter().enumerate() {
+            let delay = 0.4 + i as f64 * step;
+            let height = f64::from(point.height());
+            words.push(Words { layout: number, at: (x, down), parts: vec![Part::new(delay, ACCENT)], rise });
+            words.push(Words { layout: point, at: (x + laid.indent, down), parts: vec![Part::new(delay, INK)], rise });
+            down += height + laid.gap;
+        }
+        vec![Group { panel: Some(panel), words, ..Default::default() }]
+    })
+}
+
+/// What a photo card has over its photo, which is a layer of its own.
+fn photo(card: &Card, frame: (f64, f64)) -> Laid {
+    let (w, h) = frame;
+    let short = w.min(h);
+    let tall = is_tall(frame);
+    let (side, end) = (0.03 * short, 0.016 * short);
+    let lines = [Line { text: card.text.trim(), size: if tall { 0.056 } else { 0.046 }, weight: 500.0, color: INK, opacity: 1.0, delay: 0.45 }];
+    let stack = Stack::new(&lines, Alignment::Left, if tall { 0.88 } else { 0.6 } * w - 2.0 * side, 0.4 * h, short);
+    let (x, y1) = (0.06 * w, h - from_bottom(tall) * h);
+    let rect = Rect::new(x, y1 - stack.height - 2.0 * end, x + stack.width + 2.0 * side, y1);
+    let panel = Panel { rect, radius: 0.012 * short, edge: 0.0, from: Vec2::new(0.0, 0.03 * short) };
+    let caption = Group { delay: 0.4, panel: Some(panel), words: stack.words(rect.x0 + side, rect.y0 + end), ..Default::default() };
+    Laid::whole(card, frame, vec![Group { backdrop: card.picture.is_none(), ..Default::default() }, caption])
 }
 
 impl Laid {
+    /// A card over the whole frame.
+    fn whole(card: &Card, frame: (f64, f64), groups: Vec<Group>) -> Self {
+        Self { frame, whole: frame, inner: frame, home: (0.0, 0.0), groups, motion: card.motion }
+    }
+
+    /// A card of the size `inner`, with its middle at `home`. `make` is told
+    /// where in the drawing its top left corner is.
+    fn part(card: &Card, frame: (f64, f64), inner: (f64, f64), home: (f64, f64), make: impl FnOnce(f64, f64) -> Vec<Group>) -> Self {
+        // To move in, and for shadows.
+        let around = 0.14 * frame.0.min(frame.1);
+        let whole = (even(inner.0 + 2.0 * around), even(inner.1 + 2.0 * around));
+        let groups = make((whole.0 - inner.0) / 2.0, (whole.1 - inner.1) / 2.0);
+        Self { frame, whole, inner, home, groups, motion: card.motion }
+    }
+
+    /// Where a photo card's photo goes, of the shape `aspect`, when the card
+    /// is placed at `card`: it fills the card, slowly growing, and what
+    /// would be outside is cropped off.
+    pub fn photo(&self, on: OnScreen, card: Placement, aspect: f64) -> Placement {
+        let (solid, _) = self.come(self.pose(on), 0.0);
+        let solid = solid * self.pose(on).left;
+        let frame = self.frame.0 / self.frame.1;
+        let time = on.since + on.until;
+        let grown = if self.motion == Motion::None || time <= 0.0 { 1.0 } else { 1.0 + GROWS * on.since / time };
+        // How big it is at a scale of 1, which fits it in the frame, and
+        // then so that it fills it.
+        let (w, h) = if aspect > frame { (1.0, frame / aspect) } else { (aspect / frame, 1.0) };
+        let scale = grown / w.min(h);
+        let (w, h) = (w * scale, h * scale);
+        let side = |cropped: f64, size: f64| (size - 1.0) / 2.0 / size + cropped / size;
+        let crop = Crop { left: side(card.crop.left, w), right: side(card.crop.right, w), top: side(card.crop.top, h), bottom: side(card.crop.bottom, h) };
+        Placement { scale: card.scale * scale, opacity: card.opacity * solid, crop, ..card }
+    }
+
     pub fn place(&self) -> Place {
         let (w, h) = self.frame;
         Place { width: self.inner.0 / w, height: self.inner.1 / h, x: self.home.0 / w, y: self.home.1 / h }
@@ -241,11 +586,15 @@ impl Laid {
         (self.whole.0 / self.frame.0, self.whole.1 / self.frame.1)
     }
 
+    fn delays(&self) -> impl Iterator<Item = f64> {
+        self.groups.iter().flat_map(|g| std::iter::once(g.delay).chain(g.words.iter().flat_map(|w| &w.parts).map(|p| p.delay)))
+    }
+
     /// How it is at a moment. On screen for less than coming on and going
     /// off take, it does both quicker.
     pub fn pose(&self, on: OnScreen) -> Pose {
         let (part, off) = lengths(self.motion);
-        let last = if self.motion == Motion::None { 0.0 } else { self.words.iter().flat_map(|w| &w.parts).map(|p| p.delay).fold(0.0, f64::max) };
+        let last = if self.motion == Motion::None { 0.0 } else { self.delays().fold(0.0, f64::max) };
         let whole = last + part;
         let takes = if on.comes { whole } else { 0.0 } + if on.goes { off } else { 0.0 };
         let pace = if takes > 0.0 { ((on.since + on.until) / takes).clamp(1e-3, 1.0) } else { 1.0 };
@@ -255,9 +604,9 @@ impl Laid {
         }
     }
 
-    /// How solid a part that comes on after `delay` is, and how much of its
+    /// How solid something that comes on after `delay` is, and how much of its
     /// way it has come: briefly past 1 when snappy.
-    fn part(&self, pose: Pose, delay: f64) -> (f64, f64) {
+    fn come(&self, pose: Pose, delay: f64) -> (f64, f64) {
         let (length, _) = lengths(self.motion);
         if length == 0.0 {
             return (1.0, 1.0);
@@ -279,29 +628,43 @@ impl Laid {
 
         let mut ctx = RenderContext::new(width, height);
         let mut resources = Resources::new();
-        let (solid, moved) = self.part(pose, 0.0);
-        let faint = solid * pose.left;
-        // Nothing to say is nothing to show, but for a plain frame.
-        if faint > 0.0 && (self.panel.is_none() || !self.words.is_empty()) {
+        for group in &self.groups {
+            let (solid, moved) = self.come(pose, group.delay);
+            let faint = solid * pose.left;
+            // Nothing to say is nothing to show.
+            if faint <= 0.0 || (group.panel.is_some() && group.words.is_empty()) {
+                continue;
+            }
             // As one, so what is behind the words doesn't show through them.
             // Only while it is faint, as that takes twice as long.
             if faint < 1.0 {
                 ctx.push_opacity_layer(faint as f32);
             }
-            let slid = self.panel.as_ref().map_or(0.0, |p| (moved - 1.0) * p.slide);
-            ctx.set_transform(scale * Affine::translate((slid, 0.0)));
-            match &self.panel {
-                None => {
-                    ctx.set_paint(paint(PANEL));
-                    ctx.fill_rect(&Rect::new(0.0, 0.0, w, h));
-                }
-                Some(p) => {
-                    let short = self.frame.0.min(self.frame.1);
-                    ctx.set_paint(paint(SHADOW));
-                    ctx.fill_blurred_rounded_rect(&(p.rect + vello_cpu::kurbo::Vec2::new(0.0, 0.008 * short)), p.radius as f32, (0.015 * short) as f32);
-                    let shape = RoundedRect::from_rect(p.rect, p.radius).to_path(0.1);
-                    ctx.set_paint(paint(PANEL));
-                    ctx.fill_path(&shape);
+            let off = group.panel.as_ref().map_or(Vec2::ZERO, |p| p.from * (1.0 - moved));
+            ctx.set_transform(scale * Affine::translate(off));
+            if group.backdrop {
+                ctx.set_paint(paint(PANEL));
+                ctx.fill_rect(&Rect::new(0.0, 0.0, w, h));
+            }
+            if let Some(ring) = &group.ring {
+                self.ring(&mut ctx, ring, moved, self.come(pose, 0.2).1);
+            }
+            if let Some(p) = &group.panel {
+                let short = self.frame.0.min(self.frame.1);
+                // Only round the panel: below it the shadow can't be seen, and
+                // a large one takes longer than all the rest.
+                let mut round = p.rect.inflate(0.1 * short, 0.1 * short).to_path(0.1);
+                round.extend(RoundedRect::from_rect(p.rect.inset(-0.002 * short), p.radius).path_elements(0.1));
+                ctx.set_fill_rule(Fill::EvenOdd);
+                ctx.push_clip_path(&round);
+                ctx.set_fill_rule(Fill::NonZero);
+                ctx.set_paint(paint(SHADOW));
+                ctx.fill_blurred_rounded_rect(&(p.rect + Vec2::new(0.0, 0.008 * short)), p.radius as f32, (0.015 * short) as f32);
+                ctx.pop_clip();
+                let shape = RoundedRect::from_rect(p.rect, p.radius).to_path(0.1);
+                ctx.set_paint(paint(PANEL));
+                ctx.fill_path(&shape);
+                if p.edge > 0.0 {
                     // Grows up from the bottom.
                     let up = p.rect.height() * moved.clamp(0.0, 1.0);
                     ctx.push_clip_path(&shape);
@@ -310,7 +673,7 @@ impl Laid {
                     ctx.pop_clip();
                 }
             }
-            for words in &self.words {
+            for words in &group.words {
                 self.write(&mut ctx, &mut resources, words, pose);
             }
             if faint < 1.0 {
@@ -323,23 +686,42 @@ impl Laid {
         Arc::new(to_frame(pixmap.data_as_u8_slice(), width.into(), height.into(), Color::BLACK, true, w / h))
     }
 
+    /// The ring closes in on what it is round, then its line grows out of it.
+    fn ring(&self, ctx: &mut RenderContext, ring: &Ring, moved: f64, grown: f64) {
+        let mut path: BezPath = Circle::new(ring.middle, ring.radius * (1.4 - 0.4 * moved)).to_path(0.1);
+        if let Some((from, to)) = ring.line.filter(|_| grown > 0.0) {
+            path.move_to(from);
+            path.line_to(from.lerp(to, grown.min(1.0)));
+        }
+        // With a dark edge, to be seen on what is as light as it is.
+        for (color, width) in [(SHADOW, 1.6), (ACCENT, 1.0)] {
+            ctx.set_paint(paint(color));
+            ctx.set_stroke(Stroke::new(ring.width * width));
+            ctx.stroke_path(&path);
+        }
+    }
+
     fn write(&self, ctx: &mut RenderContext, resources: &mut Resources, words: &Words, pose: Pose) {
         for line in words.layout.lines() {
             for item in line.items() {
                 let PositionedLayoutItem::GlyphRun(glyphs) = item else { continue };
                 let Some(part) = words.parts.get(glyphs.style().brush) else { continue };
-                let (solid, moved) = self.part(pose, part.delay);
-                let solid = solid * part.opacity;
+                let (solid, moved) = self.come(pose, part.delay);
+                let solid = (part.unlit + (1.0 - part.unlit) * solid) * part.opacity;
                 if solid <= 0.0 {
                     continue;
                 }
                 let at = (words.at.0 as f32, (words.at.1 + (1.0 - moved) * words.rise) as f32);
-                if solid < 1.0 {
+                // Most of a quote is unlit for most of its coming on, and as
+                // many layers would take too long.
+                let layer = solid < 1.0 && part.unlit == 0.0;
+                if layer {
                     ctx.push_opacity_layer(solid as f32);
                 }
-                ctx.set_paint(paint(part.color));
+                let color = if layer { part.color } else { Color { a: (f64::from(part.color.a) * solid).round() as u8, ..part.color } };
+                ctx.set_paint(paint(color));
                 paint_run(ctx, resources, &glyphs, at, None);
-                if solid < 1.0 {
+                if layer {
                     ctx.pop_layer();
                 }
             }

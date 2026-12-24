@@ -4423,6 +4423,78 @@ div.insp-value {
   opacity: 0.6;
 }
 
+.lib-title.linkCard i {
+  inset: auto 26% 12%;
+  height: 28%;
+  border-radius: 99px;
+  background: linear-gradient(#ffc857, #ffc857) center 66% / 64% 22% no-repeat #15181e;
+}
+
+.lib-title.linkCard b {
+  inset: auto 42% 30%;
+  height: 4%;
+  background: #fff;
+  opacity: 0.6;
+}
+
+.lib-title.calloutCard i {
+  inset: 32% auto auto 26%;
+  height: 44%;
+  aspect-ratio: 1;
+  border: 2px solid #ffc857;
+  border-radius: 50%;
+  background: none;
+}
+
+.lib-title.calloutCard b {
+  inset: 16% 12% auto auto;
+  width: 34%;
+  height: 20%;
+  background: linear-gradient(#fff, #fff) center / 74% 26% no-repeat #15181e;
+}
+
+.lib-title.quoteCard i {
+  inset: 18% 14%;
+  background:
+    linear-gradient(#ffc857, #ffc857) 12% 20% / 9% 16% no-repeat,
+    linear-gradient(#fff, #fff) 40% 52% / 76% 11% no-repeat,
+    linear-gradient(#fff, #fff) 22% 80% / 56% 11% no-repeat,
+    #15181e;
+}
+
+.lib-title.listCard i {
+  inset: 14% 7% 14% auto;
+  width: 42%;
+  background:
+    linear-gradient(#ffc857, #ffc857) 26% 16% / 58% 8% no-repeat,
+    linear-gradient(#fff, #fff) 40% 40% / 70% 8% no-repeat,
+    linear-gradient(#fff, #fff) 30% 63% / 54% 8% no-repeat,
+    linear-gradient(#fff, #fff) 36% 86% / 64% 8% no-repeat,
+    #15181e;
+}
+
+.lib-title:is(.quoteCard, .listCard) b {
+  display: none;
+}
+
+.lib-title.photoCard {
+  background: linear-gradient(#c98f5c, #6d5a48);
+}
+
+.lib-title.photoCard i {
+  inset: auto 56% 12% 8%;
+  height: 18%;
+  background: linear-gradient(#fff, #fff) center / 74% 26% no-repeat #15181e;
+}
+
+.lib-title.photoCard b {
+  inset: 20% 16% auto auto;
+  width: 14%;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background: #ffe2b0;
+}
+
 /* The two pictures, part way from one to the other; the whole way while
    pointed at. */
 .lib-trans :is(i, b) {

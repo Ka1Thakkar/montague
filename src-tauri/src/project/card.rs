@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::model::{Clip, Track};
+use super::model::{Clip, MediaId, Track};
 use super::time::Time;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,6 +16,18 @@ pub enum Template {
     Text,
     /// Someone's name and who they are, low on the left.
     Name,
+    /// Where to go, such as a web address, with a smaller line above it, low
+    /// in the middle.
+    Link,
+    /// A ring round something in the picture, and what it is.
+    Callout,
+    /// What someone said, lighting up word by word, and who said it.
+    Quote,
+    /// Points under a heading, one coming on after the other. Each line of
+    /// the text is one.
+    List,
+    /// A photo over the whole frame, slowly growing, and what it shows.
+    Photo,
 }
 
 /// How a card comes on and goes off.
@@ -33,7 +45,8 @@ pub enum Motion {
 #[serde(rename_all = "camelCase")]
 pub struct Card {
     pub template: Template,
-    /// What it says: the words, or the name.
+    /// What it says: the words, the name, the address, the points or the
+    /// caption.
     #[serde(default)]
     pub text: String,
     /// The smaller line with it, for a template that has one. Not drawn when
@@ -42,6 +55,10 @@ pub struct Card {
     pub detail: String,
     #[serde(default)]
     pub motion: Motion,
+    /// The still image a photo card shows. Without one it is a plain
+    /// background. Only a photo card has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<MediaId>,
 }
 
 impl Card {
@@ -54,8 +71,13 @@ impl Card {
         let (text, detail) = match template {
             Template::Text => ("Your words here", ""),
             Template::Name => ("Name", "What they do"),
+            Template::Link => ("example.com", "Read more at"),
+            Template::Callout => ("What this is", ""),
+            Template::Quote => ("What they said, word for word", "Who said it"),
+            Template::List => ("First point\nSecond point\nThird point", "Heading"),
+            Template::Photo => ("What it shows", ""),
         };
-        Self { template, text: text.into(), detail: detail.into(), motion: Motion::default() }
+        Self { template, text: text.into(), detail: detail.into(), motion: Motion::default(), picture: None }
     }
 
     /// The nearest card that is allowed.
@@ -64,11 +86,12 @@ impl Card {
             Some((end, _)) => s[..end].to_string(),
             None => s,
         };
-        Self { text: short(self.text), detail: short(self.detail), ..self }
+        let picture = self.picture.filter(|&p| self.template == Template::Photo && p != MediaId::NONE);
+        Self { text: short(self.text), detail: short(self.detail), picture, ..self }
     }
 
     pub(super) fn valid(&self) -> bool {
-        [&self.text, &self.detail].iter().all(|s| s.chars().count() <= Self::LONGEST)
+        [&self.text, &self.detail].iter().all(|s| s.chars().count() <= Self::LONGEST) && (self.picture.is_none() || self.template == Template::Photo)
     }
 }
 
@@ -79,6 +102,8 @@ pub struct CardChange {
     pub text: Option<String>,
     pub detail: Option<String>,
     pub motion: Option<Motion>,
+    /// [`MediaId::NONE`] takes it off.
+    pub picture: Option<MediaId>,
 }
 
 impl CardChange {
@@ -88,12 +113,13 @@ impl CardChange {
             text: self.text.clone().unwrap_or(c.text),
             detail: self.detail.clone().unwrap_or(c.detail),
             motion: self.motion.unwrap_or(c.motion),
+            picture: self.picture.or(c.picture),
         }
     }
 
     /// Whether `other` changes the same things, to whatever values.
     pub fn same_fields(&self, other: &CardChange) -> bool {
-        let given = |c: &CardChange| [c.text.is_some(), c.detail.is_some(), c.motion.is_some()];
+        let given = |c: &CardChange| [c.text.is_some(), c.detail.is_some(), c.motion.is_some(), c.picture.is_some()];
         given(self) == given(other)
     }
 }

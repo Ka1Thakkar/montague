@@ -10,13 +10,14 @@ use std::time::Instant;
 use montague_lib::export::{Options, export};
 use montague_lib::preview::VideoFrame;
 use montague_lib::preview::cards::{self, Laid};
-use montague_lib::preview::decode::Media;
+use montague_lib::preview::decode::{self, Media};
 use montague_lib::preview::renderer::{Compositor, Image};
 use montague_lib::preview::timeline_video::TimelineVideo;
 use montague_lib::project::edit::Edge;
 use montague_lib::project::session::{Edit, NewTransition, PlacementChange, Session};
-use montague_lib::project::{Card, CardChange, Clip, Motion, OnScreen, Project, Template, TransitionKind};
+use montague_lib::project::{Card, CardChange, Clip, MediaId, Motion, OnScreen, Project, Template, TransitionKind};
 
+const ALL: [Template; 7] = [Template::Text, Template::Name, Template::Link, Template::Callout, Template::Quote, Template::List, Template::Photo];
 const WIDE: (u32, u32) = (1280, 720);
 const TALL: (u32, u32) = (720, 1280);
 /// Well after coming on, and well before going off.
@@ -92,8 +93,128 @@ fn what_a_card_says_fits_whatever_its_length_and_shape() {
 }
 
 #[test]
+fn the_other_cards_fit_too() {
+    let long = "A year later I had four hundred lines, and I remembered the books ".repeat(5);
+    let lines = "One\nTwo\nThree\nFour\nFive\nSix\nSeven\nEight\nNine\nTen\nEleven";
+    let said = ["Hi", "leaflogue.app/get", "Donaudampfschifffahrtsgesellschaftskapitänsmütze", lines, &long];
+    for frame in [WIDE, TALL, (1000, 1000)] {
+        for template in [Template::Link, Template::Callout, Template::Quote, Template::List, Template::Photo] {
+            for (text, detail) in said.iter().flat_map(|t| [(*t, ""), (*t, said[1]), (*t, *t)]) {
+                let what = format!("{template:?} {text:.20} with {detail:.10} in {frame:?}");
+                let laid = cards::lay_out(&card(template, text, detail).clamped(), frame);
+                let place = laid.place();
+                let (w, h) = (f64::from(frame.0), f64::from(frame.1));
+                if template != Template::Photo {
+                    assert!(place.x.abs() + place.width / 2.0 < 0.47 && place.y.abs() + place.height / 2.0 < 0.47, "{what}: {place:?}");
+                }
+                // Nothing is outside its box.
+                let drawn = laid.draw(laid.pose(RESTING), 0.5);
+                let (w, h) = (w / 2.0, h / 2.0);
+                let (left, top, right, bottom) = letters(&drawn);
+                let (dw, dh) = (f64::from(drawn.planes[0].width), f64::from(drawn.planes[0].height));
+                let (pw, ph) = if template == Template::Photo { (0.9 * w, 0.9 * h) } else { (place.width * w, place.height * h) };
+                assert!(f64::from(left) >= (dw - pw) / 2.0 - 2.0 && f64::from(right) <= (dw + pw) / 2.0 + 2.0, "{what}: {left} to {right} of {dw}, box {pw}");
+                assert!(f64::from(top) >= (dh - ph) / 2.0 - 2.0 && f64::from(bottom) <= (dh + ph) / 2.0 + 2.0, "{what}: {top} to {bottom} of {dh}, box {ph}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_ring_of_a_callout_is_in_the_middle_whatever_it_says() {
+    for frame in [WIDE, TALL, (1000, 1000)] {
+        for text in ["", "The note I lost", "A good deal more than would ever go on one line beside a ring"] {
+            let drawn_at = |laid: &Laid| {
+                let (drawn, place) = (at_rest(laid), laid.place());
+                // The ring is the lowest there is, and the leftmost beside
+                // its words.
+                let (_, _, _, bottom) = letters(&drawn);
+                f64::from(bottom) - f64::from(drawn.planes[0].height) / 2.0 + place.y * f64::from(frame.1)
+            };
+            let bare = drawn_at(&cards::lay_out(&card(Template::Callout, "", ""), frame));
+            let now = drawn_at(&cards::lay_out(&card(Template::Callout, text, ""), frame));
+            assert!((now - bare).abs() <= 2.0, "{text} in {frame:?}: {now}, {bare}");
+        }
+    }
+}
+
+#[test]
+fn points_come_on_one_after_the_other() {
+    let laid = cards::lay_out(&card(Template::List, "One\n\n  Two\nThree", "After every chapter"), WIDE);
+    let light = |since: f64| laid.draw(laid.pose(OnScreen { since, ..RESTING }), 0.5).planes[0].data.iter().filter(|&&v| v > 150).count();
+    // The heading, then each point, wherever the last has just arrived.
+    let lit = [0.55, 0.95, 1.4, 1.95].map(light);
+    assert!(lit[0] > 0 && lit.windows(2).all(|w| w[0] < w[1]), "{lit:?}");
+    assert_eq!(light(1.95), light(9.0), "all there");
+}
+
+#[test]
+fn a_photo_fills_its_card_and_slowly_grows() {
+    let dir = std::env::temp_dir().join(format!("montague-photos-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Red on the left and blue on the right, with a green middle.
+    let image = |name: &str, width: usize, height: usize| {
+        let mut ppm = format!("P6 {width} {height} 255\n").into_bytes();
+        ppm.extend((0..width * height).flat_map(|i| match i % width * 10 / width {
+            0..4 => [200, 0, 0],
+            4..6 => [0, 160, 0],
+            _ => [0, 0, 200],
+        }));
+        let path = dir.join(name);
+        std::fs::write(&path, ppm).unwrap();
+        decode::probe(&path).unwrap()
+    };
+    for probe in [image("wide.ppm", 900, 300), image("tall.ppm", 300, 900)] {
+        assert!(probe.still);
+        let mut session = with_card(Template::Photo, 4.0, CardChange { text: Some(String::new()), ..Default::default() });
+        session.import_unplaced(std::slice::from_ref(&probe)).unwrap();
+        let (photo, clip) = (*session.project().media.keys().next().unwrap(), clips(&session)[0].id);
+        let set = |s: &mut Session, picture| s.edit(&Edit::SetCard { clips: vec![clip], change: CardChange { picture: Some(picture), ..Default::default() } });
+        set(&mut session, photo).unwrap();
+        let at = |s: &Session, t: f64| composed(s.project(), t);
+        let pixel = |i: &Image, x: f64, y: f64| {
+            let at = ((f64::from(i.height - 1) * y) as u32 * i.width + (f64::from(i.width - 1) * x) as u32) as usize * 4;
+            [i.data[at + 2], i.data[at + 1], i.data[at]]
+        };
+        let there = at(&session, 2.0);
+        for (x, y) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+            let [red, _, blue] = pixel(&there, x, y);
+            assert!(if x == 0.0 { red > 150 } else { blue > 150 }, "it reaches the corner {x}, {y}: {red}, {blue}");
+        }
+        assert!(light(&at(&session, 0.0)) < light(&there) / 4 && light(&at(&session, 119.0 / 30.0)) < light(&there) / 4, "it comes and goes");
+        let green = |i: &Image| (0..i.width).filter(|&x| pixel(i, f64::from(x) / f64::from(i.width - 1), 0.5)[1] > 120).count();
+        let widths = [1.0, 2.0, 3.0].map(|t| green(&at(&session, t)));
+        assert!(widths[0] < widths[1] && widths[1] < widths[2], "it grows: {widths:?}");
+        // Placed smaller, it still ends where the card does.
+        session.edit(&Edit::Place { clips: vec![clip], change: PlacementChange { scale: Some(0.5), ..Default::default() }, reset: false, at: None }).unwrap();
+        let half = at(&session, 3.0);
+        for (x, y, inside) in [(0.26, 0.26, true), (0.74, 0.74, true), (0.24, 0.5, false), (0.76, 0.5, false), (0.5, 0.24, false), (0.5, 0.76, false)] {
+            assert_eq!(pixel(&half, x, y).iter().any(|&v| v > 120), inside, "at {x}, {y}");
+        }
+        // Cut in two it goes on growing.
+        let whole = [1.5, 2.0, 3.0].map(|t| (t, at(&session, t)));
+        session.edit(&Edit::Split { at: 2.0, clips: vec![clip] }).unwrap();
+        for (t, whole) in &whole {
+            assert_eq!(apart(&at(&session, *t), whole), 0, "cut, at {t}");
+        }
+        session.undo().unwrap();
+
+        // A file in a card is in use, until it is taken off again.
+        assert!(session.edit(&Edit::RemoveMedia { media: vec![photo] }).is_err());
+        assert!(set(&mut session, MediaId(999)).is_err(), "no such file");
+        set(&mut session, MediaId::NONE).unwrap();
+        assert_eq!(clips(&session)[0].card.as_ref().unwrap().picture, None);
+        session.edit(&Edit::RemoveMedia { media: vec![photo] }).unwrap();
+    }
+    // Other cards have none.
+    let named = with_card(Template::Name, 4.0, CardChange { picture: Some(MediaId(1)), ..Default::default() });
+    assert_eq!(clips(&named)[0].card.as_ref().unwrap().picture, None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn an_empty_card_draws() {
-    for template in [Template::Text, Template::Name] {
+    for template in ALL {
         for frame in [WIDE, (2, 2)] {
             let laid = cards::lay_out(&card(template, " \n ", ""), frame);
             assert!(laid.place().width.is_finite());
@@ -104,7 +225,7 @@ fn an_empty_card_draws() {
 
 #[test]
 fn a_card_comes_on_stays_and_goes_off() {
-    for template in [Template::Text, Template::Name] {
+    for template in ALL {
         let session = with_card(template, 4.0, CardChange::default());
         let at = |t: f64| light(&composed(session.project(), t));
         let (first, coming, there, going, last) = (at(0.0), at(0.3), at(2.0), at(3.8), at(119.0 / 30.0));
@@ -143,7 +264,7 @@ fn trimming_changes_how_long_it_stays_not_how_it_moves() {
 
 #[test]
 fn a_card_that_is_cut_in_two_plays_straight_through() {
-    for template in [Template::Text, Template::Name] {
+    for template in [Template::Text, Template::Name, Template::List] {
         let whole = with_card(template, 4.0, CardChange::default());
         let mut cut = with_card(template, 4.0, CardChange::default());
         // While it comes on, while it stays, and as it goes off.
@@ -249,7 +370,7 @@ fn what_is_typed_into_a_card_is_one_undo_step() {
 
 #[test]
 fn an_export_has_the_frames_the_preview_shows() {
-    for (i, template) in [Template::Text, Template::Name].into_iter().enumerate() {
+    for (i, template) in [Template::Text, Template::Name, Template::Callout].into_iter().enumerate() {
         let session = with_card(template, 1.5, CardChange::default());
         let project = Arc::new(session.project().clone());
         let out: PathBuf = std::env::temp_dir().join(format!("montague-cards-{}-{i}.mp4", std::process::id()));
@@ -284,6 +405,15 @@ fn pictures_of_cards() {
         ("text", card(Template::Text, "Read more. Forget less.", "")),
         ("text-long", card(Template::Text, long, "")),
         ("name", card(Template::Name, "Maya Rao", "Reads forty books a year")),
+        ("link", card(Template::Link, "leaflogue.app", "Try it free")),
+        ("link-long", card(Template::Link, "github.com/leaflogue/leaflogue/releases/latest", "Download it for Mac, Windows and Linux")),
+        ("callout", card(Template::Callout, "The note I lost", "")),
+        ("callout-long", card(Template::Callout, "The note I lost for a year, in the margin of page 212", "")),
+        ("quote", card(Template::Quote, "A book you can't recall is a book you haven't read yet.", "My grandfather")),
+        ("quote-long", card(Template::Quote, &format!("{long}. {long}."), "Someone with a good deal to say")),
+        ("list", card(Template::List, "One question\nOne line\nNothing else", "After every chapter")),
+        ("list-long", card(Template::List, "Write down the one question it left you with\nCopy out the one line you would read to a friend\nNothing else\nClose the book", "After every chapter")),
+        ("photo", card(Template::Photo, "My shelf, 2019", "")),
         ("name-long", card(Template::Name, "Dr. Maya Annapurna Rao-Fitzgerald", "Professor of comparative literature and author of eleven books")),
     ];
     for (shape, frame) in [("wide", (1920, 1080)), ("tall", (1080, 1920)), ("4k", (3840, 2160))] {
@@ -293,7 +423,7 @@ fn pictures_of_cards() {
             let laying = started.elapsed();
             let mut times = Vec::new();
             for i in 0..40 {
-                let pose = laid.pose(OnScreen { since: f64::from(i) / 30.0, until: 50.0, comes: true, goes: true });
+                let pose = laid.pose(OnScreen { since: f64::from(i) / 20.0, until: 50.0, comes: true, goes: true });
                 let started = Instant::now();
                 laid.draw(pose, 1.0);
                 times.push(started.elapsed().as_secs_f64() * 1e3);
@@ -307,9 +437,18 @@ fn pictures_of_cards() {
         for (name, card) in &said {
             let mut session = Session::default();
             session.edit(&Edit::SetFormat { width: frame.0, height: frame.1, rate: montague_lib::project::Rate { num: 30, den: 1 } }).unwrap();
-            let change = CardChange { text: Some(card.text.clone()), detail: Some(card.detail.clone()), motion: None };
+            let change = CardChange { text: Some(card.text.clone()), detail: Some(card.detail.clone()), motion: None, picture: None };
             session.edit(&Edit::AddCard { at: 0.0, length: None, template: card.template, card: change }).unwrap();
-            for (when, t) in [("coming", 0.3), ("there", 2.0)] {
+            if card.template == Template::Photo {
+                let mut ppm = b"P6 1600 1200 255\n".to_vec();
+                ppm.extend((0..1600 * 1200).flat_map(|i| [(90 + i % 1600 / 16) as u8, (120 + i / 1600 / 12) as u8, if (i / 160 + i / 1600 / 160) % 2 == 0 { 60 } else { 110 }]));
+                let path = PathBuf::from(&dir).join("photo.ppm");
+                std::fs::write(&path, ppm).unwrap();
+                session.import_unplaced(&[decode::probe(&path).unwrap()]).unwrap();
+                let (picture, clip) = (*session.project().media.keys().next().unwrap(), clips(&session)[0].id);
+                session.edit(&Edit::SetCard { clips: vec![clip], change: CardChange { picture: Some(picture), ..Default::default() } }).unwrap();
+            }
+            for (when, t) in [("coming", 0.6), ("there", 2.9)] {
                 let shown = TimelineVideo::new(Arc::new(session.project().clone())).seek(t, &|| false).unwrap().unwrap();
                 let black = VideoFrame::black(f64::from(frame.0) / f64::from(frame.1));
                 let grey = VideoFrame { planes: black.planes.map(|mut p| { p.data.fill(130); p }), ..VideoFrame::black(f64::from(frame.0) / f64::from(frame.1)) };

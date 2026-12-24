@@ -93,7 +93,10 @@ export function MediaBin({
   const [query, setQuery] = useState("");
   const uses = useMemo(() => {
     const count = new Map<number, number>();
-    for (const t of project.tracks) for (const c of t.clips) if (!isDrawn(c)) count.set(c.media, (count.get(c.media) ?? 0) + 1);
+    for (const t of project.tracks) for (const c of t.clips) {
+      const media = isDrawn(c) ? c.card?.picture : c.media;
+      if (media) count.set(media, (count.get(media) ?? 0) + 1);
+    }
     return count;
   }, [project]);
   const files = useMemo(
