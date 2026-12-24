@@ -14,10 +14,11 @@ use std::time::SystemTime;
 
 use super::decode::{self, Error};
 use super::frames::{FrameSource, Prepared, ready_bytes};
+use super::cards::{self, Laid, Pose};
 use super::titles::{self, Drawn};
 use super::lut::Cube;
 use super::{Effect, Layer, Look, Picture, Trying, VideoFrame};
-use crate::project::{Clip, ClipId, Direction, MediaId, Passage, Placement, Project, Rate, Speed, Time, Title, TrackKind, TransitionKind};
+use crate::project::{Card, Clip, ClipId, Direction, MediaId, OnScreen, Passage, Placement, Project, Rate, Speed, Time, Title, TrackKind, TransitionKind};
 
 /// Media files kept open at once, unless more are on screen together. Each
 /// holds a decoder and a frame cache.
@@ -71,6 +72,8 @@ struct Shot {
     clip: Clip,
     placement: Placement,
     effect: Effect,
+    /// For a card, where it is in coming on and going off.
+    on: Option<OnScreen>,
 }
 
 /// A clip on screen, played on from where it is.
@@ -105,6 +108,13 @@ struct Kept {
     drawn: Arc<Drawn>,
 }
 
+/// A card laid out, what for, and as it was last drawn.
+struct KeptCard {
+    card: Card,
+    laid: Arc<Laid>,
+    last: Option<(Pose, f64, Arc<VideoFrame>)>,
+}
+
 /// A LUT, and when its file was last written.
 struct ReadLut {
     lut: Arc<Cube>,
@@ -119,6 +129,7 @@ pub struct TimelineVideo {
     /// Still pictures, kept once decoded.
     stills: HashMap<MediaId, (PathBuf, Arc<VideoFrame>)>,
     titles: HashMap<ClipId, Kept>,
+    cards: HashMap<ClipId, KeptCard>,
     shapes: HashMap<MediaId, Shape>,
     paths: Option<MediaPaths>,
     tick: u64,
@@ -144,7 +155,7 @@ struct Cut {
     path: PathBuf,
     source_time: f64,
     still: bool,
-    /// The timeline's size, for drawing a title.
+    /// The timeline's size, for drawing a title or a card.
     frame: (u32, u32),
 }
 
@@ -152,6 +163,7 @@ enum Ready {
     Video(Prepared),
     Still(Arc<VideoFrame>),
     Title(Arc<Drawn>),
+    Card(Arc<Laid>),
 }
 
 /// A thread that opens and positions upcoming clips. Only the latest request
@@ -183,6 +195,8 @@ impl Preparer {
                     for cut in cuts {
                         let made = if let Some(title) = &cut.clip.title {
                             Some(Ready::Title(Arc::new(titles::draw(title, cut.frame, titles::density(cut.clip.placement.scale)))))
+                        } else if let Some(card) = &cut.clip.card {
+                            Some(Ready::Card(Arc::new(cards::lay_out(card, cut.frame))))
                         } else if cut.still {
                             decode::still(&cut.path).ok().map(|f| Ready::Still(Arc::new(f)))
                         } else {
@@ -227,7 +241,7 @@ impl TimelineVideo {
         let rate = project.settings.rate;
         let aspect = f64::from(project.settings.width) / f64::from(project.settings.height);
         let (mut sources, mut stills, mut drawn, mut shapes) = (Vec::new(), HashMap::new(), HashMap::new(), HashMap::new());
-        let (mut preparer, mut luts) = (None, HashMap::new());
+        let (mut preparer, mut luts, mut laid) = (None, HashMap::new(), HashMap::new());
         if let Some(previous) = previous {
             preparer = Some(previous.preparer);
             luts = previous.luts;
@@ -244,6 +258,7 @@ impl TimelineVideo {
             if frame_size(&previous.project) == frame_size(&project) {
                 drawn = previous.titles;
                 drawn.retain(|id, _| project.clip(*id).is_some());
+                laid = previous.cards;
             }
             // A proxy has the shape of the file it stands for.
             shapes = previous.shapes;
@@ -257,6 +272,7 @@ impl TimelineVideo {
             sources,
             stills,
             titles: drawn,
+            cards: laid,
             shapes,
             paths,
             tick: 0,
@@ -321,7 +337,7 @@ impl TimelineVideo {
                             Some((id, Trying::Grade(g))) if *id == c.id => Clip { grade: g.clone(), ..c.clone() },
                             _ => c.clone(),
                         };
-                        (Shot { placement: clip.placement, clip, effect: Effect::default() }, passage)
+                        (Shot { placement: clip.placement, on: tr.on_screen(&clip, middle), clip, effect: Effect::default() }, passage)
                     })
                     .collect();
                 if let [(new, Some(p)), (old, Some(_))] = &mut shots[..]
@@ -356,6 +372,10 @@ impl TimelineVideo {
     fn shape(&self, clip: &Clip) -> Shape {
         if let Some(title) = &clip.title {
             return Shape { aspect: self.aspect, solid: title.solid() };
+        }
+        // See-through as it comes and goes, so what is below is kept going.
+        if clip.card.is_some() {
+            return Shape { aspect: self.aspect, solid: false };
         }
         let imported = || self.project.media.get(&clip.media).and_then(|m| m.aspect).map(|aspect| Shape { aspect, solid: true });
         self.shapes.get(&clip.media).copied().or_else(imported).unwrap_or(Shape { aspect: self.aspect, solid: true })
@@ -396,9 +416,9 @@ impl TimelineVideo {
         }
     }
 
-    /// The file `clip` is decoded from; none for a title.
+    /// The file `clip` is decoded from; none for a title or a card.
     fn path_of(&self, clip: &Clip) -> Result<PathBuf, Error> {
-        if clip.title.is_some() {
+        if clip.is_drawn() {
             return Ok(PathBuf::new());
         }
         let original = &self.project.media.get(&clip.media).ok_or(Error::StreamNotFound)?.path;
@@ -492,7 +512,7 @@ impl TimelineVideo {
             let at = (edge.0 + frame.0 - 1).div_euclid(frame.0);
             let t = Time::from_frames(at, self.rate);
             let mut coming = self.seen_at(t);
-            coming.retain(|c| !self.playing.iter().any(|p| p.clip == c.id) && !self.stills.contains_key(&c.media) && self.kept_title(c).is_none());
+            coming.retain(|c| !self.playing.iter().any(|p| p.clip == c.id) && !self.stills.contains_key(&c.media) && self.kept_title(c).is_none() && self.kept_card(c).is_none());
             if coming.is_empty() {
                 continue;
             }
@@ -530,9 +550,17 @@ impl TimelineVideo {
             let clip = &shot.clip;
             let was = before.iter().position(|p| p.clip == clip.id).map(|i| before.swap_remove(i));
             let mut own_size = None;
+            let mut placement = shot.placement;
             let got = if let Some(title) = &clip.title {
                 let (got, size) = self.title_frame(clip, title, index, &clips);
                 own_size = Some(size);
+                got
+            } else if let (Some(card), Some(on)) = (&clip.card, shot.on) {
+                let (got, laid) = self.card_frame(clip, card, on, index, &on_screen);
+                own_size = Some(laid.size());
+                // Moving a card moves it from its own place.
+                let place = laid.place();
+                placement = Placement { x: placement.x + place.x, y: placement.y + place.y, ..placement };
                 got
             } else if self.project.is_still(clip) {
                 self.still_frame(clip, index, &clips)?
@@ -551,11 +579,11 @@ impl TimelineVideo {
             prepared |= got.prepared;
             let frame = got.playing.frame.clone();
             self.playing.push(got.playing);
-            if clip.title.is_none() {
+            if !clip.is_drawn() {
                 self.shapes.insert(clip.media, Shape { aspect: frame.display_aspect, solid: frame.alpha.is_none() });
             }
             let look = self.look(clip);
-            layers.push(Layer { frame, placement: shot.placement, own_size, look, effect: shot.effect });
+            layers.push(Layer { frame, placement, own_size, look, effect: shot.effect });
             // Now known for sure.
             if self.likely_covers(shot) {
                 break;
@@ -626,6 +654,37 @@ impl TimelineVideo {
         }
         self.titles.insert(clip.id, Kept { title: title.clone(), density, drawn: drawn.clone() });
         got(&drawn, false, prepared)
+    }
+
+    /// `clip`'s card as last laid out, if it still says the same.
+    fn kept_card(&self, clip: &Clip) -> Option<&KeptCard> {
+        self.cards.get(&clip.id).filter(|k| clip.card.as_ref() == Some(&k.card))
+    }
+
+    /// `clip`'s card as it is `on` screen. It is drawn anew only while it
+    /// moves.
+    fn card_frame(&mut self, clip: &Clip, card: &Card, on: OnScreen, index: i64, on_screen: &[ClipId]) -> (Got, Arc<Laid>) {
+        let mut prepared = false;
+        if self.kept_card(clip).is_none() {
+            let laid = match self.take_prepared(clip, index) {
+                Some((_, Ready::Card(laid))) => {
+                    prepared = true;
+                    laid
+                }
+                _ => Arc::new(cards::lay_out(card, frame_size(&self.project))),
+            };
+            // Laying one out again is quick; the pictures are large.
+            self.cards.retain(|id, _| on_screen.contains(id));
+            self.cards.insert(clip.id, KeptCard { card: card.clone(), laid, last: None });
+        }
+        let kept = self.cards.get_mut(&clip.id).expect("just laid out");
+        let (pose, density) = (kept.laid.pose(on), titles::density(clip.placement.scale));
+        let last = kept.last.take().filter(|(p, d, _)| *p == pose && *d == density);
+        let cached = last.is_some();
+        let frame = last.map_or_else(|| kept.laid.draw(pose, density), |(.., frame)| frame);
+        kept.last = Some((pose, density, frame.clone()));
+        let playing = Playing { clip: clip.id, frame, ahead: None, ended: true };
+        (Got { playing, exact: true, decoded: u32::from(!cached), cached, prepared }, kept.laid.clone())
     }
 
     fn still_frame(&mut self, clip: &Clip, index: i64, on_screen: &[Clip]) -> Result<Got, Error> {

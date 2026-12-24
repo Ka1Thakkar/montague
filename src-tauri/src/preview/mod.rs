@@ -11,6 +11,7 @@
 //! - render: owns the wgpu device; draws the latest frame.
 
 pub mod audio;
+pub mod cards;
 pub mod decode;
 pub mod frames;
 pub mod timeline_audio;
@@ -44,7 +45,7 @@ pub struct Plane {
     pub height: u32,
 }
 
-/// A planar YUV frame: 4:2:0 when decoded, and 4:4:4 for a title.
+/// A planar YUV frame: 4:2:0 when decoded, and 4:4:4 for a title or a card.
 pub struct VideoFrame {
     pub planes: [Plane; 3],
     /// Presentation time in seconds.
@@ -73,7 +74,7 @@ pub struct Layer {
     pub frame: Arc<VideoFrame>,
     pub placement: Placement,
     /// How big it is at a scale of 1, as parts of the timeline's frame, for
-    /// a title. Footage is fitted in the frame instead.
+    /// a title or a card. Footage is fitted in the frame instead.
     pub own_size: Option<(f64, f64)>,
     pub look: Look,
     pub effect: Effect,
@@ -527,6 +528,12 @@ pub async fn title_fonts() -> Vec<String> {
 #[tauri::command]
 pub async fn title_size(title: crate::project::Title, width: u32, height: u32) -> (f64, f64) {
     titles::inner_size(&title, (width.max(1), height.max(1)))
+}
+
+/// Where `card` is in a frame of this size, and how big.
+#[tauri::command]
+pub async fn card_place(card: crate::project::Card, width: u32, height: u32) -> cards::Place {
+    cards::lay_out(&card.clamped(), (width.max(1), height.max(1))).place()
 }
 
 /// Draws `clip` as if it were placed like this, until the project next

@@ -19,6 +19,7 @@ use super::model::{Clip, ClipId, Crop, EditError, History, Level, Media, MediaId
 use super::store::{self, StoreError};
 use super::speed::Speed;
 use super::subtitles::{self, NewLine, Spoken, Stretch, Subtitles};
+use super::card::{Card, CardChange, Template};
 use super::time::{Rate, Time};
 use super::title::{Color, Title, TitleChange, TitleStyle};
 use super::transition::{Direction, Transition, TransitionKind};
@@ -27,8 +28,9 @@ pub const PROJECT_EXTENSION: &str = "montague";
 
 const TYPING_LABEL: &str = "Typing";
 const TITLE_LABEL: &str = "Change Title";
+const CARD_LABEL: &str = "Change Card";
 
-/// How long a new title shows for, seconds.
+/// How long a new title or card shows for, seconds.
 const TITLE_SECS: f64 = 4.0;
 
 /// How long a new transition takes, seconds.
@@ -183,6 +185,19 @@ pub enum Edit {
     },
     /// Changes what titles say or how they look.
     SetTitle { clips: Vec<ClipId>, change: Box<TitleChange> },
+    /// Adds a card over what is on the timeline at `at`, on a track chosen
+    /// as for `Overlay`: the template's own words, then `card`'s.
+    AddCard {
+        at: f64,
+        /// Seconds; [`TITLE_SECS`] when not given.
+        #[serde(default)]
+        length: Option<f64>,
+        template: Template,
+        #[serde(default)]
+        card: CardChange,
+    },
+    /// Changes what cards say or how they move.
+    SetCard { clips: Vec<ClipId>, change: CardChange },
     /// Sets how clips come on at their start, or go off at their end; `None`
     /// is all at once. Where two clips meet there is one transition between
     /// them, set from either side.
@@ -551,6 +566,8 @@ enum Typed {
     Script(ScriptId),
     /// These titles, in these ways.
     Titles(Vec<ClipId>, TitleChange),
+    /// These cards, in these ways.
+    Cards(Vec<ClipId>, CardChange),
 }
 
 impl Typed {
@@ -559,6 +576,7 @@ impl Typed {
         match (self, next) {
             (Typed::Script(a), Typed::Script(b)) => a == b,
             (Typed::Titles(a, was), Typed::Titles(b, is)) => a == b && was.same_fields(is),
+            (Typed::Cards(a, was), Typed::Cards(b, is)) => a == b && was.same_fields(is),
             _ => false,
         }
     }
@@ -849,8 +867,9 @@ impl Session {
     pub fn edit(&mut self, edit: &Edit) -> Result<(), SessionError> {
         let (label, ops) = edit_ops(&self.project, edit)?;
         match edit {
-            Edit::SetTitle { .. } if ops.is_empty() => Ok(()),
+            Edit::SetTitle { .. } | Edit::SetCard { .. } if ops.is_empty() => Ok(()),
             Edit::SetTitle { clips, change } => self.type_into(Typed::Titles(clips.clone(), (**change).clone()), label, ops),
+            Edit::SetCard { clips, change } => self.type_into(Typed::Cards(clips.clone(), change.clone()), label, ops),
             _ => self.commit(label, ops),
         }
     }
@@ -1060,6 +1079,8 @@ pub(super) fn edit_ops(project: &Project, edit: &Edit) -> Result<(&'static str, 
         Edit::RemoveMedia { media } => ("Remove Media", remove_media(project, media)?),
         Edit::AddTitle { at, length, style, title, change } => ("Add Title", add_title(project, *at, *length, *style, title, change)?),
         Edit::SetTitle { clips, change } => (TITLE_LABEL, set_title(project, clips, change)?),
+        Edit::AddCard { at, length, template, card } => ("Add Card", add_card(project, *at, *length, *template, card)?),
+        Edit::SetCard { clips, change } => (CARD_LABEL, set_card(project, clips, change)?),
         Edit::SetTransition { clips, edge, transition } => {
             (if transition.is_some() { "Transition" } else { "Remove Transition" }, set_transition(project, clips, *edge, *transition)?)
         }
@@ -1177,9 +1198,9 @@ fn grade(project: &Project, clips: &[ClipId], change: &GradeChange, reset: bool,
     let mut ids = clips.to_vec();
     ids.sort();
     ids.dedup();
-    // Titles have colours of their own.
+    // Titles and cards have colours of their own.
     let seen: Vec<(TrackId, &Clip)> =
-        ids.iter().filter_map(|&id| project.clip(id)).filter(|(t, c)| t.kind == TrackKind::Video && c.title.is_none()).map(|(t, c)| (t.id, c)).collect();
+        ids.iter().filter_map(|&id| project.clip(id)).filter(|(t, c)| t.kind == TrackKind::Video && !c.is_drawn()).map(|(t, c)| (t.id, c)).collect();
     if seen.is_empty() {
         return Err(SessionError::Nothing("no selected clip has a picture to colour"));
     }
@@ -1332,6 +1353,7 @@ fn overlay(project: &Project, media: MediaId, at: f64, from: Option<f64>, length
         placement: Default::default(),
         grade: Default::default(),
         title: None,
+        card: None,
         enter: None,
         exit: None,
         speed: Default::default(),
@@ -1417,17 +1439,28 @@ fn lay_on_top(project: &Project, clip: Clip) -> Result<Vec<Op>, SessionError> {
 }
 
 fn add_title(project: &Project, at: f64, length: Option<f64>, style: TitleStyle, title: &TitleChange, change: &PlacementChange) -> Result<Vec<Op>, SessionError> {
-    let length = length.unwrap_or(TITLE_SECS);
-    if [at, length].iter().any(|v| !v.is_finite() || *v > 1e6) {
-        return Err(SessionError::Nothing("times must be seconds on a timeline"));
-    }
+    let blank = drawn_clip(project, at, length)?;
     let (made, placement) = style.title();
     let (title, placement) = (title.of(made), change.of(placement));
     if !title.is_finite() || !placement.is_finite() {
         return Err(SessionError::Nothing("a title's sizes and position must be numbers"));
     }
+    lay_on_top(project, Clip { placement: placement.clamped(), title: Some(title.clamped()), ..blank })
+}
+
+fn add_card(project: &Project, at: f64, length: Option<f64>, template: Template, change: &CardChange) -> Result<Vec<Op>, SessionError> {
+    let blank = drawn_clip(project, at, length)?;
+    lay_on_top(project, Clip { card: Some(change.of(Card::new(template)).clamped()), ..blank })
+}
+
+/// A clip with no media behind it, for a title or a card to go in.
+fn drawn_clip(project: &Project, at: f64, length: Option<f64>) -> Result<Clip, SessionError> {
+    let length = length.unwrap_or(TITLE_SECS);
+    if [at, length].iter().any(|v| !v.is_finite() || *v > 1e6) {
+        return Err(SessionError::Nothing("times must be seconds on a timeline"));
+    }
     let rate = project.settings.rate;
-    let clip = Clip {
+    Ok(Clip {
         id: ClipId(project.new_id()),
         media: MediaId::NONE,
         start: snap(at, rate),
@@ -1435,16 +1468,35 @@ fn add_title(project: &Project, at: f64, length: Option<f64>, style: TitleStyle,
         duration: snap(length, rate).max(rate.frame()),
         sound: false,
         level: Default::default(),
-        placement: placement.clamped(),
+        placement: Default::default(),
         grade: Default::default(),
-        title: Some(title.clamped()),
+        title: None,
+        card: None,
         enter: None,
         exit: None,
         speed: Default::default(),
         keys: Default::default(),
         spoken: None,
-    };
-    lay_on_top(project, clip)
+    })
+}
+
+fn set_card(project: &Project, clips: &[ClipId], change: &CardChange) -> Result<Vec<Op>, SessionError> {
+    let mut ids = clips.to_vec();
+    ids.sort();
+    ids.dedup();
+    let mut ops = Vec::new();
+    let mut changed = false;
+    for (track, c) in ids.iter().filter_map(|&id| project.clip(id)) {
+        let Some(now) = &c.card else { continue };
+        let card = change.of(now.clone()).clamped();
+        changed |= card != *now;
+        ops.push(Op::SetClip { track: track.id, clip: Clip { card: Some(card), ..c.clone() } });
+    }
+    if ops.is_empty() {
+        return Err(SessionError::Nothing("no selected clip is a card"));
+    }
+    // All of them, as for titles.
+    Ok(if changed { ops } else { Vec::new() })
 }
 
 fn set_title(project: &Project, clips: &[ClipId], change: &TitleChange) -> Result<Vec<Op>, SessionError> {
@@ -1728,6 +1780,7 @@ fn set_subtitles(project: &Project, add: &[NewLine], remove: &[ClipId], ends: &[
             placement: look.placement,
             grade: Default::default(),
             title: Some(Title { text: line.text.clone(), ..look.title.clone() }.clamped()),
+            card: None,
             enter: None,
             exit: None,
             speed: Default::default(),

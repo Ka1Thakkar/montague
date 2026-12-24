@@ -5,7 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { position } from "./playback";
 import { useShared } from "./shared";
-import type { Clip, Edit, Grade, GradeChange, Placement, PlacementChange, Project, Title } from "./project";
+import { isDrawn, type Clip, type Edit, type Grade, type GradeChange, type Placement, type PlacementChange, type Project } from "./project";
 
 export const FILLING: Placement = { x: 0, y: 0, scale: 1, rotation: 0, opacity: 1, crop: { left: 0, top: 0, right: 0, bottom: 0 } };
 export const SMALLEST = 0.01;
@@ -28,25 +28,31 @@ export function sizeIn(scale: number, picture: number, frame: number) {
   return picture > frame ? { width: scale, height: (scale * frame) / picture } : { width: (scale * picture) / frame, height: scale };
 }
 
-/// How big `title`'s box is at a scale of 1, as parts of the frame's width
-/// and height; null until it is known.
-export function useTitleSize(title: Title | undefined, settings: { width: number; height: number } | undefined) {
-  const [size, setSize] = useState<{ width: number; height: number } | null>(null);
+/// The box of something Montague draws: how big it is at a scale of 1, as
+/// parts of the frame's width and height, and how far its middle is from the
+/// frame's when it hasn't been moved. A card's place is its template's.
+export type OwnBox = { width: number; height: number; x: number; y: number };
+
+/// `clip`'s box, if it is a title or a card; null until it is known.
+export function useOwnBox(clip: Clip | null, settings: { width: number; height: number } | undefined) {
+  const [box, setBox] = useState<OwnBox | null>(null);
   const [width, height] = [settings?.width, settings?.height];
-  // The project is a new object after every edit; the title often isn't
+  // The project is a new object after every edit; what it says often isn't
   // any different.
-  const key = title && JSON.stringify(title);
+  const key = clip && isDrawn(clip) ? JSON.stringify({ title: clip.title, card: clip.card }) : null;
   useEffect(() => {
-    if (!key) return setSize(null);
+    if (!key) return setBox(null);
     let alive = true;
-    invoke<[number, number]>("title_size", { title: JSON.parse(key), width, height })
-      .then(([width, height]) => alive && setSize({ width, height }))
-      .catch(() => alive && setSize(null));
+    const { title, card } = JSON.parse(key);
+    const asked = card
+      ? invoke<OwnBox>("card_place", { card, width, height })
+      : invoke<[number, number]>("title_size", { title, width, height }).then(([width, height]) => ({ width, height, x: 0, y: 0 }));
+    asked.then((box) => alive && setBox(box)).catch(() => alive && setBox(null));
     return () => {
       alive = false;
     };
   }, [key, width, height]);
-  return size;
+  return box;
 }
 
 /// The scale at which a picture just fills the frame, leaving no bars.

@@ -6,7 +6,7 @@ import { onTime, position, usePlayback } from "./playback";
 import type { Span } from "./review";
 import type { Carried } from "./carry";
 import { joins, passages, suits, type Join } from "./transitions";
-import { baseName, Clip, clipName, sourceOut, speedName, speedOf, type Cut, type Edit, filled, FLICKS_PER_SECOND, markerTimes, type Media, Project, secs, Track } from "./project";
+import { isDrawn, baseName, Clip, clipName, sourceOut, speedName, speedOf, type Cut, type Edit, filled, FLICKS_PER_SECOND, markerTimes, type Media, Project, secs, Track } from "./project";
 
 /// Width of the track name column, px.
 const HEAD = 128;
@@ -20,7 +20,7 @@ const LABEL_GAP = 90;
 const STEPS = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800, 3600];
 /// A drag snaps to the playhead and clip edges within this distance, px.
 const SNAP_PX = 8;
-/// How long a title is when it's added, seconds (see session.rs).
+/// How long a title or a card is when it's added, seconds (see session.rs).
 const TITLE_SECS = 4;
 /// A press on a clip becomes a drag after moving this far, px.
 const DRAG_PX = 3;
@@ -80,7 +80,7 @@ function role(track: Track, tracks: Track[]): keyof typeof ROW {
   if (track.kind === "audio") return track === tracks.find((t) => t.kind === "audio") ? "sound" : "music";
   if (track.subtitles) return "subtitles";
   if (track === last(tracks.filter((t) => t.kind === "video"))) return "main";
-  return track.clips.length && track.clips.every((c) => c.title) ? "titles" : "video";
+  return track.clips.length && track.clips.every(isDrawn) ? "titles" : "video";
 }
 
 /// How far in the timeline is zoomed: all of it on the left, single frames
@@ -213,7 +213,7 @@ const ClipBlock = memo(function ClipBlock({
   fps: number;
   onGrab: (e: React.PointerEvent, clip: Clip, track: number, part: Part) => void;
 } & Pick<Props, "onSeek" | "onSelect" | "onEdit">) {
-  const isTitle = clip.title !== undefined;
+  const isTitle = isDrawn(clip);
   const width = Math.max(2, length * pps - 1);
   const sound = kind === "video" && clip.sound && (media?.hasAudio ?? false) && speedOf(clip) !== 0;
   const narrow = width < NARROW;
@@ -471,7 +471,7 @@ export function Timeline({ project, duration, fps, selection, onSelect, onSeek, 
           near = Math.abs(p - edge);
           by = p - edge;
         }
-    // A title goes on top wherever it's let go.
+    // A title or a card goes on top wherever it's let go.
     return { track: (media && track?.id) ?? null, at: at + by };
   };
 
@@ -550,7 +550,7 @@ export function Timeline({ project, duration, fps, selection, onSelect, onSeek, 
       const prevEnd = index > 0 ? secs(track.clips[index - 1].start + track.clips[index - 1].duration) : 0;
       const nextStart = index + 1 < track.clips.length ? secs(track.clips[index + 1].start) : Infinity;
       const speed = speedOf(clip);
-      const still = media?.still || clip.title !== undefined || speed === 0;
+      const still = media?.still || isDrawn(clip) || speed === 0;
       // How much more there is to show before and after what it plays.
       const [before, after] = [secs(clip.sourceIn), media ? secs(media.duration - sourceOut(clip)) : 0].map((s) => s / Math.abs(speed));
       const mediaEnd = still ? Infinity : end + (speed < 0 ? before : after);

@@ -10,6 +10,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use super::card::Card;
 use super::keys::Keys;
 use super::speed::Speed;
 use super::subtitles::{Spoken, Subtitles};
@@ -19,8 +20,8 @@ use super::title::Title;
 use super::transition::Transition;
 
 /// 2 added scripts, 3 titles, whose clips have no media, 4 transitions,
-/// 5 speeds, 6 colour, 7 keyframes, and 8 subtitles.
-pub const FORMAT_VERSION: u32 = 8;
+/// 5 speeds, 6 colour, 7 keyframes, 8 subtitles, and 9 cards.
+pub const FORMAT_VERSION: u32 = 9;
 
 /// Ids fit in 53 bits so they survive a round trip through JavaScript
 /// numbers in the UI.
@@ -62,7 +63,7 @@ id!(ScriptId, "script-");
 id!(MarkerId, "marker-");
 
 impl MediaId {
-    /// What a title's clip has for media. No file ever gets this id.
+    /// What the clip of a title or a card has for media. No file ever gets this id.
     pub const NONE: Self = Self(0);
 }
 
@@ -232,12 +233,12 @@ pub struct Track {
     pub clips: Vec<Clip>,
 }
 
-/// A span of media, or a title, placed on a track.
+/// A span of media, a title or a card, placed on a track.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Clip {
     pub id: ClipId,
-    /// [`MediaId::NONE`] for a title.
+    /// [`MediaId::NONE`] for a title or a card.
     pub media: MediaId,
     /// Where the clip starts on the timeline.
     pub start: Time,
@@ -266,6 +267,9 @@ pub struct Clip {
     /// The words it shows, for a title, which has no media.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<Title>,
+    /// What it shows, for a card, which has no media either.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<Card>,
     /// How it comes on, from the clip before it when they meet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enter: Option<Transition>,
@@ -401,6 +405,12 @@ fn yes() -> bool {
 impl Clip {
     pub fn end(&self) -> Time {
         self.start + self.duration
+    }
+
+    /// Whether Montague draws its picture, as for a title or a card, rather
+    /// than it coming from a file.
+    pub fn is_drawn(&self) -> bool {
+        self.title.is_some() || self.card.is_some()
     }
 
     /// The media time shown at timeline time `t`, if the clip covers it.
@@ -558,6 +568,7 @@ pub enum EditError {
     Overlap { clip: ClipId, with: ClipId },
     BadRange(ClipId),
     BadTitle(ClipId),
+    BadCard(ClipId),
     WrongTrackKind { clip: ClipId, track: TrackId },
     /// Only titles go on the track with the subtitles.
     NotASubtitle(ClipId),
@@ -584,6 +595,7 @@ impl fmt::Display for EditError {
             EditError::Overlap { clip, with } => write!(f, "{clip} would overlap {with}"),
             EditError::BadRange(id) => write!(f, "{id} has an empty range or one outside its media"),
             EditError::BadTitle(id) => write!(f, "{id} has a title that can't be drawn"),
+            EditError::BadCard(id) => write!(f, "{id} has a card that can't be drawn"),
             EditError::WrongTrackKind { clip, track } => write!(f, "{clip}'s media has nothing to play on {track}"),
             EditError::NotASubtitle(_) => write!(f, "only subtitles go on the subtitles track"),
             EditError::BadTrackIndex(i) => write!(f, "no track position {i}"),
@@ -640,10 +652,10 @@ impl Project {
         self.find_clip(id).map(|(t, c)| (&self.tracks[t], &self.tracks[t].clips[c]))
     }
 
-    /// Whether `clip` shows one picture that doesn't move, a still's or a
-    /// title's, so it can be any length.
+    /// Whether `clip` shows one picture that doesn't move, a still's, a
+    /// title's or a card's, so it can be any length.
     pub fn is_still(&self, clip: &Clip) -> bool {
-        clip.title.is_some() || self.media.get(&clip.media).is_some_and(|m| m.still)
+        clip.is_drawn() || self.media.get(&clip.media).is_some_and(|m| m.still)
     }
 
     /// Whether `clip`'s media has sound to play at its speed, whether or not
@@ -686,7 +698,7 @@ impl Project {
 
     /// Whether something fills placeholder `marker` wherever it shows:
     /// another file's picture covers the whole of its length there. Titles
-    /// over it don't count.
+    /// and cards over it don't count.
     pub fn filled(&self, marker: &Marker) -> bool {
         let Some(length) = marker.length else { return false };
         let times = self.marker_times(marker);
@@ -699,7 +711,7 @@ impl Project {
                     .iter()
                     .filter(|t| t.kind == TrackKind::Video)
                     .flat_map(|t| &t.clips)
-                    .filter(|c| c.title.is_none() && c.media != marker.media && c.end() > start && c.start < end)
+                    .filter(|c| !c.is_drawn() && c.media != marker.media && c.end() > start && c.start < end)
                     .map(|c| (c.start, c.end()))
                     .collect();
                 spans.sort();
@@ -734,14 +746,20 @@ impl Project {
             return Err(EditError::NotASubtitle(clip.id));
         }
         // What there is to show and hear, and until when.
-        let (has_video, has_audio, media_end) = match &clip.title {
-            Some(title) => {
+        let (has_video, has_audio, media_end) = match (&clip.title, &clip.card) {
+            (Some(title), None) => {
                 if clip.media != MediaId::NONE || clip.sound || !title.valid() {
                     return Err(EditError::BadTitle(clip.id));
                 }
                 (true, false, None)
             }
-            None => {
+            (title, Some(card)) => {
+                if title.is_some() || clip.media != MediaId::NONE || clip.sound || !card.valid() {
+                    return Err(EditError::BadCard(clip.id));
+                }
+                (true, false, None)
+            }
+            (None, None) => {
                 let media = self.media.get(&clip.media).ok_or(EditError::UnknownMedia(clip.media))?;
                 (media.has_video, media.has_audio, (!media.still).then_some(media.duration))
             }
@@ -1098,7 +1116,7 @@ mod tests {
     }
 
     fn clip(id: u64, media: MediaId, start: i64, source_in: i64, duration: i64) -> Clip {
-        Clip { id: ClipId(id), media, start: Time(start), source_in: Time(source_in), duration: Time(duration), sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, enter: None, exit: None, speed: Default::default(), keys: Default::default(), spoken: None }
+        Clip { id: ClipId(id), media, start: Time(start), source_in: Time(source_in), duration: Time(duration), sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, card: None, enter: None, exit: None, speed: Default::default(), keys: Default::default(), spoken: None }
     }
 
     #[test]

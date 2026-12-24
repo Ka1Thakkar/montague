@@ -1,0 +1,136 @@
+//! Cards: graphics from a template, such as someone's name or a line of
+//! large words, that come on and go off by themselves. A card is a clip of
+//! its own with no media behind it, like a title, but what is kept is what
+//! it says and which template it is, not how it is drawn.
+
+use serde::{Deserialize, Serialize};
+
+use super::model::{Clip, Track};
+use super::time::Time;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Template {
+    /// Large words over the whole frame, coming on one after the other.
+    #[default]
+    Text,
+    /// Someone's name and who they are, low on the left.
+    Name,
+}
+
+/// How a card comes on and goes off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Motion {
+    #[default]
+    Calm,
+    Snappy,
+    /// All at once.
+    None,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Card {
+    pub template: Template,
+    /// What it says: the words, or the name.
+    #[serde(default)]
+    pub text: String,
+    /// The smaller line with it, for a template that has one. Not drawn when
+    /// empty.
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub motion: Motion,
+}
+
+impl Card {
+    /// The most characters each of its texts can have. Longer ones wouldn't
+    /// be readable, as they are made to fit.
+    pub const LONGEST: usize = 300;
+
+    /// A new one, with words to write over.
+    pub fn new(template: Template) -> Self {
+        let (text, detail) = match template {
+            Template::Text => ("Your words here", ""),
+            Template::Name => ("Name", "What they do"),
+        };
+        Self { template, text: text.into(), detail: detail.into(), motion: Motion::default() }
+    }
+
+    /// The nearest card that is allowed.
+    pub fn clamped(self) -> Self {
+        let short = |s: String| match s.char_indices().nth(Self::LONGEST) {
+            Some((end, _)) => s[..end].to_string(),
+            None => s,
+        };
+        Self { text: short(self.text), detail: short(self.detail), ..self }
+    }
+
+    pub(super) fn valid(&self) -> bool {
+        [&self.text, &self.detail].iter().all(|s| s.chars().count() <= Self::LONGEST)
+    }
+}
+
+/// Changes to a [`Card`]. What is left out stays as it is.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CardChange {
+    pub text: Option<String>,
+    pub detail: Option<String>,
+    pub motion: Option<Motion>,
+}
+
+impl CardChange {
+    pub fn of(&self, c: Card) -> Card {
+        Card {
+            template: c.template,
+            text: self.text.clone().unwrap_or(c.text),
+            detail: self.detail.clone().unwrap_or(c.detail),
+            motion: self.motion.unwrap_or(c.motion),
+        }
+    }
+
+    /// Whether `other` changes the same things, to whatever values.
+    pub fn same_fields(&self, other: &CardChange) -> bool {
+        let given = |c: &CardChange| [c.text.is_some(), c.detail.is_some(), c.motion.is_some()];
+        given(self) == given(other)
+    }
+}
+
+/// Where a card is in its time on screen at some moment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OnScreen {
+    /// Since it started, and until it ends, seconds.
+    pub since: f64,
+    pub until: f64,
+    /// Whether it comes on and goes off by itself. Where a transition does
+    /// that, it doesn't.
+    pub comes: bool,
+    pub goes: bool,
+}
+
+impl Track {
+    /// Where the card `clip` of this track is in its time on screen at `t`.
+    /// Clips of the same card that follow right on from each other, as after
+    /// a split, are one card.
+    pub fn on_screen(&self, clip: &Clip, t: Time) -> Option<OnScreen> {
+        let card = clip.card.as_ref()?;
+        let at = self.clips.iter().position(|c| c.id == clip.id)?;
+        let goes_on = |a: &Clip, b: &Clip| a.end() == b.start && b.enter.is_none() && [a, b].iter().all(|c| c.card.as_ref() == Some(card));
+        let (mut first, mut last) = (at, at);
+        while first > 0 && goes_on(&self.clips[first - 1], &self.clips[first]) {
+            first -= 1;
+        }
+        while self.clips.get(last + 1).is_some_and(|next| goes_on(&self.clips[last], next)) {
+            last += 1;
+        }
+        let next_comes = self.clips.get(last + 1).filter(|next| next.start == self.clips[last].end()).and_then(|next| next.enter);
+        Some(OnScreen {
+            since: (t - self.clips[first].start).max(Time::ZERO).as_secs_f64(),
+            until: (self.clips[last].end() - t).max(Time::ZERO).as_secs_f64(),
+            comes: self.clips[first].enter.is_none(),
+            goes: self.clips[last].exit.is_none() && next_comes.is_none(),
+        })
+    }
+}

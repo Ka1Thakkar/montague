@@ -13,16 +13,20 @@ const CORNERS = ["nw", "ne", "se", "sw"] as const;
 export function Placer({
   frame,
   size,
+  home = { x: 0, y: 0 },
   view,
-  placement,
+  placement: moved,
   turns,
-  onTry,
-  onPlace,
+  onTry: attempt,
+  onPlace: place,
 }: {
   /// The timeline's size, pixels.
   frame: { width: number; height: number };
   /// The picture's size at a scale of 1, as parts of the frame's.
   size: { width: number; height: number };
+  /// Where its middle is when it isn't moved, from the frame's, as parts of
+  /// the frame.
+  home?: { x: number; y: number };
   view: View;
   placement: Placement;
   /// Turning on past half way round counts, as it changes over time.
@@ -31,6 +35,10 @@ export function Placer({
   onTry: (placement: Placement | null) => void;
   onPlace: (change: PlacementChange) => void;
 }) {
+  // On screen it is where it is; what is kept is how far that is from home.
+  const placement = { ...moved, x: moved.x + home.x, y: moved.y + home.y };
+  const onTry = (p: Placement | null) => attempt(p && { ...p, x: p.x - home.x, y: p.y - home.y });
+  const onPlace = ({ x, y, ...change }: PlacementChange) => place({ ...change, ...(x !== undefined && { x: x - home.x }), ...(y !== undefined && { y: y - home.y }) });
   const frameRef = useRef<HTMLDivElement>(null);
   const ratio = frame.width / frame.height;
   const [width, height] = [size.width * placement.scale, size.height * placement.scale];

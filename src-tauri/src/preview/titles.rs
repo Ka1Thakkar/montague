@@ -5,7 +5,7 @@
 use std::sync::{Arc, LazyLock, Mutex};
 
 use parley::{
-    Alignment, AlignmentOptions, FontContext, FontFamily, FontFamilyName, FontStyle, FontWeight, GenericFamily, Layout, LayoutContext, LineHeight, OverflowWrap,
+    Alignment, AlignmentOptions, Brush, FontContext, FontFamily, FontFamilyName, FontStyle, FontWeight, GenericFamily, GlyphRun, Layout, LayoutContext, LineHeight, OverflowWrap,
     PositionedLayoutItem, StyleProperty,
 };
 use vello_cpu::color::{AlphaColor, Srgb};
@@ -19,7 +19,12 @@ use crate::project::{Align, Color, Title};
 const DETAIL: f32 = 0.6;
 
 /// The most pixels a drawn title has across or down: what GPUs take.
-const LARGEST: f64 = 8192.0;
+pub(super) const LARGEST: f64 = 8192.0;
+
+/// From this many pixels on, a drawing is converted in pieces side by side,
+/// this many of them.
+const SIDE_BY_SIDE: usize = 1 << 19;
+const PIECES: usize = 4;
 
 /// A title, drawn.
 pub struct Drawn {
@@ -44,15 +49,17 @@ pub fn density(scale: f64) -> f64 {
     }
 }
 
-struct Fonts {
-    fonts: FontContext,
+pub(super) struct Fonts {
+    pub fonts: FontContext,
     layouts: LayoutContext<()>,
+    /// For cards, whose letters each belong to a part.
+    pub cards: LayoutContext<usize>,
 }
 
 /// The computer's fonts, listed the first time they are needed.
-static FONTS: LazyLock<Mutex<Fonts>> = LazyLock::new(|| Mutex::new(Fonts { fonts: FontContext::new(), layouts: LayoutContext::new() }));
+static FONTS: LazyLock<Mutex<Fonts>> = LazyLock::new(|| Mutex::new(Fonts { fonts: FontContext::new(), layouts: LayoutContext::new(), cards: LayoutContext::new() }));
 
-fn with_fonts<T>(f: impl FnOnce(&mut Fonts) -> T) -> T {
+pub(super) fn with_fonts<T>(f: impl FnOnce(&mut Fonts) -> T) -> T {
     f(&mut FONTS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
@@ -128,8 +135,6 @@ fn plan(title: &Title, frame: (u32, u32)) -> Plan {
     let blur = shadow_blur(size);
     let shadow = if title.shadow > 0.0 { 3.0 * blur + shadow_drop(size) } else { 0.0 };
     let bleed = if title.fill { 0.0 } else { size * (0.3 + title.outline_width) + shadow };
-    // An even size keeps the middle, and so the letters, on whole pixels.
-    let even = |v: f64| (v / 2.0).ceil() * 2.0;
     let whole = if title.fill { inner } else { (even(inner.0 + 2.0 * bleed), even(inner.1 + 2.0 * bleed)) };
     let origin = (((whole.0 - room) / 2.0).round(), ((whole.1 - height) / 2.0).round());
 
@@ -148,6 +153,11 @@ fn plan(title: &Title, frame: (u32, u32)) -> Plan {
         across.map(|(from, to)| Rect::new(origin.0 + from - pad.0, origin.1 - pad.1, origin.0 + to + pad.0, origin.1 + height + pad.1))
     };
     Plan { layout, size, whole, inner, origin, behind }
+}
+
+/// An even size keeps the middle, and so the letters, on whole pixels.
+pub(super) fn even(v: f64) -> f64 {
+    (v / 2.0).ceil() * 2.0
 }
 
 fn shadow_blur(size: f64) -> f64 {
@@ -216,7 +226,7 @@ pub fn draw(title: &Title, frame: (u32, u32), density: f64) -> Drawn {
     Drawn { frame: Arc::new(to_frame(pixmap.data_as_u8_slice(), width.into(), height.into(), edge, !title.solid(), aspect)), size, inner }
 }
 
-fn paint(c: Color) -> AlphaColor<Srgb> {
+pub(super) fn paint(c: Color) -> AlphaColor<Srgb> {
     AlphaColor::from_rgba8(c.r, c.g, c.b, c.a)
 }
 
@@ -264,34 +274,40 @@ impl Words<'_> {
         for line in self.plan.layout.lines() {
             for item in line.items() {
                 let PositionedLayoutItem::GlyphRun(glyphs) = item else { continue };
-                let run = glyphs.run();
-                let synthesis = run.synthesis();
-                let coords: Vec<i16> = run.normalized_coords().iter().map(|c| c.to_bits()).collect();
-                let at: Vec<Glyph> = glyphs.positioned_glyphs().map(|g| Glyph { id: g.id, x: g.x + left, y: g.y + top }).collect();
-                // A font with no bold of its own has its letters thickened,
-                // and one with no italic has them slanted.
-                let thicker = if synthesis.embolden() { f64::from(run.font_size()) * 0.015 } else { 0.0 };
-                let slant = synthesis.skew().map(|degrees| Affine::skew(f64::from(degrees).to_radians().tan(), 0.0));
-                let mut draw = |line: Option<f64>| {
-                    if let Some(width) = line {
-                        self.ctx.set_stroke(Stroke::new(width * 2.0).with_join(Join::Round));
-                    }
-                    let mut run = self.ctx.glyph_run(self.resources, run.font()).font_size(run.font_size()).normalized_coords(&coords).hint(false);
-                    if let Some(slant) = slant {
-                        run = run.glyph_transform(slant);
-                    }
-                    // A letter that can't be drawn is left blank.
-                    let _ = if line.is_some() { run.stroke_glyphs(at.iter().copied()) } else { run.fill_glyphs(at.iter().copied()) };
-                };
-                match around {
-                    Some(width) => draw(Some(width + thicker)),
-                    None => {
-                        draw(None);
-                        if thicker > 0.0 {
-                            draw(Some(thicker));
-                        }
-                    }
-                }
+                paint_run(self.ctx, self.resources, &glyphs, (left, top), around);
+            }
+        }
+    }
+}
+
+/// Paints some letters of a layout that starts at `from`, or with `around`,
+/// a line that far out from their edges.
+pub(super) fn paint_run<B: Brush>(ctx: &mut RenderContext, resources: &mut Resources, glyphs: &GlyphRun<B>, from: (f32, f32), around: Option<f64>) {
+    let run = glyphs.run();
+    let synthesis = run.synthesis();
+    let coords: Vec<i16> = run.normalized_coords().iter().map(|c| c.to_bits()).collect();
+    let at: Vec<Glyph> = glyphs.positioned_glyphs().map(|g| Glyph { id: g.id, x: g.x + from.0, y: g.y + from.1 }).collect();
+    // A font with no bold of its own has its letters thickened, and one with
+    // no italic has them slanted.
+    let thicker = if synthesis.embolden() { f64::from(run.font_size()) * 0.015 } else { 0.0 };
+    let slant = synthesis.skew().map(|degrees| Affine::skew(f64::from(degrees).to_radians().tan(), 0.0));
+    let mut draw = |line: Option<f64>| {
+        if let Some(width) = line {
+            ctx.set_stroke(Stroke::new(width * 2.0).with_join(Join::Round));
+        }
+        let mut run = ctx.glyph_run(resources, run.font()).font_size(run.font_size()).normalized_coords(&coords).hint(false);
+        if let Some(slant) = slant {
+            run = run.glyph_transform(slant);
+        }
+        // A letter that can't be drawn is left blank.
+        let _ = if line.is_some() { run.stroke_glyphs(at.iter().copied()) } else { run.fill_glyphs(at.iter().copied()) };
+    };
+    match around {
+        Some(width) => draw(Some(width + thicker)),
+        None => {
+            draw(None);
+            if thicker > 0.0 {
+                draw(Some(thicker));
             }
         }
     }
@@ -299,31 +315,45 @@ impl Words<'_> {
 
 /// Premultiplied RGBA as a full-range BT.709 frame. The colour is kept at
 /// full size, unlike footage's, so coloured letters stay sharp.
-fn to_frame(rgba: &[u8], width: u32, height: u32, edge: Color, see_through: bool, display_aspect: f64) -> VideoFrame {
+pub(super) fn to_frame(rgba: &[u8], width: u32, height: u32, edge: Color, see_through: bool, display_aspect: f64) -> VideoFrame {
     let count = rgba.len() / 4;
-    let [mut y, mut u, mut v] = [(); 3].map(|()| Vec::with_capacity(count));
-    let mut alpha = Vec::with_capacity(if see_through { count } else { 0 });
+    let [mut y, mut u, mut v] = [(); 3].map(|()| vec![0; count]);
+    let mut alpha = vec![0; if see_through { count } else { 0 }];
     let convert = |r: f32, g: f32, b: f32| {
         let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
         let byte = |v: f32| v.round().clamp(0.0, 255.0) as u8;
         [byte(luma), byte((b - luma) / 1.8556 + 127.5), byte((r - luma) / 1.5748 + 127.5)]
     };
     let nothing = convert(edge.r.into(), edge.g.into(), edge.b.into());
-    // Neighbours are mostly alike, and converting is the slow part.
-    let mut last = ([0u8; 4], nothing);
-    for px in rgba.as_chunks::<4>().0 {
-        if *px != last.0 {
-            let a = f32::from(px[3]);
-            let whole = |c: u8| (f32::from(c) * 255.0 / a).min(255.0);
-            last = (*px, if px[3] == 0 { nothing } else { convert(whole(px[0]), whole(px[1]), whole(px[2])) });
+    let part = |rgba: &[u8], y: &mut [u8], u: &mut [u8], v: &mut [u8], alpha: &mut [u8]| {
+        // Neighbours are mostly alike, and converting is the slow part.
+        let mut last = ([0u8; 4], nothing);
+        for (((px, y), u), v) in rgba.as_chunks::<4>().0.iter().zip(y).zip(u).zip(v) {
+            if *px != last.0 {
+                let a = f32::from(px[3]);
+                let whole = |c: u8| (f32::from(c) * 255.0 / a).min(255.0);
+                last = (*px, if px[3] == 0 { nothing } else { convert(whole(px[0]), whole(px[1]), whole(px[2])) });
+            }
+            [*y, *u, *v] = last.1;
         }
-        y.push(last.1[0]);
-        u.push(last.1[1]);
-        v.push(last.1[2]);
-        if see_through {
-            alpha.push(px[3]);
+        for (px, alpha) in rgba.as_chunks::<4>().0.iter().zip(alpha) {
+            *alpha = px[3];
         }
-    }
+    };
+    // A large one in pieces side by side: a card is drawn for every frame
+    // while it moves.
+    let size = if count < SIDE_BY_SIDE { count.max(1) } else { count.div_ceil(PIECES) };
+    std::thread::scope(|s| {
+        let mut alphas = alpha.chunks_mut(size);
+        let mut pieces = rgba.chunks(size * 4).zip(y.chunks_mut(size)).zip(u.chunks_mut(size)).zip(v.chunks_mut(size)).map(|(((px, y), u), v)| (px, y, u, v, alphas.next().unwrap_or_default()));
+        let first = pieces.next();
+        for (px, y, u, v, a) in pieces {
+            s.spawn(|| part(px, y, u, v, a));
+        }
+        if let Some((px, y, u, v, a)) = first {
+            part(px, y, u, v, a);
+        }
+    });
     let plane = |data| Plane { data, stride: width, width, height };
     VideoFrame { planes: [plane(y), plane(u), plane(v)], pts: 0.0, display_aspect, matrix: 0, full_range: true, alpha: see_through.then(|| plane(alpha)) }
 }

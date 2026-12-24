@@ -2,9 +2,9 @@ import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type
 import { onMedia, picture, want, wantNothing } from "./clipMedia";
 import { Icon } from "./Icon";
 import type { Carried } from "./carry";
-import { Library, TITLES, TRANSITIONS } from "./Library";
+import { Library, TRANSITIONS, WORDS, type WordsKind } from "./Library";
 import { useBinTab, type BinTab } from "./prefs";
-import { baseName, type Edit, type Media, type Project, secs, type TitleStyle, type Transition } from "./project";
+import { baseName, type Edit, type Media, type Project, secs, isDrawn, type Transition } from "./project";
 import { useShared } from "./shared";
 
 const TABS: [BinTab, string][] = [
@@ -69,8 +69,8 @@ export function MediaBin({
   project: Project;
   /// Files that aren't where they were.
   missing: Set<number>;
-  /// Adds a title at the playhead.
-  onTitle: (style: TitleStyle) => void;
+  /// Adds a title or a card at the playhead.
+  onTitle: (style: WordsKind) => void;
   /// Adds a transition at the cut nearest the playhead, or at every one.
   onTransition: (kind: Transition["kind"], where: "nearest" | "every") => void;
   /// What `every` would be.
@@ -88,12 +88,12 @@ export function MediaBin({
 }) {
   const [picked, setPicked] = useShared<number | null>("bin.picked", null);
   const [tab, setTab] = useBinTab();
-  const [style, setStyle] = useState<TitleStyle | null>(null);
+  const [style, setStyle] = useState<WordsKind | null>(null);
   const [kind, setKind] = useState<Transition["kind"] | null>(null);
   const [query, setQuery] = useState("");
   const uses = useMemo(() => {
     const count = new Map<number, number>();
-    for (const t of project.tracks) for (const c of t.clips) if (!c.title) count.set(c.media, (count.get(c.media) ?? 0) + 1);
+    for (const t of project.tracks) for (const c of t.clips) if (!isDrawn(c)) count.set(c.media, (count.get(c.media) ?? 0) + 1);
     return count;
   }, [project]);
   const files = useMemo(
@@ -135,7 +135,7 @@ export function MediaBin({
       </div>
       {tab === "titles" && (
         <>
-          <Library label="Titles" kinds={TITLES} className="lib-title" picked={style} onPick={setStyle} onAdd={onTitle} carried={(style) => ({ kind: "title", style })} onCarry={onCarry} />
+          <Library label="Titles" kinds={WORDS} className="lib-title" picked={style} onPick={setStyle} onAdd={onTitle} carried={(style) => ({ kind: "title", style })} onCarry={onCarry} />
           {style && (
             <div className="bin-actions">
               <button onClick={() => onTitle(style)} title="Add it over the picture at the playhead (double-click)">

@@ -178,6 +178,7 @@ fn the_timeline_shows_the_proxy_with_the_original_timing() {
         placement: Default::default(),
         grade: Default::default(),
         title: None,
+        card: None,
         enter: None,
         exit: None,
         speed: Default::default(),

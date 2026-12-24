@@ -8,9 +8,9 @@ import { animated, easeAt, EASES, into, keyed, keyTimes, PICTURE_PROPS, posed, s
 import { Thumb } from "./MediaBin";
 import { FILLING, fillScale, LARGEST, samePlacement, shapeOf, SMALLEST, type Tried } from "./placement";
 import { position, usePlayback } from "./playback";
-import { clipName, FLICKS_PER_SECOND, formatTime, fps as rateFps, secs, speedOf, type Clip, type Edit, type Grade, type GradeChange, type Placement, type PlacementChange, type Project, type Track, type Transition } from "./project";
+import { clipName, isDrawn, FLICKS_PER_SECOND, formatTime, fps as rateFps, secs, speedOf, type CardChange, type Clip, type Edit, type Grade, type GradeChange, type Motion, type Placement, type PlacementChange, type Project, type Track, type Transition } from "./project";
 import { useFolded } from "./prefs";
-import { TitleLook } from "./TitleLook";
+import { LiveText, TitleLook } from "./TitleLook";
 import { transitionAt } from "./transitions";
 
 export type ClipEdge = "start" | "end";
@@ -139,10 +139,11 @@ function Clips({ project, picked: kept, tried, onTry, onPlace, onTryGrade, onGra
   const lines = picked.filter(({ track }) => track.subtitles).map(({ clip }) => clip);
   const others = picked.filter(({ track }) => !track.subtitles);
   const titles = others.map(({ clip }) => clip).filter((c) => c.title);
+  const cards = others.map(({ clip }) => clip).filter((c) => c.card);
   const pictures = others.filter(({ track }) => track.kind === "video").map(({ clip }) => clip);
-  const footage = pictures.filter((c) => !c.title);
+  const footage = pictures.filter((c) => !isDrawn(c));
   const heard = clips.filter((c) => c.sound && project.media[String(c.media)]?.hasAudio);
-  const moving = clips.filter((c) => !c.title && c.speed !== 0 && !project.media[String(c.media)]?.still);
+  const moving = clips.filter((c) => !isDrawn(c) && c.speed !== 0 && !project.media[String(c.media)]?.still);
   const start = Math.min(...clips.map((c) => c.start));
   const end = Math.max(...clips.map((c) => c.start + c.duration));
   return (
@@ -170,6 +171,7 @@ function Clips({ project, picked: kept, tried, onTry, onPlace, onTryGrade, onGra
           <TitleLook title={titles[0].title!} count={titles.length} onChange={(change) => onEdit({ kind: "setTitle", clips: ids(titles), change })} />
         </Section>
       )}
+      {cards.length > 0 && <CardLook cards={cards} note={of(cards, clips)} onChange={(change) => onEdit({ kind: "setCard", clips: ids(cards), change })} />}
       {pictures.length > 0 && <Picture {...{ project, clips: pictures, note: of(pictures, clips), tried, onTry, onPlace }} />}
       {footage.length > 0 && <Colour clips={footage} note={of(footage, clips)} onTry={onTryGrade} onGrade={onGrade} />}
       {moving.length > 0 && <Speed clips={moving} onEdit={onEdit} />}
@@ -177,6 +179,30 @@ function Clips({ project, picked: kept, tried, onTry, onPlace, onTryGrade, onGra
       {others.length > 0 && <Transitions {...{ picked: others, onEdit, asked }} />}
     </Several.Provider>
     </Keying.Provider>
+  );
+}
+
+const MOTIONS = [
+  ["calm", "Calm", "Comes on and goes off gently"],
+  ["snappy", "Snappy", "Quicker, with a little bounce"],
+  ["none", "None", "There all at once"],
+] as const satisfies readonly (readonly [Motion, string, string])[];
+
+/// What the selected cards say, and how they move.
+function CardLook({ cards, note, onChange }: { cards: Clip[]; note: string | null; onChange: (change: CardChange) => void }) {
+  const card = cards[0].card!;
+  return (
+    <Section name={card.template === "name" ? "Name card" : "Text card"} note={note}>
+      {cards.length === 1 && (
+        <>
+          <LiveText label={card.template === "name" ? "Name" : "Text"} rows={card.template === "name" ? 1 : 3} longest={300} value={card.text} onChange={(text) => onChange({ text })} />
+          {card.template === "name" && <LiveText label="What they do" rows={1} longest={300} value={card.detail} onChange={(detail) => onChange({ detail })} />}
+        </>
+      )}
+      <Row label="Motion">
+        <Choices label="Motion" options={MOTIONS} value={cards.every((c) => c.card!.motion === card.motion) ? card.motion : null} onPick={(motion) => onChange({ motion })} />
+      </Row>
+    </Section>
   );
 }
 
@@ -248,7 +274,7 @@ function Picture({ project, clips, note, tried, onTry, onPlace }: { project: Pro
   const { settings: frame } = project;
   const [clip] = clips;
   const now = (tried?.clip === clip.id && tried.placement) || clip.placement;
-  const fill = clip.title ? 1 : fillScale(shapeOf(project, clip), frame.width / frame.height);
+  const fill = isDrawn(clip) ? 1 : fillScale(shapeOf(project, clip), frame.width / frame.height);
   const set = (change: PlacementChange) => onPlace(ids(clips), change);
   const attempt = (change: PlacementChange | null) =>
     onTry(clip.id, change && { ...clip.placement, ...change, crop: { ...clip.placement.crop, ...change.crop } });

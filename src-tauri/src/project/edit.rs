@@ -29,7 +29,7 @@ pub fn append(project: &Project, track: TrackId, media: MediaId) -> Result<Op, E
     let start = project.track(track).ok_or(EditError::UnknownTrack(track))?.end();
     let duration = project.media.get(&media).ok_or(EditError::UnknownMedia(media))?.duration;
     let id = ClipId(project.new_id());
-    Ok(Op::AddClip { track, clip: Clip { id, media, start, source_in: Time::ZERO, duration, sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, enter: None, exit: None, speed: Default::default(), keys: Default::default(), spoken: None } })
+    Ok(Op::AddClip { track, clip: Clip { id, media, start, source_in: Time::ZERO, duration, sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, card: None, enter: None, exit: None, speed: Default::default(), keys: Default::default(), spoken: None } })
 }
 
 /// The track new footage or sound goes on: the lowest unlocked video track,
@@ -441,7 +441,7 @@ pub fn restore(project: &Project, cut: &Cut, from: Time, to: Time) -> Vec<Op> {
                 let level = Level { gain, fade_in: Time::ZERO, fade_out: join_after.map_or(Time::ZERO, |a| a.level.fade_out) };
                 // Before the clip after, it's that clip that must not move.
                 let source_in = join_after.map_or(from, |a| a.source_out() - speed.media(duration));
-                let clip = Clip { id: ClipId(project.new_id()), media, start: at, source_in, duration, sound, level, placement, grade, title: None, enter: join_after.and_then(|a| a.enter), exit, speed, keys, spoken: None };
+                let clip = Clip { id: ClipId(project.new_id()), media, start: at, source_in, duration, sound, level, placement, grade, title: None, card: None, enter: join_after.and_then(|a| a.enter), exit, speed, keys, spoken: None };
                 Op::AddClip { track: track.id, clip }
             }
         });

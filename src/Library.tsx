@@ -3,7 +3,7 @@
 // the playhead, or drag it to the timeline.
 
 import type { Carried } from "./carry";
-import type { TitleStyle, Transition } from "./project";
+import type { Template, TitleStyle, Transition } from "./project";
 
 export const TITLES: [TitleStyle, string, string][] = [
   ["title", "Title", "Large words over the picture"],
@@ -11,6 +11,15 @@ export const TITLES: [TitleStyle, string, string][] = [
   ["lowerThird", "Lower third", "A name and what they do, low on the left"],
   ["caption", "Caption", "A line of text along the bottom"],
 ];
+export type CardKind = `${Template}Card`;
+export const CARDS: [CardKind, string, string][] = [
+  ["textCard", "Text card", "Large words that come on one by one, over the whole frame"],
+  ["nameCard", "Name card", "A name and what they do, that slides in low on the left"],
+];
+/// All there is to add with words on it.
+export type WordsKind = TitleStyle | CardKind;
+export const WORDS: [WordsKind, string, string][] = [...TITLES, ...CARDS];
+export const templateOf = (kind: WordsKind) => (kind.endsWith("Card") ? (kind.slice(0, -4) as Template) : null);
 export const TRANSITIONS: [Transition["kind"], string, string][] = [
   ["dissolve", "Dissolve", "One picture fades into the next; sounds crossfade"],
   ["dip", "Dip to colour", "Down to black, or another colour, and up again"],

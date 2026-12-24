@@ -4392,6 +4392,37 @@ div.insp-value {
   height: 7%;
 }
 
+/* Cards, in the colours they are drawn in (see cards.rs). */
+.lib-title.textCard {
+  background: #15181e;
+}
+
+.lib-title.textCard i {
+  inset: 32% 20% auto;
+  height: 13%;
+  background: #fff;
+}
+
+.lib-title.textCard b {
+  inset: 54% 30% auto;
+  height: 13%;
+  background: #ffc857;
+}
+
+.lib-title.nameCard i {
+  inset: auto 48% 11% 8%;
+  height: 25%;
+  border-left: 2px solid #ffc857;
+  background: linear-gradient(#fff, #fff) 4px 28% / 70% 22% no-repeat #15181e;
+}
+
+.lib-title.nameCard b {
+  inset: auto 60% 16% 14%;
+  height: 5%;
+  background: #fff;
+  opacity: 0.6;
+}
+
 /* The two pictures, part way from one to the other; the whole way while
    pointed at. */
 .lib-trans :is(i, b) {
