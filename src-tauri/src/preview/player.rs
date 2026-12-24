@@ -723,7 +723,7 @@ mod tests {
         let Op::AddTrack { track: ref t, .. } = op else { unreachable!() };
         let track = t.id;
         p.apply(op).unwrap();
-        let clip = Clip { id: ClipId(p.new_id()), media, start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_secs_f64(1.0), sound: false, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, enter: None, exit: None, speed: Default::default(), keys: Default::default() };
+        let clip = Clip { id: ClipId(p.new_id()), media, start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_secs_f64(1.0), sound: false, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, enter: None, exit: None, speed: Default::default(), keys: Default::default(), spoken: None };
         p.apply(Op::AddClip { track, clip }).unwrap();
 
         let mut player = player();
@@ -790,7 +790,7 @@ mod tests {
         let Op::AddTrack { track: ref t, .. } = op else { unreachable!() };
         let track = t.id;
         p.apply(op).unwrap();
-        let clip = Clip { id: ClipId(p.new_id()), media, start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_secs_f64(1.0), sound: false, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, enter: None, exit: None, speed: Default::default(), keys: Default::default() };
+        let clip = Clip { id: ClipId(p.new_id()), media, start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_secs_f64(1.0), sound: false, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, enter: None, exit: None, speed: Default::default(), keys: Default::default(), spoken: None };
         p.apply(Op::AddClip { track, clip }).unwrap();
 
         let mut player = player();
@@ -854,7 +854,7 @@ mod tests {
         let Op::AddTrack { track: ref t, .. } = op else { unreachable!() };
         let track = t.id;
         p.apply(op).unwrap();
-        let clip = Clip { id: ClipId(p.new_id()), media, start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_secs_f64(1.0), sound: false, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, enter: None, exit: None, speed: Default::default(), keys: Default::default() };
+        let clip = Clip { id: ClipId(p.new_id()), media, start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_secs_f64(1.0), sound: false, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, enter: None, exit: None, speed: Default::default(), keys: Default::default(), spoken: None };
         p.apply(Op::AddClip { track, clip }).unwrap();
 
         let mut player = player();

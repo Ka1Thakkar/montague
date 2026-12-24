@@ -12,6 +12,7 @@ pub mod recovery;
 pub mod session;
 pub mod speed;
 pub mod store;
+pub mod subtitles;
 pub mod time;
 pub mod title;
 pub mod transition;
@@ -20,6 +21,7 @@ pub use model::{Clip, ClipId, CueClass, CueEntry, CueKey, CueKind, CueRef, Crop,
 pub use grade::{Grade, GradeChange, Lut};
 pub use keys::{Ease, Key, Keys, Prop};
 pub use speed::Speed;
+pub use subtitles::{Spoken, Stretch, Subtitles};
 pub use time::{Rate, Time};
 pub use title::{Align, Color, Title, TitleChange, TitleStyle};
 pub use transition::{Direction, Passage, Transition, TransitionKind};

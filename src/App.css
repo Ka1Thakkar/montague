@@ -1086,7 +1086,11 @@ input.timecode {
   white-space: nowrap;
 }
 
-.tl-row.titles .tl-clip-name {
+.tl-row.subtitles .tl-clip {
+  --kind: var(--caption);
+}
+
+.tl-row:is(.titles, .subtitles) .tl-clip-name {
   line-height: 25px;
 }
 
@@ -4676,4 +4680,121 @@ div.insp-value {
   margin-top: 4px;
   padding-top: 4px;
   border-top: 1px solid var(--line);
+}
+
+/* The subtitles, line by line. */
+.sub-note {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 6px 6px 12px;
+  border-bottom: 1px solid var(--ground);
+  color: var(--warn);
+}
+
+.sub-note.dim {
+  color: var(--text-dim);
+}
+
+.sub-note span {
+  flex: 1;
+}
+
+.sub-note button {
+  flex: none;
+}
+
+.sub-empty {
+  padding: 10px 12px;
+}
+
+.sub-empty p {
+  margin: 0 0 10px;
+  color: var(--text-dim);
+}
+
+.sub-empty button + p {
+  margin-top: 10px;
+}
+
+.sub-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px;
+}
+
+/* There can be a thousand; those out of sight cost nothing. */
+.sub-line {
+  display: grid;
+  grid-template-columns: 44px 1fr;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 5px;
+  cursor: text;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 44px;
+}
+
+.sub-line:hover {
+  background: var(--sunken);
+}
+
+.sub-line.on {
+  background: var(--raised);
+}
+
+.sub-line time {
+  color: var(--text-faint);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 18px;
+}
+
+.sub-line.playing time {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.sub-text {
+  display: grid;
+  min-width: 0;
+  line-height: 18px;
+}
+
+.sub-text::after,
+.sub-text textarea {
+  grid-area: 1 / 1;
+  min-width: 0;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  font: inherit;
+  line-height: inherit;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.sub-text::after {
+  content: attr(data-text);
+  visibility: hidden;
+}
+
+.sub-text textarea {
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  resize: none;
+  background: none;
+  color: inherit;
+}
+
+.sub-text textarea:is(:focus, :focus-visible) {
+  outline: none;
+}
+
+.sub-line:focus-within {
+  box-shadow: inset 0 0 0 1px var(--accent);
 }

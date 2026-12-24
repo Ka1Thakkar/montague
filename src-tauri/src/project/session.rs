@@ -18,8 +18,9 @@ use super::keys::{Ease, Key, Prop};
 use super::model::{Clip, ClipId, Crop, EditError, History, Level, Media, MediaId, Placement, Op, Project, ScriptDoc, ScriptId, Settings, Track, TrackId, TrackKind, Transaction};
 use super::store::{self, StoreError};
 use super::speed::Speed;
+use super::subtitles::{self, NewLine, Spoken, Stretch, Subtitles};
 use super::time::{Rate, Time};
-use super::title::{Color, TitleChange, TitleStyle};
+use super::title::{Color, Title, TitleChange, TitleStyle};
 use super::transition::{Direction, Transition, TransitionKind};
 
 pub const PROJECT_EXTENSION: &str = "montague";
@@ -222,6 +223,34 @@ pub enum Edit {
     /// Sets the size of the project's picture and its frame rate. Clips keep
     /// their times, and their places as parts of the frame.
     SetFormat { width: u32, height: u32, rate: Rate },
+    /// Brings the subtitles in line with what is said, as worked out by
+    /// [`subtitles::update`], adding their track when there is none. With
+    /// `fresh`, the lines there now all go first.
+    Subtitles {
+        add: Vec<NewLine>,
+        #[serde(default)]
+        remove: Vec<ClipId>,
+        /// Lines to end sooner: when, in seconds.
+        #[serde(default)]
+        ends: Vec<(ClipId, f64)>,
+        /// Speech to leave without lines.
+        #[serde(default)]
+        skip: Vec<Stretch>,
+        #[serde(default)]
+        fresh: bool,
+    },
+    /// Splits a subtitle after its first `words` words, at `at` or else as
+    /// far through it as they are.
+    SplitSubtitle {
+        clip: ClipId,
+        words: usize,
+        #[serde(default)]
+        at: Option<f64>,
+    },
+    /// Changes what subtitles say.
+    WordSubtitles { lines: Vec<(ClipId, String)> },
+    /// Makes one line of subtitles that follow each other.
+    JoinSubtitles { clips: Vec<ClipId> },
     /// Adds an empty track: video above the others, audio below.
     AddTrack { track: TrackKind },
     /// Removes a track and what is on it.
@@ -442,7 +471,7 @@ impl Draft {
         if let Some(t) = edit::main_track(&self.project, kind) {
             return Ok(t.id);
         }
-        let index = if kind == TrackKind::Video { 0 } else { self.project.tracks.len() };
+        let index = if kind == TrackKind::Video { edit::top(&self.project) } else { self.project.tracks.len() };
         self.add_track(kind, next_track_name(&self.project, kind), index)
     }
 }
@@ -450,7 +479,7 @@ impl Draft {
 /// "V2", "A3": one more than the tracks of that kind already there.
 fn next_track_name(project: &Project, kind: TrackKind) -> String {
     let prefix = if kind == TrackKind::Video { "V" } else { "A" };
-    let count = project.tracks.iter().filter(|t| t.kind == kind).count();
+    let count = project.tracks.iter().filter(|t| t.kind == kind && t.subtitles.is_none()).count();
     format!("{prefix}{}", count + 1)
 }
 
@@ -999,6 +1028,7 @@ pub(super) fn respect_locks(project: &Project, ops: Vec<Op>) -> Result<Vec<Op>, 
         Op::SetClip { track, clip } => on(track).or_else(|| holding(&clip.id)),
         Op::RemoveClip { id } => holding(id),
         Op::RemoveTrack { id } => on(id),
+        Op::SetSubtitles { track, .. } => on(track),
         _ => None,
     });
     match stopped {
@@ -1037,8 +1067,14 @@ pub(super) fn edit_ops(project: &Project, edit: &Edit) -> Result<(&'static str, 
         Edit::Freeze { at, length, clip } => ("Freeze Frame", freeze(project, *at, *length, *clip)?),
         Edit::Paste { clips, at, insert } => (if *insert { "Insert" } else { "Paste" }, paste(project, clips, *at, *insert)?),
         Edit::SetFormat { width, height, rate } => ("Project Settings", set_format(project, *width, *height, *rate)?),
+        Edit::Subtitles { add, remove, ends, skip, fresh } => {
+            (if project.subtitles().is_some_and(|(t, _)| !t.clips.is_empty()) && !fresh { "Update Subtitles" } else { "Make Subtitles" }, set_subtitles(project, add, remove, ends, skip, *fresh)?)
+        }
+        Edit::SplitSubtitle { clip, words, at } => ("Split Subtitle", split_subtitle(project, *clip, *words, *at)?),
+        Edit::WordSubtitles { lines } => ("Change Subtitles", word_subtitles(project, lines)?),
+        Edit::JoinSubtitles { clips } => ("Join Subtitles", join_subtitles(project, clips)?),
         Edit::AddTrack { track } => {
-            let index = if *track == TrackKind::Video { 0 } else { project.tracks.len() };
+            let index = if *track == TrackKind::Video { edit::top(project) } else { project.tracks.len() };
             ("Add Track", vec![edit::add_track(project, *track, next_track_name(project, *track), index)])
         }
         Edit::RemoveTrack { track } => ("Delete Track", remove_track(project, *track)?),
@@ -1051,7 +1087,7 @@ pub(super) fn edit_ops(project: &Project, edit: &Edit) -> Result<(&'static str, 
             ("Change Track", if same { Vec::new() } else { vec![op] })
         }
     };
-    Ok((label, respect_locks(project, ops)?))
+    Ok((label, respect_locks(project, settle_subtitles(project, edit, ops))?))
 }
 
 fn set_format(project: &Project, width: u32, height: u32, rate: Rate) -> Result<Vec<Op>, SessionError> {
@@ -1111,12 +1147,22 @@ fn place(project: &Project, clips: &[ClipId], change: &PlacementChange, reset: b
         return Err(SessionError::Nothing("no selected clip has a picture"));
     }
     let mut ops = Vec::new();
+    let values = change.values();
+    if values.iter().any(|(_, v)| !v.is_finite()) {
+        return Err(SessionError::Nothing("the picture's position and size must be numbers"));
+    }
+    // Subtitles are all in the same place.
+    let (lines, seen): (Vec<_>, Vec<_>) = seen.into_iter().partition(|(t, _)| project.track(*t).is_some_and(|t| t.subtitles.is_some()));
+    if let Some((track, look)) = lines.first().and_then(|(id, _)| project.track(*id)).and_then(|t| Some((t, t.subtitles.as_ref()?))) {
+        let base = if reset { Subtitles::new(&project.settings).placement } else { look.placement };
+        let placement = change.of(base).clamped();
+        if placement != look.placement || track.clips.iter().any(|c| c.placement != placement) {
+            ops.push(Op::SetSubtitles { track: track.id, subtitles: Some(Subtitles { placement, ..look.clone() }) });
+            ops.extend(track.clips.iter().map(|c| Op::SetClip { track: track.id, clip: Clip { placement, ..c.clone() } }));
+        }
+    }
     for (track, c) in seen {
         let base = if reset { Clip { placement: Placement::default(), keys: c.keys.only(|p| !Prop::PICTURE.contains(&p)), ..c.clone() } } else { c.clone() };
-        let values = change.values();
-        if values.iter().any(|(_, v)| !v.is_finite()) {
-            return Err(SessionError::Nothing("the picture's position and size must be numbers"));
-        }
         let new = base.with_values(&values, at.map(|t| into(project, c, t)), near(project));
         let new = Clip { placement: new.placement.clamped(), ..new };
         if new != *c {
@@ -1188,6 +1234,10 @@ fn with_keys(project: &Project, clips: &[ClipId], props: &[Prop], at: f64, chang
 }
 
 fn suited(project: &Project, track: &Track, c: &Clip, props: &[Prop]) -> Vec<Prop> {
+    // Subtitles all look the same, all the time.
+    if track.subtitles.is_some() {
+        return Vec::new();
+    }
     props.iter().copied().filter(|&p| p.suits(track.kind, c) && (p != Prop::Gain || project.has_sound(c))).collect()
 }
 
@@ -1286,6 +1336,7 @@ fn overlay(project: &Project, media: MediaId, at: f64, from: Option<f64>, length
         exit: None,
         speed: Default::default(),
         keys: Default::default(),
+        spoken: None,
     };
     lay_on_top(project, clip)
 }
@@ -1354,13 +1405,13 @@ fn remove_media(project: &Project, media: &[MediaId]) -> Result<Vec<Op>, Session
 fn lay_on_top(project: &Project, clip: Clip) -> Result<Vec<Op>, SessionError> {
     // The tracks above the highest with something on it then.
     let busy = |t: &Track| t.clips.iter().any(|c| c.end() > clip.start && c.start < clip.end());
-    let above: Vec<&Track> = project.tracks.iter().filter(|t| t.kind == TrackKind::Video).take_while(|t| !busy(t)).collect();
+    let above: Vec<&Track> = project.tracks.iter().filter(|t| t.kind == TrackKind::Video && t.subtitles.is_none()).take_while(|t| !busy(t)).collect();
     // On a hidden track it wouldn't be seen.
     if let Some(t) = above.into_iter().rev().find(|t| !t.locked && !t.hidden) {
         return Ok(vec![Op::AddClip { track: t.id, clip }]);
     }
     let mut draft = Draft::new(project);
-    let track = draft.add_track(TrackKind::Video, next_track_name(project, TrackKind::Video), 0)?;
+    let track = draft.add_track(TrackKind::Video, next_track_name(project, TrackKind::Video), edit::top(project))?;
     draft.apply([Op::AddClip { track, clip }])?;
     Ok(draft.ops)
 }
@@ -1391,6 +1442,7 @@ fn add_title(project: &Project, at: f64, length: Option<f64>, style: TitleStyle,
         exit: None,
         speed: Default::default(),
         keys: Default::default(),
+        spoken: None,
     };
     lay_on_top(project, clip)
 }
@@ -1401,6 +1453,25 @@ fn set_title(project: &Project, clips: &[ClipId], change: &TitleChange) -> Resul
     ids.dedup();
     let mut ops = Vec::new();
     let mut changed = false;
+    // How subtitles look is for all of them.
+    let look = TitleChange { text: None, detail: None, ..change.clone() };
+    if look != TitleChange::default()
+        && let Some((track, subtitles)) = project.subtitles().filter(|(t, _)| ids.iter().any(|&id| t.clips.iter().any(|c| c.id == id)))
+    {
+        let title = look.of(subtitles.title.clone());
+        if !title.is_finite() {
+            return Err(SessionError::Nothing("a title's sizes must be numbers"));
+        }
+        let title = title.clamped();
+        changed |= title != subtitles.title;
+        ops.push(Op::SetSubtitles { track: track.id, subtitles: Some(Subtitles { title, ..subtitles.clone() }) });
+        for c in track.clips.iter().filter(|c| !ids.contains(&c.id)) {
+            let Some(now) = &c.title else { continue };
+            let title = look.of(now.clone()).clamped();
+            changed |= title != *now;
+            ops.push(Op::SetClip { track: track.id, clip: Clip { title: Some(title), ..c.clone() } });
+        }
+    }
     for (track, c) in ids.iter().filter_map(|&id| project.clip(id)) {
         let Some(now) = &c.title else { continue };
         let title = change.of(now.clone());
@@ -1409,7 +1480,8 @@ fn set_title(project: &Project, clips: &[ClipId], change: &TitleChange) -> Resul
         }
         let title = title.clamped();
         changed |= title != *now;
-        ops.push(Op::SetClip { track: track.id, clip: Clip { title: Some(title), ..c.clone() } });
+        let spoken = c.spoken.clone().map(|s| Spoken { fixed: s.fixed || title.text != now.text, ..s });
+        ops.push(Op::SetClip { track: track.id, clip: Clip { title: Some(title), spoken, ..c.clone() } });
     }
     if ops.is_empty() {
         return Err(SessionError::Nothing("no selected clip is a title"));
@@ -1545,11 +1617,11 @@ fn paste(project: &Project, clips: &[Copied], at: f64, insert: bool) -> Result<V
         let track = match onto.get(&copied.track) {
             Some(&t) => t,
             None => {
-                let free = draft.project.tracks.iter().find(|t| t.kind == copied.kind && !t.locked && !onto.values().any(|&o| o == t.id));
+                let free = draft.project.tracks.iter().find(|t| t.kind == copied.kind && !t.locked && t.subtitles.is_none() && !onto.values().any(|&o| o == t.id));
                 let t = match free {
                     Some(t) => t.id,
                     None => {
-                        let index = if copied.kind == TrackKind::Video { 0 } else { draft.project.tracks.len() };
+                        let index = if copied.kind == TrackKind::Video { edit::top(&draft.project) } else { draft.project.tracks.len() };
                         let name = next_track_name(&draft.project, copied.kind);
                         draft.add_track(copied.kind, name, index)?
                     }
@@ -1565,9 +1637,194 @@ fn paste(project: &Project, clips: &[Copied], at: f64, insert: bool) -> Result<V
     Ok(draft.ops)
 }
 
+/// What `edit` means for subtitles, beyond what it does to any title. Those
+/// it moves or trims are where the user wants them. Those it takes off their
+/// track are titles like any other, and those it deletes stay away.
+fn settle_subtitles(project: &Project, edit: &Edit, mut ops: Vec<Op>) -> Vec<Op> {
+    let placed: &[ClipId] = match edit {
+        Edit::Trim { clip, .. } => std::slice::from_ref(clip),
+        Edit::Move { clips, .. } => clips,
+        _ => &[],
+    };
+    let holds = |id: TrackId| project.track(id).is_none_or(|t| t.subtitles.is_some());
+    for op in &mut ops {
+        if let Op::AddClip { track, clip } | Op::SetClip { track, clip } = op
+            && let Some(spoken) = &mut clip.spoken
+        {
+            spoken.timed |= placed.contains(&clip.id);
+            if !holds(*track) {
+                clip.spoken = None;
+            }
+        }
+    }
+    if let Edit::Delete { clips, ripple: false } = edit
+        && let Some((track, subtitles)) = project.subtitles()
+    {
+        let gone: Vec<Stretch> = track.clips.iter().filter(|c| clips.contains(&c.id)).filter_map(|c| c.spoken.as_ref()).flat_map(|s| s.parts.clone()).collect();
+        if !gone.is_empty() {
+            let skipped = subtitles.skipped.iter().copied().chain(gone).collect();
+            ops.push(Op::SetSubtitles { track: track.id, subtitles: Some(Subtitles { skipped, ..subtitles.clone() }) });
+        }
+    }
+    ops
+}
+
+fn set_subtitles(project: &Project, add: &[NewLine], remove: &[ClipId], ends: &[(ClipId, f64)], skip: &[Stretch], fresh: bool) -> Result<Vec<Op>, SessionError> {
+    if add.iter().any(|l| !l.start.is_finite() || !l.end.is_finite() || l.end > 1e6) || ends.iter().any(|(_, t)| !t.is_finite()) {
+        return Err(SessionError::Nothing("times must be seconds on a timeline"));
+    }
+    let rate = project.settings.rate;
+    let mut draft = Draft::new(project);
+    let (track, look) = match project.subtitles() {
+        Some((t, look)) => (t.id, look.clone()),
+        None if add.is_empty() => return Err(SessionError::Nothing("there is nothing said to put in subtitles")),
+        None => {
+            let look = Subtitles::new(&project.settings);
+            let mut op = edit::add_track(project, TrackKind::Video, "Subtitles", 0);
+            let Op::AddTrack { track, .. } = &mut op else { unreachable!("add_track builds AddTrack") };
+            track.subtitles = Some(look.clone());
+            let id = track.id;
+            draft.apply([op])?;
+            (id, look)
+        }
+    };
+    let there: Vec<Clip> = draft.project.track(track).map(|t| t.clips.clone()).unwrap_or_default();
+    draft.apply(there.iter().filter(|c| fresh || remove.contains(&c.id)).map(|c| Op::RemoveClip { id: c.id }))?;
+    let skipped: Vec<Stretch> = look.skipped.iter().filter(|_| !fresh).chain(skip).copied().collect();
+    if skipped != look.skipped {
+        draft.apply([Op::SetSubtitles { track, subtitles: Some(Subtitles { skipped, ..look.clone() }) }])?;
+    }
+    for &(id, end) in ends {
+        let end = snap(end, rate);
+        if let Some((t, c)) = draft.project.clip(id)
+            && t.id == track
+            && c.start < end
+            && end < c.end()
+        {
+            let op = Op::SetClip { track, clip: c.with_end(end) };
+            draft.apply([op])?;
+        }
+    }
+    for line in add {
+        let (mut start, mut end) = (snap(line.start, rate), snap(line.end, rate));
+        let Some(t) = draft.project.track(track) else { continue };
+        for c in &t.clips {
+            // Whichever side of it leaves more.
+            if c.end() > start && c.start < end {
+                if c.start - start >= end - c.end() { end = c.start } else { start = c.end() }
+            }
+        }
+        if end <= start || line.text.trim().is_empty() {
+            continue;
+        }
+        let clip = Clip {
+            id: ClipId(draft.project.new_id()),
+            media: MediaId::NONE,
+            start,
+            source_in: Time::ZERO,
+            duration: end - start,
+            sound: false,
+            level: Default::default(),
+            placement: look.placement,
+            grade: Default::default(),
+            title: Some(Title { text: line.text.clone(), ..look.title.clone() }.clamped()),
+            enter: None,
+            exit: None,
+            speed: Default::default(),
+            keys: Default::default(),
+            spoken: line.spoken.clone(),
+        };
+        draft.apply([Op::AddClip { track, clip }])?;
+    }
+    if draft.ops.is_empty() {
+        return Err(SessionError::Nothing("the subtitles are up to date"));
+    }
+    Ok(draft.ops)
+}
+
+/// A subtitle, with the track it is on.
+fn subtitle(project: &Project, id: ClipId) -> Result<(&Track, &Clip, &Title), SessionError> {
+    let (track, c) = project.clip(id).ok_or(EditError::UnknownClip(id))?;
+    let title = c.title.as_ref().filter(|_| track.subtitles.is_some()).ok_or(SessionError::Nothing("that isn't a subtitle"))?;
+    Ok((track, c, title))
+}
+
+fn split_subtitle(project: &Project, id: ClipId, words: usize, at: Option<f64>) -> Result<Vec<Op>, SessionError> {
+    let (track, c, title) = subtitle(project, id)?;
+    finite(at)?;
+    let all: Vec<&str> = title.text.split_whitespace().collect();
+    let frame = project.settings.rate.frame();
+    if words == 0 || words >= all.len() || c.duration < frame + frame {
+        return Err(SessionError::Nothing("there is nothing to split off that line"));
+    }
+    let row = subtitles::row(project);
+    let (head, tail) = (all[..words].join(" "), all[words..].join(" "));
+    let length = |s: &str| s.chars().count() as f64;
+    let through = length(&head) / (length(&head) + length(&tail));
+    let at = snap(at.unwrap_or(c.start.as_secs_f64() + c.duration.as_secs_f64() * through), project.settings.rate).clamp(c.start + frame, c.end() - frame);
+    let (first, second) = match &c.spoken {
+        Some(s) => {
+            // What is heard then, to split what it is of at the same moment.
+            let playing = project.tracks.iter().filter(|t| t.subtitles.is_none() && !t.muted).filter_map(|t| t.clip_at(at));
+            let moment = playing.map(|p| (p.media, p.media_at(at))).find(|(m, t)| s.parts.iter().any(|p| p.media == *m && p.from <= *t && *t <= p.to));
+            let (a, b) = s.split(moment, through);
+            (Some(a), Some(b))
+        }
+        None => (None, None),
+    };
+    let said = |text: &str| Some(Title { text: subtitles::rows(text, row), ..title.clone() });
+    let new = Clip { id: ClipId(project.new_id()), title: said(&tail), spoken: second, enter: None, ..c.with_start(at) };
+    Ok(vec![
+        Op::SetClip { track: track.id, clip: Clip { title: said(&head), spoken: first, exit: None, ..c.with_end(at) } },
+        Op::AddClip { track: track.id, clip: new },
+    ])
+}
+
+fn word_subtitles(project: &Project, lines: &[(ClipId, String)]) -> Result<Vec<Op>, SessionError> {
+    let mut ops = Vec::new();
+    for (id, text) in lines {
+        let (track, c, title) = subtitle(project, *id)?;
+        let title = Title { text: text.clone(), ..title.clone() }.clamped();
+        if c.title.as_ref() != Some(&title) {
+            let spoken = c.spoken.clone().map(|s| Spoken { fixed: true, ..s });
+            ops.push(Op::SetClip { track: track.id, clip: Clip { title: Some(title), spoken, ..c.clone() } });
+        }
+    }
+    if ops.is_empty() {
+        return Err(SessionError::Nothing("those subtitles already say that"));
+    }
+    Ok(ops)
+}
+
+fn join_subtitles(project: &Project, clips: &[ClipId]) -> Result<Vec<Op>, SessionError> {
+    for &id in clips {
+        subtitle(project, id)?;
+    }
+    let joined = project.subtitles().map(|(t, _)| (t, t.clips.iter().enumerate().filter(|(_, c)| clips.contains(&c.id)).collect::<Vec<_>>()));
+    let Some((track, lines)) = joined.filter(|(_, l)| l.len() > 1) else {
+        return Err(SessionError::Nothing("choose two or more subtitles to join"));
+    };
+    if lines.windows(2).any(|w| w[0].0 + 1 != w[1].0) {
+        return Err(SessionError::Nothing("only subtitles that follow each other can be joined"));
+    }
+    let (first, last) = (lines[0].1, lines[lines.len() - 1].1);
+    let texts: Vec<&str> = lines.iter().filter_map(|(_, c)| c.title.as_ref()).map(|t| t.text.as_str()).collect();
+    let spoken: Vec<&Spoken> = lines.iter().filter_map(|(_, c)| c.spoken.as_ref()).collect();
+    let spoken = (!spoken.is_empty()).then(|| Spoken {
+        parts: spoken.iter().flat_map(|s| s.parts.clone()).collect(),
+        // Words of the user's own among them count as corrections.
+        fixed: spoken.iter().any(|s| s.fixed) || spoken.len() < lines.len(),
+        timed: spoken.iter().any(|s| s.timed),
+    });
+    let title = first.title.clone().map(|t| Title { text: subtitles::rows(&texts.join(" "), subtitles::row(project)), ..t }.clamped());
+    let mut ops: Vec<Op> = lines[1..].iter().map(|(_, c)| Op::RemoveClip { id: c.id }).collect();
+    ops.push(Op::SetClip { track: track.id, clip: Clip { title, spoken, exit: last.exit, ..first.with_end(last.end()) } });
+    Ok(ops)
+}
+
 fn remove_track(project: &Project, track: TrackId) -> Result<Vec<Op>, SessionError> {
-    let kind = project.track(track).ok_or(EditError::UnknownTrack(track))?.kind;
-    if project.tracks.iter().filter(|t| t.kind == kind).count() < 2 {
+    let t = project.track(track).ok_or(EditError::UnknownTrack(track))?;
+    if t.subtitles.is_none() && project.tracks.iter().filter(|o| o.kind == t.kind && o.subtitles.is_none()).count() < 2 {
         return Err(SessionError::Nothing("that's the only track of its kind"));
     }
     Ok(vec![Op::RemoveTrack { id: track }])
@@ -1577,7 +1834,7 @@ fn split(project: &Project, at: f64, clips: &[ClipId]) -> Result<Vec<Op>, Sessio
     let at = snap(at, project.settings.rate);
     let inside = |c: &Clip| c.start < at && at < c.end();
     let mut targets: Vec<ClipId> = if clips.is_empty() {
-        project.tracks.iter().filter(|t| !t.locked).flat_map(|t| t.clips.iter().filter(|c| inside(c)).map(|c| c.id)).collect()
+        project.tracks.iter().filter(|t| !t.locked && t.subtitles.is_none()).flat_map(|t| t.clips.iter().filter(|c| inside(c)).map(|c| c.id)).collect()
     } else {
         clips.iter().copied().filter(|&id| project.clip(id).is_some_and(|(_, c)| inside(c))).collect()
     };
@@ -1588,7 +1845,15 @@ fn split(project: &Project, at: f64, clips: &[ClipId]) -> Result<Vec<Op>, Sessio
     }
     let mut draft = Draft::new(project);
     for id in targets {
-        let ops = edit::split(&draft.project, id, at)?;
+        let ops = match draft.project.clip(id) {
+            Some((t, c)) if t.subtitles.is_some() => {
+                let words = c.title.as_ref().map_or(0, |t| t.text.split_whitespace().count());
+                let through = (at - c.start).0 as f64 / c.duration.0 as f64;
+                let words = ((words as f64 * through).round() as usize).clamp(1, words.saturating_sub(1).max(1));
+                split_subtitle(&draft.project, id, words, Some(at.as_secs_f64()))?
+            }
+            _ => edit::split(&draft.project, id, at)?,
+        };
         draft.apply(ops)?;
     }
     Ok(draft.ops)

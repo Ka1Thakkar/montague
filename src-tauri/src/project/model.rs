@@ -12,14 +12,15 @@ use serde::{Deserialize, Serialize};
 
 use super::keys::Keys;
 use super::speed::Speed;
+use super::subtitles::{Spoken, Subtitles};
 use super::time::{Rate, Time};
 use super::grade::Grade;
 use super::title::Title;
 use super::transition::Transition;
 
 /// 2 added scripts, 3 titles, whose clips have no media, 4 transitions,
-/// 5 speeds, 6 colour, and 7 keyframes.
-pub const FORMAT_VERSION: u32 = 7;
+/// 5 speeds, 6 colour, 7 keyframes, and 8 subtitles.
+pub const FORMAT_VERSION: u32 = 8;
 
 /// Ids fit in 53 bits so they survive a round trip through JavaScript
 /// numbers in the UI.
@@ -223,6 +224,10 @@ pub struct Track {
     /// gaps.
     #[serde(default)]
     pub locked: bool,
+    /// How its lines look, for the video track that holds the subtitles.
+    /// Only titles go on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitles: Option<Subtitles>,
     /// Sorted by start, never overlapping. Gaps are just space between clips.
     pub clips: Vec<Clip>,
 }
@@ -271,6 +276,9 @@ pub struct Clip {
     /// What of it changes as it plays.
     #[serde(default, skip_serializing_if = "Keys::is_empty")]
     pub keys: Keys,
+    /// The speech it puts in words, for a subtitle made from a transcript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spoken: Option<Spoken>,
 }
 
 /// Where and how a clip's picture is drawn in the frame. The default fits
@@ -340,7 +348,7 @@ impl Placement {
         [self.x, self.y, self.scale, self.rotation, self.opacity, left, top, right, bottom].iter().all(|v| v.is_finite())
     }
 
-    fn valid(&self) -> bool {
+    pub(super) fn valid(&self) -> bool {
         self.is_finite() && self.clamped() == *self
     }
 
@@ -404,7 +412,7 @@ impl Clip {
 impl Track {
     /// An empty track.
     pub fn new(id: TrackId, kind: TrackKind, name: impl Into<String>) -> Self {
-        Self { id, kind, name: name.into(), muted: false, hidden: false, locked: false, clips: Vec::new() }
+        Self { id, kind, name: name.into(), muted: false, hidden: false, locked: false, subtitles: None, clips: Vec::new() }
     }
 
     pub fn clip_at(&self, t: Time) -> Option<&Clip> {
@@ -472,6 +480,8 @@ pub enum Op {
     RemoveTrack { id: TrackId },
     /// Its name and switches; the clips are left alone.
     SetTrack { id: TrackId, name: String, muted: bool, hidden: bool, locked: bool },
+    /// How a track's subtitles look, and what they leave out.
+    SetSubtitles { track: TrackId, subtitles: Option<Subtitles> },
     AddClip { track: TrackId, clip: Clip },
     RemoveClip { id: ClipId },
     /// Replaces the clip with the same id, possibly on another track: trims,
@@ -503,17 +513,20 @@ impl Op {
 
     /// The op with every id it mentions passed through `f`.
     pub fn map_ids(self, f: &dyn Fn(u64) -> u64) -> Op {
-        let clip = |c: Clip| Clip { id: ClipId(f(c.id.0)), media: MediaId(f(c.media.0)), ..c };
+        let media = |id: MediaId| MediaId(f(id.0));
+        let clip = |c: Clip| Clip { id: ClipId(f(c.id.0)), media: media(c.media), spoken: c.spoken.map(|s| s.map_media(&media)), ..c };
+        let subtitles = |s: Option<Subtitles>| s.map(|s| s.map_media(&media));
         match self {
             Op::AddMedia { media } => Op::AddMedia { media: Media { id: MediaId(f(media.id.0)), ..media } },
             Op::RemoveMedia { id } => Op::RemoveMedia { id: MediaId(f(id.0)) },
             Op::SetMedia { media } => Op::SetMedia { media: Media { id: MediaId(f(media.id.0)), ..media } },
             Op::AddTrack { index, track } => Op::AddTrack {
                 index,
-                track: Track { id: TrackId(f(track.id.0)), clips: track.clips.into_iter().map(clip).collect(), ..track },
+                track: Track { id: TrackId(f(track.id.0)), clips: track.clips.into_iter().map(clip).collect(), subtitles: subtitles(track.subtitles), ..track },
             },
             Op::RemoveTrack { id } => Op::RemoveTrack { id: TrackId(f(id.0)) },
             Op::SetTrack { id, name, muted, hidden, locked } => Op::SetTrack { id: TrackId(f(id.0)), name, muted, hidden, locked },
+            Op::SetSubtitles { track, subtitles: s } => Op::SetSubtitles { track: TrackId(f(track.0)), subtitles: subtitles(s) },
             Op::AddClip { track, clip: c } => Op::AddClip { track: TrackId(f(track.0)), clip: clip(c) },
             Op::RemoveClip { id } => Op::RemoveClip { id: ClipId(f(id.0)) },
             Op::SetClip { track, clip: c } => Op::SetClip { track: TrackId(f(track.0)), clip: clip(c) },
@@ -546,6 +559,8 @@ pub enum EditError {
     BadRange(ClipId),
     BadTitle(ClipId),
     WrongTrackKind { clip: ClipId, track: TrackId },
+    /// Only titles go on the track with the subtitles.
+    NotASubtitle(ClipId),
     BadTrackIndex(usize),
     BadSettings,
     BadMedia(MediaId),
@@ -570,6 +585,7 @@ impl fmt::Display for EditError {
             EditError::BadRange(id) => write!(f, "{id} has an empty range or one outside its media"),
             EditError::BadTitle(id) => write!(f, "{id} has a title that can't be drawn"),
             EditError::WrongTrackKind { clip, track } => write!(f, "{clip}'s media has nothing to play on {track}"),
+            EditError::NotASubtitle(_) => write!(f, "only subtitles go on the subtitles track"),
             EditError::BadTrackIndex(i) => write!(f, "no track position {i}"),
             EditError::BadSettings => write!(f, "settings need a size, an exact frame rate and a sample rate"),
             EditError::BadMedia(id) => write!(f, "{id} needs a duration and a video or audio stream"),
@@ -712,7 +728,11 @@ impl Project {
         Ok(())
     }
 
-    fn check_clip(&self, clip: &Clip, kind: TrackKind, track: TrackId) -> Result<(), EditError> {
+    fn check_clip(&self, clip: &Clip, track: &Track) -> Result<(), EditError> {
+        let (kind, track, subtitles) = (track.kind, track.id, track.subtitles.is_some());
+        if subtitles && clip.title.is_none() {
+            return Err(EditError::NotASubtitle(clip.id));
+        }
         // What there is to show and hear, and until when.
         let (has_video, has_audio, media_end) = match &clip.title {
             Some(title) => {
@@ -778,7 +798,7 @@ impl Project {
                 let id = media.id;
                 let old = self.media.insert(id, media).ok_or(EditError::UnknownMedia(id));
                 let clips = self.tracks.iter().flat_map(|t| t.clips.iter().filter(|c| c.media == id).map(move |c| (t, c)));
-                let fits = old.as_ref().map_err(Clone::clone).and_then(|_| clips.into_iter().try_for_each(|(t, c)| self.check_clip(c, t.kind, t.id)))
+                let fits = old.as_ref().map_err(Clone::clone).and_then(|_| clips.into_iter().try_for_each(|(t, c)| self.check_clip(c, t)))
                     .and_then(|()| self.markers.iter().filter(|m| m.media == id).try_for_each(|m| self.check_marker(m)));
                 match (old, fits) {
                     (Ok(old), Ok(())) => Ok(Op::SetMedia { media: old }),
@@ -804,8 +824,9 @@ impl Project {
                         return Err(EditError::DuplicateId(id));
                     }
                 }
+                check_subtitles(&track)?;
                 for (i, clip) in track.clips.iter().enumerate() {
-                    self.check_clip(clip, track.kind, track.id)?;
+                    self.check_clip(clip, &track)?;
                     if i > 0 && track.clips[i - 1].end() > clip.start {
                         return Err(EditError::InvalidTrack(track.id));
                     }
@@ -830,9 +851,19 @@ impl Project {
                     locked: std::mem::replace(&mut t.locked, locked),
                 })
             }
+            Op::SetSubtitles { track, subtitles } => {
+                let index = self.track_index(track)?;
+                let old = std::mem::replace(&mut self.tracks[index].subtitles, subtitles);
+                let t = &self.tracks[index];
+                if let Err(e) = check_subtitles(t).and_then(|()| t.clips.iter().try_for_each(|c| self.check_clip(c, t))) {
+                    self.tracks[index].subtitles = old;
+                    return Err(e);
+                }
+                Ok(Op::SetSubtitles { track, subtitles: old })
+            }
             Op::AddClip { track, clip } => {
                 let ti = self.track_index(track)?;
-                self.check_clip(&clip, self.tracks[ti].kind, track)?;
+                self.check_clip(&clip, &self.tracks[ti])?;
                 self.check_new_id(clip.id.0)?;
                 let slot = self.tracks[ti].slot_for(&clip).map_err(|with| EditError::Overlap { clip: clip.id, with })?;
                 let id = clip.id;
@@ -847,7 +878,7 @@ impl Project {
             Op::SetClip { track, clip } => {
                 let (old_ti, old_ci) = self.find_clip(clip.id).ok_or(EditError::UnknownClip(clip.id))?;
                 let ti = self.track_index(track)?;
-                self.check_clip(&clip, self.tracks[ti].kind, track)?;
+                self.check_clip(&clip, &self.tracks[ti])?;
                 let old = self.tracks[old_ti].clips.remove(old_ci);
                 match self.tracks[ti].slot_for(&clip) {
                     Ok(slot) => {
@@ -955,15 +986,23 @@ impl Project {
         }
         for track in &self.tracks {
             claim(track.id.0)?;
+            check_subtitles(track)?;
             for (i, clip) in track.clips.iter().enumerate() {
                 claim(clip.id.0)?;
-                self.check_clip(clip, track.kind, track.id)?;
+                self.check_clip(clip, track)?;
                 if i > 0 && track.clips[i - 1].end() > clip.start {
                     return Err(EditError::Overlap { clip: clip.id, with: track.clips[i - 1].id });
                 }
             }
         }
         Ok(())
+    }
+}
+
+fn check_subtitles(t: &Track) -> Result<(), EditError> {
+    match &t.subtitles {
+        Some(s) if t.kind != TrackKind::Video || !s.valid() => Err(EditError::InvalidTrack(t.id)),
+        _ => Ok(()),
     }
 }
 
@@ -1059,7 +1098,7 @@ mod tests {
     }
 
     fn clip(id: u64, media: MediaId, start: i64, source_in: i64, duration: i64) -> Clip {
-        Clip { id: ClipId(id), media, start: Time(start), source_in: Time(source_in), duration: Time(duration), sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, enter: None, exit: None, speed: Default::default(), keys: Default::default() }
+        Clip { id: ClipId(id), media, start: Time(start), source_in: Time(source_in), duration: Time(duration), sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, enter: None, exit: None, speed: Default::default(), keys: Default::default(), spoken: None }
     }
 
     #[test]

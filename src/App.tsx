@@ -37,6 +37,7 @@ import { ExportDialog } from "./ExportDialog";
 import { EXPORT_FORMATS, type ExportOptions } from "./exports";
 import { ProjectSettings } from "./ProjectSettings";
 import { MediaBin } from "./MediaBin";
+import { Subtitles } from "./Subtitles";
 import { Inspector, type ClipEdge } from "./Inspector";
 import { shapeOf, sizeIn, usePlacing, useTitleSize } from "./placement";
 import { ScriptPage, type ScriptPlace } from "./ScriptPage";
@@ -44,7 +45,7 @@ import { editorUndo, flushScript } from "./ScriptEditor";
 import { Icon } from "./Icon";
 import "./App.css";
 
-type Exported = { path: string; frames: number; width: number; height: number; encoder: string };
+type Exported = { path: string; frames: number; width: number; height: number; encoder: string; subtitles: string | null };
 const MEDIA_EXTENSIONS = [
   "mp4", "mov", "m4v", "mkv", "webm", "avi", "mxf",
   "mp3", "wav", "m4a", "aac", "flac", "ogg", "opus", "aif", "aiff",
@@ -63,7 +64,7 @@ const PAGE_KEY = "montague.page";
 type Page = "script" | "edit";
 /// Menu actions that act on the timeline; on the Script page they'd change
 /// something out of sight, so they wait for the Edit page.
-const TIMELINE_ACTIONS = new Set(["import_on_top", "add_title", "split", "delete", "ripple_delete", "detach_sound", "freeze", "keyframe", "next_keyframe", "previous_keyframe", "paste_insert", "duplicate", "mark_in", "mark_out", "clear_marks", "go_in", "go_out", "toggle_loop", "toggle_safe_areas"]);
+const TIMELINE_ACTIONS = new Set(["import_on_top", "add_title", "make_subtitles", "split", "delete", "ripple_delete", "detach_sound", "freeze", "keyframe", "next_keyframe", "previous_keyframe", "paste_insert", "duplicate", "mark_in", "mark_out", "clear_marks", "go_in", "go_out", "toggle_loop", "toggle_safe_areas"]);
 
 /// Menu actions that open something over the main window's page.
 const DIALOG_ACTIONS = new Set(["export", "project_settings", "settings"]);
@@ -710,6 +711,13 @@ function App({ panel }: { panel?: Panel }) {
     // To write in it.
     openSide("inspector");
   }, [project, openSide]);
+  /// Makes the subtitles, or brings them up to date with the cut.
+  const updateSubtitles = async () => {
+    if (showCurrent()) return;
+    const track = latest.current.snapshot?.project.tracks.find((t) => t.subtitles);
+    // Asked for once every line has been deleted, they are all wanted back.
+    await invoke("subtitles_update", { fresh: track !== undefined && !track.clips.length }).catch(fail);
+  };
   /// Holds the frame at the playhead: the selected clip's when it is there.
   const freeze = () => {
     const { snapshot: s, selection: ids } = latest.current;
@@ -796,6 +804,12 @@ function App({ panel }: { panel?: Panel }) {
     import: importMedia,
     import_on_top: importOnTop,
     add_title: () => addTitle(),
+    make_subtitles: () => {
+      setBinTab("subtitles");
+      if (main && away.includes("media")) openPanel("media");
+      else if (main) setBinShown(true);
+      updateSubtitles();
+    },
     // These show over the main window's page.
     export: () => latest.current.hasClips && latest.current.exporting === null && setDialog("export"),
     project_settings: () => setDialog("project"),
@@ -823,6 +837,7 @@ function App({ panel }: { panel?: Panel }) {
     toggle_loop: () => setLooping((l) => !l),
     toggle_proxies: () => setUseProxies(!latest.current.useProxies),
     settings: () => setSettings((s) => s ?? "Appearance"),
+    settings_speech: () => setSettings("Speech"),
     toggle_safe_areas: () => setSafeAreas(!latest.current.safeAreas),
     palette: () => {
       // Asked for from a window without one of its own.
@@ -1172,7 +1187,7 @@ function App({ panel }: { panel?: Panel }) {
     if (!project) return [];
     const theme = loadTheme();
     const timeline = !writing;
-    const usable: Record<string, boolean> = { select_all: timeline, undo: !!snapshot?.undo, redo: !!snapshot?.redo, export: hasClips && exporting === null, play: playable, split: hasClips, freeze: hasClips, delete: selection.size > 0, ripple_delete: selection.size > 0, copy: timeline && selection.size > 0, cut: timeline && selection.size > 0, duplicate: selection.size > 0, paste: timeline && clipboard !== null, paste_insert: clipboard !== null, detach_sound: selectedVideoWithSound };
+    const usable: Record<string, boolean> = { select_all: timeline, undo: !!snapshot?.undo, redo: !!snapshot?.redo, export: hasClips && exporting === null, play: playable, split: hasClips, freeze: hasClips, make_subtitles: hasClips, delete: selection.size > 0, ripple_delete: selection.size > 0, copy: timeline && selection.size > 0, cut: timeline && selection.size > 0, duplicate: selection.size > 0, paste: timeline && clipboard !== null, paste_insert: clipboard !== null, detach_sound: selectedVideoWithSound };
     const act = (id: string) => () => {
       if (!main && DIALOG_ACTIONS.has(id)) return inMain(id);
       if (page === "script" && TIMELINE_ACTIONS.has(id)) setPage("edit");
@@ -1268,6 +1283,19 @@ function App({ panel }: { panel?: Panel }) {
                 onPlace={placeMedia}
                 onRelink={relink}
                 onCarry={carry}
+                subtitles={
+                  <Subtitles
+                    project={project}
+                    selection={selection}
+                    speech={speech}
+                    onSelect={setSelection}
+                    onSeek={seekTo}
+                    onEdit={edit}
+                    onUpdate={updateSubtitles}
+                    onSpeech={() => (main ? setSettings("Speech") : inMain("settings_speech"))}
+                    onError={fail}
+                  />
+                }
                 onDetach={main ? () => openPanel("media") : undefined}
                 onClose={main ? () => setBinShown(false) : undefined}
               />
@@ -1506,7 +1534,7 @@ function App({ panel }: { panel?: Panel }) {
           )}
           {exported && (
             <span className="job">
-              <span className="dot ok" /> Exported {exported.width > 0 && `${exported.width}×${exported.height} `}to {exported.path.split(/[\\/]/).pop()}
+              <span className="dot ok" /> Exported {exported.width > 0 && `${exported.width}×${exported.height} `}to {exported.path.split(/[\\/]/).pop()}{exported.subtitles && ", with an .srt file beside it"}
               <button onClick={() => revealItemInDir(exported.path).catch(fail)}>{finder}</button>
               <button className="ghost" onClick={() => setExported(null)} aria-label="Dismiss">
                 ×
@@ -1738,7 +1766,7 @@ function App({ panel }: { panel?: Panel }) {
       {palette}
       {dialog === "project" && project && <ProjectSettings project={project} onEdit={setFormat} onClose={() => setDialog(null)} />}
       {dialog === "export" && project && (
-        <ExportDialog settings={project.settings} fps={fps} duration={duration} marks={marks} onExport={exportVideo} onClose={() => setDialog(null)} />
+        <ExportDialog settings={project.settings} fps={fps} duration={duration} marks={marks} subtitles={project.tracks.some((t) => t.subtitles && t.clips.length > 0)} onExport={exportVideo} onClose={() => setDialog(null)} />
       )}
       {settings && (
         <Settings

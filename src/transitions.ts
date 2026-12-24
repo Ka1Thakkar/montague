@@ -35,7 +35,7 @@ export function transitionAt(track: Track, clip: Clip, edge: "start" | "end"): T
 }
 
 /// Sound can only fade: across a cut, or to silence.
-export const suits = (kind: Transition["kind"], track: Track) => track.kind === "video" || kind === "dissolve" || kind === "dip";
+export const suits = (kind: Transition["kind"], track: Track) => !track.subtitles && (track.kind === "video" || kind === "dissolve" || kind === "dip");
 
 /// A place a transition can go: where a clip starts, or ends with nothing
 /// right after it. `at` is in flicks.

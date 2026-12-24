@@ -39,7 +39,12 @@ export type Clip = {
   exit?: Transition;
   /// What of it changes as it plays.
   keys?: Keys;
+  /// The speech a subtitle puts in words.
+  spoken?: Spoken;
 };
+/// See subtitles.rs: parts of media in their own time, in flicks.
+export type Stretch = { media: number; from: number; to: number };
+export type Spoken = { parts: Stretch[]; fixed?: boolean; timed?: boolean };
 /// See transition.rs. `length` is in flicks.
 export type Transition = { kind: "dissolve" | "dip" | "wipe" | "push"; length: number; direction: "left" | "right" | "up" | "down"; color: string };
 export type Align = "left" | "center" | "right";
@@ -90,7 +95,9 @@ export type GradeChange = Partial<Omit<Grade, "lut">> & { lut?: Grade["lut"] | n
 /// How loud a clip is: decibels (-60 is silent), and fades in flicks.
 export type Level = { gain: number; fadeIn: number; fadeOut: number };
 export type TrackKind = "video" | "audio";
-export type Track = { id: number; kind: TrackKind; name: string; muted: boolean; hidden: boolean; locked: boolean; clips: Clip[] };
+export type Track = { id: number; kind: TrackKind; name: string; muted: boolean; hidden: boolean; locked: boolean; clips: Clip[]; subtitles?: SubtitlesLook };
+/// How all the lines of a subtitles track look.
+export type SubtitlesLook = { title: Title; placement: Placement; skipped?: Stretch[] };
 /// A clip on the clipboard, and the track it came from.
 export type Copied = { track: number; kind: TrackKind; clip: Clip };
 /// A script, as the Markdown it was written in.
@@ -192,8 +199,10 @@ export type Edit =
   | { kind: "moveKeys"; clip: number; from: number; to: number }
   | { kind: "ease"; clips: number[]; at: number; ease: Ease }
   | { kind: "addTitle"; at: number; style: TitleStyle }
-  /// What is left out of `change` stays as it is.
+  /// What is left out of `change` stays as it is. For a subtitle, all but
+  /// the words changes on every line.
   | { kind: "setTitle"; clips: number[]; change: TitleChange }
+  | { kind: "joinSubtitles"; clips: number[] }
   /// Null is a plain cut. `length` is in seconds.
   | { kind: "setTransition"; clips: number[]; edge: "start" | "end"; transition: Partial<Omit<Transition, "kind">> & Pick<Transition, "kind"> | null }
   /// The whole file, after the last clip or at `at`. See session.rs.

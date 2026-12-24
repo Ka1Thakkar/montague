@@ -11,7 +11,7 @@ import { baseName, Clip, clipName, sourceOut, speedName, speedOf, type Cut, type
 /// Width of the track name column, px.
 const HEAD = 128;
 /// Heights, px: the footage has the most room, titles need little.
-const ROW = { main: 78, video: 50, titles: 30, sound: 46, music: 38 } as const;
+const ROW = { main: 78, video: 50, titles: 30, subtitles: 30, sound: 46, music: 38 } as const;
 /// Clips are drawn in steps of this while scrolling, px, and only those in
 /// view exist.
 const STRETCH = 480;
@@ -74,10 +74,11 @@ type Props = {
 };
 
 /// What a track is for, as it's drawn: the footage (the lowest video track),
-/// pictures over it, titles, the first audio track, and those under it.
+/// pictures over it, titles, subtitles, the first audio track, and those under it.
 function role(track: Track, tracks: Track[]): keyof typeof ROW {
   const last = <T,>(all: T[]) => all[all.length - 1];
   if (track.kind === "audio") return track === tracks.find((t) => t.kind === "audio") ? "sound" : "music";
+  if (track.subtitles) return "subtitles";
   if (track === last(tracks.filter((t) => t.kind === "video"))) return "main";
   return track.clips.length && track.clips.every((c) => c.title) ? "titles" : "video";
 }
@@ -236,7 +237,7 @@ const ClipBlock = memo(function ClipBlock({
       {media && to - from >= NARROW && audible && <Waveform {...{ clip, media, pps, from, to, trimmed, width, trimming }} />}
       {!narrow && (
         <span className="tl-clip-name">
-          {isTitle && <Icon name="text" />}
+          {isTitle && !clip.spoken && <Icon name="text" />}
           {speedName(clip) && <b className="tl-clip-speed">{speedName(clip)}</b>}
           {name}
         </span>
@@ -300,9 +301,11 @@ const TrackHead = memo(function TrackHead({ track, onEdit }: { track: Track; onE
           <Icon name={track.hidden ? "hidden" : "eye"} />
         </button>
       )}
-      <button aria-pressed={track.muted} aria-label={`Mute ${track.name}`} title={track.muted ? "Hear its sound" : "Mute its sound"} onClick={() => set({ muted: !track.muted })}>
-        <Icon name={track.muted ? "muted" : "sound"} />
-      </button>
+      {!track.subtitles && (
+        <button aria-pressed={track.muted} aria-label={`Mute ${track.name}`} title={track.muted ? "Hear its sound" : "Mute its sound"} onClick={() => set({ muted: !track.muted })}>
+          <Icon name={track.muted ? "muted" : "sound"} />
+        </button>
+      )}
       <button aria-pressed={track.locked} aria-label={`Lock ${track.name}`} title={track.locked ? "Unlock it" : "Lock it, so nothing on it changes or moves"} onClick={() => set({ locked: !track.locked })}>
         <Icon name={track.locked ? "lock" : "unlock"} />
       </button>
@@ -455,7 +458,7 @@ export function Timeline({ project, duration, fps, selection, onSelect, onSeek, 
       return join && { track: null, at: secs(join.at), join };
     }
     const media = item.kind === "media" ? item.media : null;
-    if (media && track && (track.locked || !(track.kind === "video" ? media.hasVideo : media.hasAudio))) return null;
+    if (media && track && (track.locked || track.subtitles || !(track.kind === "video" ? media.hasVideo : media.hasAudio))) return null;
     const at = Math.max(0, (x - contentRef.current!.getBoundingClientRect().left - HEAD) / pps);
     // Either end snaps to the playhead and the clips, as a clip's do.
     const points = [0, position().time, ...project.tracks.flatMap((t) => t.clips.flatMap((c) => [secs(c.start), secs(c.start + c.duration)]))];
@@ -586,7 +589,7 @@ export function Timeline({ project, duration, fps, selection, onSelect, onSeek, 
           let to: number | null = null;
           const row = document.elementFromPoint(m.clientX, m.clientY)?.closest<HTMLElement>("[data-track]");
           const over = row ? Number(row.dataset.track) : null;
-          if (oneTrack && over !== null && over !== trackId && project.tracks.find((t) => t.id === over)?.kind === kind) to = over;
+          if (oneTrack && over !== null && over !== trackId && project.tracks.find((t) => t.id === over && !t.subtitles)?.kind === kind) to = over;
           latest = { kind: "move", ids, by, track: to, snap };
         } else {
           const edge = part;
@@ -676,7 +679,7 @@ export function Timeline({ project, duration, fps, selection, onSelect, onSeek, 
     const moving = drag?.kind === "move" ? drag : null;
     // Placeholders still waiting for a shot, on the video track above the
     // footage.
-    const video = project.tracks.filter((t) => t.kind === "video");
+    const video = project.tracks.filter((t) => t.kind === "video" && !t.subtitles);
     const slotTrack = video.length > 1 ? video[0].id : null;
     const slots = project.markers
       .filter((m) => m.length != null && !filled(project, m))

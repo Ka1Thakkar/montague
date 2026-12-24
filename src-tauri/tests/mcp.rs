@@ -188,6 +188,29 @@ async fn an_agent_reads_and_searches_what_is_said() {
     assert_eq!(phrase["matches"][0]["text"], "there, welcome.");
     assert!(call(addr, "secret", "search_transcript", json!({"phrase": "hi", "media": 12345})).await.is_err());
 
+    // Subtitles from it, corrected before the user has applied any of it.
+    assert!(call(addr, "secret", "get_subtitles", json!({})).await.unwrap_err().contains("make_subtitles"));
+    call(addr, "secret", "make_subtitles", json!({})).await.unwrap();
+    assert!(call(addr, "secret", "make_subtitles", json!({})).await.unwrap_err().contains("already match"));
+    let lines = call(addr, "secret", "get_subtitles", json!({})).await.unwrap()["lines"].clone();
+    let texts: Vec<&str> = lines.as_array().unwrap().iter().map(|l| l["text"].as_str().unwrap()).collect();
+    assert_eq!(texts, ["Hello there, welcome.", "Welcome back."]);
+    let (first, second) = (lines[0]["id"].clone(), lines[1]["id"].clone());
+    call(addr, "secret", "fix_subtitles", json!({"lines": [{"id": second, "text": "Welcome, Beck."}]})).await.unwrap();
+    call(addr, "secret", "split_subtitle", json!({"id": first, "words": 2})).await.unwrap();
+    call(addr, "secret", "set_title", json!({"clips": [first], "look": {"size": 0.07}})).await.unwrap();
+    call(addr, "secret", "cut_media_ranges", json!({"media": media, "ranges": [{"start": 2.2, "end": 3.0}]})).await.unwrap();
+    assert!(call(addr, "secret", "make_subtitles", json!({})).await.unwrap_err().contains("already match"), "a cut between lines moves them along");
+    let lines = call(addr, "secret", "get_subtitles", json!({"from": 0.0})).await.unwrap()["lines"].clone();
+    let texts: Vec<&str> = lines.as_array().unwrap().iter().map(|l| l["text"].as_str().unwrap()).collect();
+    assert_eq!(texts, ["Hello there,", "welcome.", "Welcome, Beck."]);
+    let timeline = call(addr, "secret", "get_timeline", json!({})).await.unwrap();
+    let track = &timeline["tracks"][0];
+    assert_eq!((&track["subtitles"]["lines"], &track["subtitles"]["look"]["size"], &track["clips"]), (&json!(3), &json!(0.07), &json!([])));
+    let id = desk.session.lock().unwrap().changesets()[0].id;
+    desk.session.lock().unwrap().apply_changeset(id, None).unwrap();
+    assert_eq!(desk.session.lock().unwrap().project().subtitles().unwrap().0.clips.len(), 3);
+
     server.stop();
     transcripts.stop();
     let _ = std::fs::remove_dir_all(&cache);

@@ -35,6 +35,7 @@ use crate::index::transcript::{Status as TranscriptStatus, Transcripts};
 use crate::project::changeset::{Intent, Mark};
 use crate::project::edit::Edge;
 use crate::project::grade::GradeChange;
+use crate::project::subtitles;
 use crate::project::session::{Animation, CropChange, Edit, NewKey, NewTransition, PlacementChange, Session};
 use crate::project::{
     Align, ClipId, CueClass, CueEntry, CueKey, CueKind, CueRef, Direction, Ease, MediaId, Passage, Placement, Project, Prop, TitleChange, TitleStyle, TrackId, TrackKind, TransitionKind,
@@ -568,6 +569,53 @@ pub struct PlaceOnTop {
     label: Option<String>,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MakeSubtitles {
+    /// Make every line again from the transcripts, losing the changes made
+    /// to them.
+    #[serde(default)]
+    start_again: bool,
+    label: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct GetSubtitles {
+    /// Timeline seconds to start and stop at; all of them when not given.
+    from: Option<f64>,
+    to: Option<f64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SubtitleText {
+    /// From get_subtitles.
+    id: u64,
+    /// All it says now. A line break starts its second row; keep rows to
+    /// about 42 characters, or 20 in vertical video.
+    text: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct FixSubtitles {
+    lines: Vec<SubtitleText>,
+    label: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SplitSubtitle {
+    id: u64,
+    /// How many of its words stay in the first line.
+    words: usize,
+    label: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct JoinSubtitles {
+    /// Lines that follow each other.
+    ids: Vec<u64>,
+    label: Option<String>,
+}
+
 #[derive(Clone, Copy, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum StyleParam {
@@ -967,7 +1015,9 @@ fn describe(project: &Project) -> serde_json::Value {
             "muted": t.muted,
             "hidden": t.hidden,
             "locked": t.locked,
-            "clips": t.clips.iter().enumerate().map(|(i, c)| json!({
+            // Many, and all alike: get_subtitles lists them.
+            "subtitles": t.subtitles.as_ref().map(|s| json!({ "lines": t.clips.len(), "look": s.title, "picture": s.placement })),
+            "clips": t.clips.iter().enumerate().filter(|_| t.subtitles.is_none()).map(|(i, c)| json!({
                 "id": c.id.0,
                 "media": c.title.is_none().then_some(c.media.0),
                 "title": c.title,
@@ -1025,6 +1075,18 @@ impl Tools {
             }
         });
         result.expect("with_session runs its closure")
+    }
+
+    /// The project as it would be with the caller's changes applied.
+    fn staged(&self, context: &rmcp::service::RequestContext<rmcp::RoleServer>) -> Option<Project> {
+        let caller = caller(context);
+        let mut project = None;
+        self.desk.with_session(&mut |session| {
+            let staged = open_changeset(session, &caller).and_then(|id| session.staged(id).ok());
+            project = Some(staged.unwrap_or(session.project()).clone());
+            Changed::Nothing
+        });
+        project
     }
 
     fn propose_edit(&self, context: &rmcp::service::RequestContext<rmcp::RoleServer>, label: Option<String>, default: &str, edit: Edit) -> Result<CallToolResult, ErrorData> {
@@ -1757,6 +1819,69 @@ impl Tools {
         }
     }
 
+    #[tool(description = "Propose subtitles for everything said on the timeline, from the transcripts; or when there are some, bring them up to date after changes to the cut, leaving lines it didn't touch as they are. Make them once the cut is settled. Then read them with get_subtitles and put names and misheard words right with fix_subtitles.")]
+    fn make_subtitles(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<MakeSubtitles>) -> Result<CallToolResult, ErrorData> {
+        let Some(project) = self.staged(&context) else { return refuse("there is no project open") };
+        // Asked for one by one, so that those never asked for are, and the
+        // agent hears why the others aren't there.
+        let mut found = subtitles::Transcripts::new();
+        let mut pending = Vec::new();
+        for id in subtitles::media_heard(&project) {
+            let Some(m) = project.media.get(&id) else { continue };
+            match self.transcript(&m.path) {
+                Ok(t) => {
+                    found.insert(id, t);
+                }
+                Err(why) => pending.push(format!("{}: {why}", m.path.file_name().unwrap_or(m.path.as_os_str()).to_string_lossy())),
+            }
+        }
+        if !pending.is_empty() {
+            return refuse(format!("some of what is heard isn't transcribed. {}", pending.join("; ")));
+        }
+        let update = subtitles::update(&project, &found, p.start_again);
+        if update.is_empty() {
+            return refuse(if project.subtitles().is_some() { "the subtitles already match the cut" } else { "nothing is said on the timeline" });
+        }
+        let default = if project.subtitles().is_some() && !p.start_again { "Update the subtitles" } else { "Make subtitles" };
+        self.propose_edit(&context, p.label, default, update.edit(p.start_again))
+    }
+
+    #[tool(description = "The subtitles as they would be with your proposed changes applied: each line's id, start and end in timeline seconds, and text. How they look is in get_timeline: set_title and set_picture, given any one line, change the look and place of them all.")]
+    fn get_subtitles(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<GetSubtitles>) -> Result<CallToolResult, ErrorData> {
+        let Some(project) = self.staged(&context) else { return refuse("there is no project open") };
+        let Some((track, _)) = project.subtitles() else { return refuse("there are no subtitles yet; make_subtitles makes them") };
+        let (from, to) = (p.from.unwrap_or(f64::MIN), p.to.unwrap_or(f64::MAX));
+        let lines = track.clips.iter().filter(|c| c.end().as_secs_f64() > from && c.start.as_secs_f64() < to);
+        ok(json!({ "lines": lines.map(|c| json!({
+            "id": c.id.0,
+            "start": secs(c.start),
+            "end": secs(c.end()),
+            "text": c.title.as_ref().map(|t| &t.text),
+        })).collect::<Vec<_>>() }))
+    }
+
+    #[tool(description = "Propose changing what subtitles say, such as a name the transcript misheard. Give every line that needs it at once. The words stay right when make_subtitles brings the lines up to date later.")]
+    fn fix_subtitles(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<FixSubtitles>) -> Result<CallToolResult, ErrorData> {
+        let lines = p.lines.into_iter().map(|l| (ClipId(l.id), l.text)).collect();
+        self.propose_edit(&context, p.label, "Fix subtitles", Edit::WordSubtitles { lines })
+    }
+
+    #[tool(description = "Propose splitting a subtitle in two after some of its words.")]
+    fn split_subtitle(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<SplitSubtitle>) -> Result<CallToolResult, ErrorData> {
+        let Some(project) = self.staged(&context) else { return refuse("there is no project open") };
+        let clip = ClipId(p.id);
+        let at = self.desk.transcripts().and_then(|t| {
+            let (found, _) = crate::subtitles::gather(&project, t);
+            subtitles::split_time(&project, &found, project.clip(clip)?.1, p.words)
+        });
+        self.propose_edit(&context, p.label, "Split a subtitle", Edit::SplitSubtitle { clip, words: p.words, at })
+    }
+
+    #[tool(description = "Propose making one subtitle of two or more that follow each other. Keep lines to two rows.")]
+    fn join_subtitles(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<JoinSubtitles>) -> Result<CallToolResult, ErrorData> {
+        self.propose_edit(&context, p.label, "Join subtitles", Edit::JoinSubtitles { clips: p.ids.into_iter().map(ClipId).collect() })
+    }
+
     #[tool(description = "Propose how clips come on at their start or go off at their end: a dissolve, a dip through a colour, a wipe, a push, or a plain cut. Between two clips that meet it runs either side of the cut, showing and playing a little of what was cut off each. Their sound fades along with it, on audio tracks too, which crossfades music. A clip with nothing beside it fades in from, or out to, what is below. Straight cuts suit most edits: keep transitions for changes of subject or time.")]
     fn set_transition(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<SetTransition>) -> Result<CallToolResult, ErrorData> {
         let kind = match p.kind {
@@ -1829,6 +1954,7 @@ impl ServerHandler for Tools {
                  Lay pictures over others with place_on_top, and place, size and crop them with set_picture. \
                  Fix or match shots' colours with set_colour. \
                  Put words on screen with add_title, such as for a script's text and card cues. \
+                 Subtitle what is said with make_subtitles once the cut is settled, and correct misheard words with fix_subtitles. \
                  Soften a change of subject with set_transition. \
                  Changes you ask for are proposals: they go into your changeset, which the user reviews and applies in \
                  Montague. Prefer cut_media_ranges for removing material, since media time stays right as the timeline changes.",
