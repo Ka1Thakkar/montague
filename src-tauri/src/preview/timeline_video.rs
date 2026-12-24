@@ -18,7 +18,7 @@ use super::cards::{self, Laid, Pose};
 use super::titles::{self, Drawn};
 use super::lut::Cube;
 use super::{Effect, Layer, Look, Picture, Trying, VideoFrame};
-use crate::project::{Card, Clip, ClipId, Direction, MediaId, OnScreen, Passage, Placement, Project, Rate, Speed, Time, Title, TrackKind, TransitionKind};
+use crate::project::{Card, CardLook, Clip, ClipId, Direction, MediaId, OnScreen, Passage, Placement, Project, Rate, Speed, Time, Title, TrackKind, TransitionKind};
 
 /// Media files kept open at once, unless more are on screen together. Each
 /// holds a decoder and a frame cache.
@@ -111,6 +111,8 @@ struct Kept {
 /// A card laid out, what for, and as it was last drawn.
 struct KeptCard {
     card: Card,
+    /// How the project's cards looked.
+    look: CardLook,
     laid: Arc<Laid>,
     last: Option<(Pose, f64, Arc<VideoFrame>)>,
 }
@@ -157,6 +159,8 @@ struct Cut {
     still: bool,
     /// The timeline's size, for drawing a title or a card.
     frame: (u32, u32),
+    /// How the project's cards look.
+    look: CardLook,
 }
 
 enum Ready {
@@ -198,7 +202,7 @@ impl Preparer {
                             Some(Ready::Title(Arc::new(titles::draw(title, cut.frame, titles::density(cut.clip.placement.scale)))))
                         } else if let Some(card) = &cut.clip.card {
                             let photo = (!cut.path.as_os_str().is_empty()).then(|| decode::still(&cut.path).ok().map(Arc::new)).flatten();
-                            Some(Ready::Card(Arc::new(cards::lay_out(card, cut.frame)), photo))
+                            Some(Ready::Card(Arc::new(cards::lay_out(card, &cut.look, cut.frame)), photo))
                         } else if cut.still {
                             decode::still(&cut.path).ok().map(|f| Ready::Still(Arc::new(f)))
                         } else {
@@ -529,7 +533,7 @@ impl TimelineVideo {
                     let kept = clip.photo().is_some_and(|p| self.stills.contains_key(&p));
                     let path = if kept { PathBuf::new() } else { self.path_of(&clip).ok()? };
                     let source_time = self.source_time(&clip, t);
-                    Some(Cut { index: at, still: self.project.is_still(&clip), clip, path, source_time, frame: frame_size(&self.project) })
+                    Some(Cut { index: at, still: self.project.is_still(&clip), clip, path, source_time, frame: frame_size(&self.project), look: self.project.look.clone() })
                 })
                 .collect();
         }
@@ -675,7 +679,7 @@ impl TimelineVideo {
 
     /// `clip`'s card as last laid out, if it still says the same.
     fn kept_card(&self, clip: &Clip) -> Option<&KeptCard> {
-        self.cards.get(&clip.id).filter(|k| clip.card.as_ref() == Some(&k.card))
+        self.cards.get(&clip.id).filter(|k| clip.card.as_ref() == Some(&k.card) && k.look == self.project.look)
     }
 
     /// `clip`'s card as it is `on` screen, with its photo kept if it has one.
@@ -689,11 +693,11 @@ impl TimelineVideo {
                     photo = ready;
                     laid
                 }
-                _ => Arc::new(cards::lay_out(card, frame_size(&self.project))),
+                _ => Arc::new(cards::lay_out(card, &self.project.look, frame_size(&self.project))),
             };
             // Laying one out again is quick; the pictures are large.
             self.cards.retain(|id, _| on_screen.iter().any(|c| c.id == *id));
-            self.cards.insert(clip.id, KeptCard { card: card.clone(), laid, last: None });
+            self.cards.insert(clip.id, KeptCard { card: card.clone(), look: self.project.look.clone(), laid, last: None });
         }
         if let Some(media) = card.picture {
             self.still(media, photo, on_screen)?;

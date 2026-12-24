@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::look::CardLook;
 use super::model::{Clip, MediaId, Track};
 use super::time::Time;
 
@@ -41,7 +42,7 @@ pub enum Motion {
     None,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Card {
     pub template: Template,
@@ -59,6 +60,9 @@ pub struct Card {
     /// background. Only a photo card has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picture: Option<MediaId>,
+    /// How it looks, when that isn't as the project's cards do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look: Option<Box<CardLook>>,
 }
 
 impl Card {
@@ -77,7 +81,7 @@ impl Card {
             Template::List => ("First point\nSecond point\nThird point", "Heading"),
             Template::Photo => ("What it shows", ""),
         };
-        Self { template, text: text.into(), detail: detail.into(), motion: Motion::default(), picture: None }
+        Self { template, text: text.into(), detail: detail.into(), motion: Motion::default(), picture: None, look: None }
     }
 
     /// The nearest card that is allowed.
@@ -91,7 +95,7 @@ impl Card {
     }
 
     pub(super) fn valid(&self) -> bool {
-        [&self.text, &self.detail].iter().all(|s| s.chars().count() <= Self::LONGEST) && (self.picture.is_none() || self.template == Template::Photo)
+        [&self.text, &self.detail].iter().all(|s| s.chars().count() <= Self::LONGEST) && (self.picture.is_none() || self.template == Template::Photo) && self.look.as_ref().is_none_or(|l| l.valid())
     }
 }
 
@@ -114,6 +118,7 @@ impl CardChange {
             detail: self.detail.clone().unwrap_or(c.detail),
             motion: self.motion.unwrap_or(c.motion),
             picture: self.picture.or(c.picture),
+            look: c.look,
         }
     }
 

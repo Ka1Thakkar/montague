@@ -1158,7 +1158,7 @@ function App({ panel }: { panel?: Panel }) {
   const placedAt = usePlayback((p) => (onScreen && only?.keys ? p.time : 0));
   const placing = onScreen && only ? posed(only, placedAt, fps) : null;
 
-  const ownBox = useOwnBox(placing, project?.settings);
+  const ownBox = useOwnBox(placing, project?.settings, project?.look);
 
   /// Opens the agent panel, wherever it is.
   const openAgent = () => (agentDetached ? openPanel("agent") : openSide("agent"));

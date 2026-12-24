@@ -15,7 +15,7 @@ use montague_lib::preview::renderer::{Compositor, Image};
 use montague_lib::preview::timeline_video::TimelineVideo;
 use montague_lib::project::edit::Edge;
 use montague_lib::project::session::{Edit, NewTransition, PlacementChange, Session};
-use montague_lib::project::{Card, CardChange, Clip, MediaId, Motion, OnScreen, Project, Template, TransitionKind};
+use montague_lib::project::{Card, CardChange, CardLook, CardLookChange, CardStyle, Clip, MediaId, Motion, OnScreen, Project, Template, TransitionKind};
 
 const ALL: [Template; 7] = [Template::Text, Template::Name, Template::Link, Template::Callout, Template::Quote, Template::List, Template::Photo];
 const WIDE: (u32, u32) = (1280, 720);
@@ -71,13 +71,13 @@ fn what_a_card_says_fits_whatever_its_length_and_shape() {
     let said = ["Hi", "Read more. Forget less.", "Donaudampfschifffahrtsgesellschaftskapitänsmütze", "One\nTwo\nThree\nFour\nFive\nSix\nSeven\nEight\nNine\nTen\nEleven", &long];
     for frame in [WIDE, TALL, (1000, 1000)] {
         for text in said {
-            let laid = cards::lay_out(&card(Template::Text, text, "").clamped(), frame);
+            let laid = cards::lay_out(&card(Template::Text, text, "").clamped(), &CardLook::default(), frame);
             let (left, top, right, bottom) = letters(&at_rest(&laid));
             assert!(left as f64 > 0.05 * f64::from(frame.0) && f64::from(right) < 0.95 * f64::from(frame.0), "{text:.20} across {frame:?}: {left} to {right}");
             assert!(top as f64 > 0.05 * f64::from(frame.1) && f64::from(bottom) < 0.95 * f64::from(frame.1), "{text:.20} down {frame:?}: {top} to {bottom}");
         }
         for (name, detail) in [("Maya", ""), ("Maya Rao", "Reads forty books a year"), (&long[..], &long[..]), (said[2], said[2])] {
-            let laid = cards::lay_out(&card(Template::Name, name, detail).clamped(), frame);
+            let laid = cards::lay_out(&card(Template::Name, name, detail).clamped(), &CardLook::default(), frame);
             let place = laid.place();
             assert!((place.x + 0.5 - place.width / 2.0 - 0.06).abs() < 1e-6, "its left stays put: {place:?}");
             assert!(place.x + place.width / 2.0 < 0.5 && place.height < 0.5 && place.y + place.height / 2.0 < 0.45, "{name:.20} in {frame:?}: {place:?}");
@@ -101,7 +101,7 @@ fn the_other_cards_fit_too() {
         for template in [Template::Link, Template::Callout, Template::Quote, Template::List, Template::Photo] {
             for (text, detail) in said.iter().flat_map(|t| [(*t, ""), (*t, said[1]), (*t, *t)]) {
                 let what = format!("{template:?} {text:.20} with {detail:.10} in {frame:?}");
-                let laid = cards::lay_out(&card(template, text, detail).clamped(), frame);
+                let laid = cards::lay_out(&card(template, text, detail).clamped(), &CardLook::default(), frame);
                 let place = laid.place();
                 let (w, h) = (f64::from(frame.0), f64::from(frame.1));
                 if template != Template::Photo {
@@ -131,8 +131,8 @@ fn the_ring_of_a_callout_is_in_the_middle_whatever_it_says() {
                 let (_, _, _, bottom) = letters(&drawn);
                 f64::from(bottom) - f64::from(drawn.planes[0].height) / 2.0 + place.y * f64::from(frame.1)
             };
-            let bare = drawn_at(&cards::lay_out(&card(Template::Callout, "", ""), frame));
-            let now = drawn_at(&cards::lay_out(&card(Template::Callout, text, ""), frame));
+            let bare = drawn_at(&cards::lay_out(&card(Template::Callout, "", ""), &CardLook::default(), frame));
+            let now = drawn_at(&cards::lay_out(&card(Template::Callout, text, ""), &CardLook::default(), frame));
             assert!((now - bare).abs() <= 2.0, "{text} in {frame:?}: {now}, {bare}");
         }
     }
@@ -140,7 +140,7 @@ fn the_ring_of_a_callout_is_in_the_middle_whatever_it_says() {
 
 #[test]
 fn points_come_on_one_after_the_other() {
-    let laid = cards::lay_out(&card(Template::List, "One\n\n  Two\nThree", "After every chapter"), WIDE);
+    let laid = cards::lay_out(&card(Template::List, "One\n\n  Two\nThree", "After every chapter"), &CardLook::default(), WIDE);
     let light = |since: f64| laid.draw(laid.pose(OnScreen { since, ..RESTING }), 0.5).planes[0].data.iter().filter(|&&v| v > 150).count();
     // The heading, then each point, wherever the last has just arrived.
     let lit = [0.55, 0.95, 1.4, 1.95].map(light);
@@ -216,7 +216,7 @@ fn a_photo_fills_its_card_and_slowly_grows() {
 fn an_empty_card_draws() {
     for template in ALL {
         for frame in [WIDE, (2, 2)] {
-            let laid = cards::lay_out(&card(template, " \n ", ""), frame);
+            let laid = cards::lay_out(&card(template, " \n ", ""), &CardLook::default(), frame);
             assert!(laid.place().width.is_finite());
             at_rest(&laid);
         }
@@ -254,7 +254,7 @@ fn trimming_changes_how_long_it_stays_not_how_it_moves() {
     }
     // Too short for both, it still gets all the way on.
     for motion in [Motion::Calm, Motion::Snappy] {
-        let laid = cards::lay_out(&Card { motion, ..card(Template::Text, "Four words of it", "") }, WIDE);
+        let laid = cards::lay_out(&Card { motion, ..card(Template::Text, "Four words of it", "") }, &CardLook::default(), WIDE);
         let most = (0..10).map(|i| f64::from(i) / 30.0 + 1.0 / 60.0).map(|t| laid.pose(OnScreen { since: t, until: 1.0 / 3.0 - t, comes: true, goes: true }));
         let light = |p| laid.draw(p, 0.25).planes[0].data.iter().map(|&v| u64::from(v)).sum::<u64>();
         let whole = light(laid.pose(RESTING));
@@ -394,6 +394,81 @@ fn an_export_has_the_frames_the_preview_shows() {
     }
 }
 
+#[test]
+fn cards_share_the_projects_look_unless_they_have_their_own() {
+    let mut session = with_card(Template::Text, 4.0, CardChange::default());
+    session.edit(&Edit::AddCard { at: 5.0, length: Some(4.0), template: Template::Text, card: CardChange::default() }).unwrap();
+    let ids = clips(&session).iter().map(|c| c.id).collect::<Vec<_>>();
+    // The corner of the frame is only ever what is behind the words.
+    let corners = |s: &Session| [2.0, 7.0].map(|t| { let i = composed(s.project(), t); [i.data[2], i.data[1], i.data[0]] });
+    let close = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 4);
+    let (cream, yellow, red) = ([0xf6, 0xed, 0xdc], [0xff, 0xc8, 0x57], [200, 20, 20]);
+    let set = |s: &mut Session, clips: &[_], change: CardLookChange, shared| s.edit(&Edit::SetLook { clips: clips.to_vec(), change, shared });
+    let style = |style| CardLookChange { style: Some(style), ..Default::default() };
+
+    // All of them.
+    set(&mut session, &[], style(CardStyle::Paper), false).unwrap();
+    assert!(corners(&session).iter().all(|&c| close(c, cream)), "{:?}", corners(&session));
+    // One gets its own, and no longer changes with the rest.
+    set(&mut session, &ids[..1], style(CardStyle::Bold), false).unwrap();
+    let first = clips(&session).iter().position(|c| c.start == montague_lib::project::Time::ZERO).unwrap();
+    let mine = usize::from(first != 0);
+    let now = corners(&session);
+    assert!(close(now[mine], yellow) && close(now[1 - mine], cream), "{now:?}");
+    let panel = CardLookChange { panel: Some(montague_lib::project::Color::new(200, 20, 20, 255)), ..Default::default() };
+    set(&mut session, &[], panel, false).unwrap();
+    let now = corners(&session);
+    assert!(close(now[mine], yellow) && close(now[1 - mine], red), "{now:?}");
+    // It is kept with the project as it is.
+    let saved = serde_json::to_string(session.project()).unwrap();
+    assert_eq!(&serde_json::from_str::<Project>(&saved).unwrap(), session.project());
+    // And back to looking like the rest.
+    set(&mut session, &ids[..1], CardLookChange::default(), true).unwrap();
+    assert!(corners(&session).iter().all(|&c| close(c, red)));
+    session.undo().unwrap();
+    assert!(close(corners(&session)[mine], yellow), "undone");
+}
+
+#[test]
+fn dragging_a_look_is_one_undo_step_and_stays_within_bounds() {
+    let mut session = with_card(Template::Name, 4.0, CardChange::default());
+    let was = session.project().look.clone();
+    for corner in [0.02, 0.03, 9.0] {
+        session.edit(&Edit::SetLook { clips: vec![], change: CardLookChange { corner: Some(corner), ..Default::default() }, shared: false }).unwrap();
+    }
+    assert_eq!(session.project().look.corner, CardLook::ROUNDEST);
+    assert!(session.edit(&Edit::SetLook { clips: vec![], change: CardLookChange { corner: Some(f64::NAN), ..Default::default() }, shared: false }).is_err());
+    session.undo().unwrap();
+    assert_eq!(session.project().look, was);
+    // A project from before there were looks has the first.
+    let mut old: serde_json::Value = serde_json::to_value(session.project()).unwrap();
+    old.as_object_mut().unwrap().remove("look");
+    assert_eq!(serde_json::from_value::<Project>(old).unwrap().look, CardLook::default());
+}
+
+#[test]
+fn every_card_fits_and_can_be_read_in_every_style() {
+    let long = "A year later I had four hundred lines, and I remembered the books ".repeat(3);
+    for style in [CardStyle::Clean, CardStyle::Paper, CardStyle::Bold, CardStyle::Plain] {
+        for corner in [0.0, CardLook::ROUNDEST] {
+            let look = CardLook { corner, ..style.look() };
+            for (template, frame) in ALL.into_iter().flat_map(|t| [(t, WIDE), (t, TALL)]) {
+                for text in ["Hi", &long] {
+                    let laid = cards::lay_out(&card(template, text, "Who"), &look, frame);
+                    let place = laid.place();
+                    assert!(place.x.abs() + place.width / 2.0 <= 0.5 + 1e-9 && place.y.abs() + place.height / 2.0 <= 0.5 + 1e-9, "{style:?} {template:?}: {place:?}");
+                    // Light and dark, both well there.
+                    let drawn = laid.draw(laid.pose(RESTING), 0.5);
+                    let seen = drawn.planes[0].data.iter().zip(&drawn.alpha.as_ref().unwrap().data).filter(|(_, a)| **a > 200);
+                    let (dark, light) = seen.fold((255, 0), |(d, l), (&y, _)| (y.min(d), y.max(l)));
+                    let ring = template == Template::Callout || style == CardStyle::Plain;
+                    assert!(light - dark > if ring { 60 } else { 120 }, "{style:?} {template:?} {text:.5} in {frame:?}: {dark} to {light}");
+                }
+            }
+        }
+    }
+}
+
 /// Writes cards as pictures to look at, when `MONTAGUE_CARDS_OUT` names a
 /// folder, and says how long drawing them takes.
 #[test]
@@ -416,10 +491,13 @@ fn pictures_of_cards() {
         ("photo", card(Template::Photo, "My shelf, 2019", "")),
         ("name-long", card(Template::Name, "Dr. Maya Annapurna Rao-Fitzgerald", "Professor of comparative literature and author of eleven books")),
     ];
-    for (shape, frame) in [("wide", (1920, 1080)), ("tall", (1080, 1920)), ("4k", (3840, 2160))] {
+    let styles = [("paper", CardStyle::Paper), ("bold", CardStyle::Bold), ("plain", CardStyle::Plain)];
+    let shapes = [("wide", (1920, 1080)), ("tall", (1080, 1920)), ("4k", (3840, 2160))].map(|(shape, frame)| (shape, frame, CardStyle::Clean));
+    let plain = ("4k plain", (3840, 2160), CardStyle::Plain);
+    for (shape, frame, style) in shapes.into_iter().chain([plain]).chain(styles.map(|(shape, style)| (shape, (1920, 1080), style))) {
         for (name, card) in &said {
             let started = Instant::now();
-            let laid = cards::lay_out(card, frame);
+            let laid = cards::lay_out(card, &style.look(), frame);
             let laying = started.elapsed();
             let mut times = Vec::new();
             for i in 0..40 {
@@ -431,12 +509,13 @@ fn pictures_of_cards() {
             times.sort_by(f64::total_cmp);
             println!("{shape} {name}: laid out in {laying:.1?}; drawn in {:.1} ms, at most {:.1}", times[20], times[39]);
         }
-        if shape == "4k" {
+        if shape.starts_with("4k") {
             continue;
         }
         for (name, card) in &said {
             let mut session = Session::default();
             session.edit(&Edit::SetFormat { width: frame.0, height: frame.1, rate: montague_lib::project::Rate { num: 30, den: 1 } }).unwrap();
+            session.edit(&Edit::SetLook { clips: vec![], change: CardLookChange { style: Some(style), ..Default::default() }, shared: false }).unwrap();
             let change = CardChange { text: Some(card.text.clone()), detail: Some(card.detail.clone()), motion: None, picture: None };
             session.edit(&Edit::AddCard { at: 0.0, length: None, template: card.template, card: change }).unwrap();
             if card.template == Template::Photo {

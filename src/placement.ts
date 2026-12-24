@@ -5,7 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { position } from "./playback";
 import { useShared } from "./shared";
-import { isDrawn, type Clip, type Edit, type Grade, type GradeChange, type Placement, type PlacementChange, type Project } from "./project";
+import { isDrawn, type Clip, type Edit, type Grade, type GradeChange, type CardLook, type Placement, type PlacementChange, type Project } from "./project";
 
 export const FILLING: Placement = { x: 0, y: 0, scale: 1, rotation: 0, opacity: 1, crop: { left: 0, top: 0, right: 0, bottom: 0 } };
 export const SMALLEST = 0.01;
@@ -34,18 +34,18 @@ export function sizeIn(scale: number, picture: number, frame: number) {
 export type OwnBox = { width: number; height: number; x: number; y: number };
 
 /// `clip`'s box, if it is a title or a card; null until it is known.
-export function useOwnBox(clip: Clip | null, settings: { width: number; height: number } | undefined) {
+export function useOwnBox(clip: Clip | null, settings: { width: number; height: number } | undefined, look: CardLook | undefined) {
   const [box, setBox] = useState<OwnBox | null>(null);
   const [width, height] = [settings?.width, settings?.height];
   // The project is a new object after every edit; what it says often isn't
   // any different.
-  const key = clip && isDrawn(clip) ? JSON.stringify({ title: clip.title, card: clip.card }) : null;
+  const key = clip && isDrawn(clip) ? JSON.stringify({ title: clip.title, card: clip.card, look: clip.card && look }) : null;
   useEffect(() => {
     if (!key) return setBox(null);
     let alive = true;
-    const { title, card } = JSON.parse(key);
+    const { title, card, look } = JSON.parse(key);
     const asked = card
-      ? invoke<OwnBox>("card_place", { card, width, height })
+      ? invoke<OwnBox>("card_place", { card, look, width, height })
       : invoke<[number, number]>("title_size", { title, width, height }).then(([width, height]) => ({ width, height, x: 0, y: 0 }));
     asked.then((box) => alive && setBox(box)).catch(() => alive && setBox(null));
     return () => {

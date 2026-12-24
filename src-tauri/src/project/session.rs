@@ -20,6 +20,7 @@ use super::store::{self, StoreError};
 use super::speed::Speed;
 use super::subtitles::{self, NewLine, Spoken, Stretch, Subtitles};
 use super::card::{Card, CardChange, Template};
+use super::look::CardLookChange;
 use super::time::{Rate, Time};
 use super::title::{Color, Title, TitleChange, TitleStyle};
 use super::transition::{Direction, Transition, TransitionKind};
@@ -198,6 +199,17 @@ pub enum Edit {
     },
     /// Changes what cards say or how they move.
     SetCard { clips: Vec<ClipId>, change: CardChange },
+    /// Changes how all the project's cards look, or with `clips`, how those
+    /// do from then on, whatever the others do. With `shared`, those look
+    /// like the rest again.
+    SetLook {
+        #[serde(default)]
+        clips: Vec<ClipId>,
+        #[serde(default)]
+        change: CardLookChange,
+        #[serde(default)]
+        shared: bool,
+    },
     /// Sets how clips come on at their start, or go off at their end; `None`
     /// is all at once. Where two clips meet there is one transition between
     /// them, set from either side.
@@ -568,6 +580,8 @@ enum Typed {
     Titles(Vec<ClipId>, TitleChange),
     /// These cards, in these ways.
     Cards(Vec<ClipId>, CardChange),
+    /// How these cards look, or all of them when there are none.
+    Look(Vec<ClipId>, CardLookChange),
 }
 
 impl Typed {
@@ -577,6 +591,7 @@ impl Typed {
             (Typed::Script(a), Typed::Script(b)) => a == b,
             (Typed::Titles(a, was), Typed::Titles(b, is)) => a == b && was.same_fields(is),
             (Typed::Cards(a, was), Typed::Cards(b, is)) => a == b && was.same_fields(is),
+            (Typed::Look(a, was), Typed::Look(b, is)) => a == b && was.same_fields(is),
             _ => false,
         }
     }
@@ -867,9 +882,12 @@ impl Session {
     pub fn edit(&mut self, edit: &Edit) -> Result<(), SessionError> {
         let (label, ops) = edit_ops(&self.project, edit)?;
         match edit {
-            Edit::SetTitle { .. } | Edit::SetCard { .. } if ops.is_empty() => Ok(()),
+            Edit::SetTitle { .. } | Edit::SetCard { .. } | Edit::SetLook { .. } if ops.is_empty() => Ok(()),
             Edit::SetTitle { clips, change } => self.type_into(Typed::Titles(clips.clone(), (**change).clone()), label, ops),
             Edit::SetCard { clips, change } => self.type_into(Typed::Cards(clips.clone(), change.clone()), label, ops),
+            Edit::SetLook { clips, change, shared: false } if change.style.is_none() && *change != CardLookChange::default() => {
+                self.type_into(Typed::Look(clips.clone(), change.clone()), label, ops)
+            }
             _ => self.commit(label, ops),
         }
     }
@@ -1081,6 +1099,7 @@ pub(super) fn edit_ops(project: &Project, edit: &Edit) -> Result<(&'static str, 
         Edit::SetTitle { clips, change } => (TITLE_LABEL, set_title(project, clips, change)?),
         Edit::AddCard { at, length, template, card } => ("Add Card", add_card(project, *at, *length, *template, card)?),
         Edit::SetCard { clips, change } => (CARD_LABEL, set_card(project, clips, change)?),
+        Edit::SetLook { clips, change, shared } => ("Change Look", set_look(project, clips, change, *shared)?),
         Edit::SetTransition { clips, edge, transition } => {
             (if transition.is_some() { "Transition" } else { "Remove Transition" }, set_transition(project, clips, *edge, *transition)?)
         }
@@ -1491,6 +1510,32 @@ fn set_card(project: &Project, clips: &[ClipId], change: &CardChange) -> Result<
         let card = change.of(now.clone()).clamped();
         changed |= card != *now;
         ops.push(Op::SetClip { track: track.id, clip: Clip { card: Some(card), ..c.clone() } });
+    }
+    if ops.is_empty() {
+        return Err(SessionError::Nothing("no selected clip is a card"));
+    }
+    // All of them, as for titles.
+    Ok(if changed { ops } else { Vec::new() })
+}
+
+fn set_look(project: &Project, clips: &[ClipId], change: &CardLookChange, shared: bool) -> Result<Vec<Op>, SessionError> {
+    if change.corner.is_some_and(|c| !c.is_finite()) {
+        return Err(SessionError::Nothing("how round corners are must be a number"));
+    }
+    if clips.is_empty() {
+        let look = change.of(&project.look).clamped();
+        return Ok(if look == project.look { Vec::new() } else { vec![Op::SetLook { look }] });
+    }
+    let mut ids = clips.to_vec();
+    ids.sort();
+    ids.dedup();
+    let mut ops = Vec::new();
+    let mut changed = false;
+    for (track, c) in ids.iter().filter_map(|&id| project.clip(id)) {
+        let Some(card) = &c.card else { continue };
+        let look = (!shared).then(|| Box::new(change.of(card.look.as_deref().unwrap_or(&project.look)).clamped()));
+        changed |= look != card.look;
+        ops.push(Op::SetClip { track: track.id, clip: Clip { card: Some(Card { look, ..card.clone() }), ..c.clone() } });
     }
     if ops.is_empty() {
         return Err(SessionError::Nothing("no selected clip is a card"));

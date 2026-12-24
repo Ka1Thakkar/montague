@@ -43,9 +43,6 @@ const height = (y: number) => (0.5 - y) * 100;
 /// With several selected it starts from the first, and changes only what is
 /// touched.
 export function TitleLook({ title, count, subtitles, onChange }: { title: Title; count: number; subtitles?: Height; onChange: (change: TitleChange) => void }) {
-  const fonts = useFonts();
-  // A font from another computer is still what the title asks for.
-  const missing = title.font !== "" && fonts !== null && !fonts.includes(title.font);
   const boxed = alphaOf(title.background) > 0;
   const size = (
     <Slide label="Size" unit="%" digits={1} min={1} max={100} from={(v) => 10 ** v} to={Math.log10} home={title.size * 100} step={0.1} value={title.size * 100} onSet={(v) => onChange({ size: v / 100 })} />
@@ -79,22 +76,7 @@ export function TitleLook({ title, count, subtitles, onChange }: { title: Title;
           />
         </>
       )}
-      <Row label="Font">
-        <select aria-label="Font" value={title.font} onChange={(e) => onChange({ font: e.currentTarget.value })}>
-          <option value="">System</option>
-          {title.font !== "" && (missing || fonts === null) && (
-            <option value={title.font}>
-              {title.font}
-              {missing ? " (not on this computer)" : ""}
-            </option>
-          )}
-          {fonts?.map((f) => (
-            <option key={f} value={f}>
-              {f}
-            </option>
-          ))}
-        </select>
-      </Row>
+      <Font value={title.font} onChange={(font) => onChange({ font })} />
       <Row label="Weight">
         <select aria-label="Weight" value={title.weight} onChange={(e) => onChange({ weight: Number(e.currentTarget.value) })}>
           {!WEIGHTS.some(([w]) => w === title.weight) && <option value={title.weight}>{title.weight}</option>}
@@ -125,6 +107,31 @@ export function TitleLook({ title, count, subtitles, onChange }: { title: Title;
         <Amount label="Line height" prefix="Lines" digits={2} min={0.7} max={3} home={title.lineHeight} step={0.01} value={title.lineHeight} onSet={(lineHeight) => onChange({ lineHeight })} />
       </Row>
     </>
+  );
+}
+
+/// `usual` is what no font of its own is called.
+export function Font({ value, usual = "System", onChange }: { value: string; usual?: string; onChange: (font: string) => void }) {
+  const fonts = useFonts();
+  // A font from another computer is still what is asked for.
+  const missing = value !== "" && fonts !== null && !fonts.includes(value);
+  return (
+    <Row label="Font">
+      <select aria-label="Font" value={value} onChange={(e) => onChange(e.currentTarget.value)}>
+        <option value="">{usual}</option>
+        {value !== "" && (missing || fonts === null) && (
+          <option value={value}>
+            {value}
+            {missing ? " (not on this computer)" : ""}
+          </option>
+        )}
+        {fonts?.map((f) => (
+          <option key={f} value={f}>
+            {f}
+          </option>
+        ))}
+      </select>
+    </Row>
   );
 }
 
@@ -189,7 +196,7 @@ export function LiveText({ label, rows, longest = 2000, value, onChange }: { lab
 const alphaOf = (color: string) => (color.length === 9 ? parseInt(color.slice(7), 16) : 255) / 255;
 
 /// A colour, and how solid it is.
-function Colour({ label, value, onChange }: { label: string; value: string; onChange: (color: string) => void }) {
+export function Colour({ label, value, onChange }: { label: string; value: string; onChange: (color: string) => void }) {
   const alpha = alphaOf(value);
   const send = (rgb: string, a: number) => {
     const byte = Math.round(a * 255);

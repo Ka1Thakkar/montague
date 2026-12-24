@@ -4312,6 +4312,23 @@ div.insp-value {
 }
 
 /* Titles and transitions to add (see Library.tsx) */
+.lib-groups {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.lib-groups h3 {
+  margin: 10px 12px 0;
+  color: var(--text-dim);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.lib-groups .lib-grid {
+  overflow: visible;
+}
+
 .lib-grid {
   display: grid;
   flex: 1;
@@ -4394,32 +4411,32 @@ div.insp-value {
 
 /* Cards, in the colours they are drawn in (see cards.rs). */
 .lib-title.textCard {
-  background: #15181e;
+  background: var(--card-cover);
 }
 
 .lib-title.textCard i {
   inset: 32% 20% auto;
   height: 13%;
-  background: #fff;
+  background: var(--card-ink);
 }
 
 .lib-title.textCard b {
   inset: 54% 30% auto;
   height: 13%;
-  background: #ffc857;
+  background: var(--card-accent);
 }
 
 .lib-title.nameCard i {
   inset: auto 48% 11% 8%;
   height: 25%;
-  border-left: 2px solid #ffc857;
-  background: linear-gradient(#fff, #fff) 4px 28% / 70% 22% no-repeat #15181e;
+  border-left: 2px solid var(--card-accent);
+  background: linear-gradient(var(--card-ink), var(--card-ink)) 4px 28% / 70% 22% no-repeat var(--card-panel);
 }
 
 .lib-title.nameCard b {
   inset: auto 60% 16% 14%;
   height: 5%;
-  background: #fff;
+  background: var(--card-ink);
   opacity: 0.6;
 }
 
@@ -4427,13 +4444,13 @@ div.insp-value {
   inset: auto 26% 12%;
   height: 28%;
   border-radius: 99px;
-  background: linear-gradient(#ffc857, #ffc857) center 66% / 64% 22% no-repeat #15181e;
+  background: linear-gradient(var(--card-accent), var(--card-accent)) center 66% / 64% 22% no-repeat var(--card-panel);
 }
 
 .lib-title.linkCard b {
   inset: auto 42% 30%;
   height: 4%;
-  background: #fff;
+  background: var(--card-ink);
   opacity: 0.6;
 }
 
@@ -4441,7 +4458,7 @@ div.insp-value {
   inset: 32% auto auto 26%;
   height: 44%;
   aspect-ratio: 1;
-  border: 2px solid #ffc857;
+  border: 2px solid var(--card-ring);
   border-radius: 50%;
   background: none;
 }
@@ -4450,27 +4467,27 @@ div.insp-value {
   inset: 16% 12% auto auto;
   width: 34%;
   height: 20%;
-  background: linear-gradient(#fff, #fff) center / 74% 26% no-repeat #15181e;
+  background: linear-gradient(var(--card-ink), var(--card-ink)) center / 74% 26% no-repeat var(--card-panel);
 }
 
 .lib-title.quoteCard i {
   inset: 18% 14%;
   background:
-    linear-gradient(#ffc857, #ffc857) 12% 20% / 9% 16% no-repeat,
-    linear-gradient(#fff, #fff) 40% 52% / 76% 11% no-repeat,
-    linear-gradient(#fff, #fff) 22% 80% / 56% 11% no-repeat,
-    #15181e;
+    linear-gradient(var(--card-accent), var(--card-accent)) 12% 20% / 9% 16% no-repeat,
+    linear-gradient(var(--card-ink), var(--card-ink)) 40% 52% / 76% 11% no-repeat,
+    linear-gradient(var(--card-ink), var(--card-ink)) 22% 80% / 56% 11% no-repeat,
+    var(--card-panel);
 }
 
 .lib-title.listCard i {
   inset: 14% 7% 14% auto;
   width: 42%;
   background:
-    linear-gradient(#ffc857, #ffc857) 26% 16% / 58% 8% no-repeat,
-    linear-gradient(#fff, #fff) 40% 40% / 70% 8% no-repeat,
-    linear-gradient(#fff, #fff) 30% 63% / 54% 8% no-repeat,
-    linear-gradient(#fff, #fff) 36% 86% / 64% 8% no-repeat,
-    #15181e;
+    linear-gradient(var(--card-accent), var(--card-accent)) 26% 16% / 58% 8% no-repeat,
+    linear-gradient(var(--card-ink), var(--card-ink)) 40% 40% / 70% 8% no-repeat,
+    linear-gradient(var(--card-ink), var(--card-ink)) 30% 63% / 54% 8% no-repeat,
+    linear-gradient(var(--card-ink), var(--card-ink)) 36% 86% / 64% 8% no-repeat,
+    var(--card-panel);
 }
 
 .lib-title:is(.quoteCard, .listCard) b {
@@ -4484,7 +4501,7 @@ div.insp-value {
 .lib-title.photoCard i {
   inset: auto 56% 12% 8%;
   height: 18%;
-  background: linear-gradient(#fff, #fff) center / 74% 26% no-repeat #15181e;
+  background: linear-gradient(var(--card-ink), var(--card-ink)) center / 74% 26% no-repeat var(--card-panel);
 }
 
 .lib-title.photoCard b {
@@ -4605,11 +4622,11 @@ div.insp-value {
 }
 
 .bin-head .side-tabs {
-  gap: 12px;
+  gap: 10px;
 }
 
 /* The menu and ⌘K still pop it out. */
-@container (max-width: 250px) {
+@container (max-width: 290px) {
   .bin-head [aria-label="Pop out"] {
     display: none;
   }
