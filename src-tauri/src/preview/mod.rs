@@ -15,8 +15,11 @@ pub mod decode;
 pub mod frames;
 pub mod timeline_audio;
 pub mod timeline_video;
+pub mod lut;
 mod player;
 pub mod renderer;
+mod stretch;
+pub mod titles;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
@@ -32,6 +35,8 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use audio::Volume;
 use player::PlayerCmd;
 
+use crate::project::{ClipId, Color, Grade, Placement};
+
 pub struct Plane {
     pub data: Vec<u8>,
     pub stride: u32,
@@ -39,7 +44,7 @@ pub struct Plane {
     pub height: u32,
 }
 
-/// A decoded planar YUV 4:2:0 frame.
+/// A planar YUV frame: 4:2:0 when decoded, and 4:4:4 for a title.
 pub struct VideoFrame {
     pub planes: [Plane; 3],
     /// Presentation time in seconds.
@@ -49,26 +54,111 @@ pub struct VideoFrame {
     /// 0 = BT.709, 1 = BT.601.
     pub matrix: u32,
     pub full_range: bool,
+    /// How solid each pixel is, for a picture with see-through parts: the
+    /// same size as the first plane, 255 solid.
+    pub alpha: Option<Plane>,
+}
+
+impl VideoFrame {
+    /// A small black frame, to be scaled to wherever it is shown.
+    pub fn black(display_aspect: f64) -> VideoFrame {
+        let plane = |value: u8, size: u32| Plane { data: vec![value; (size * size) as usize], stride: size, width: size, height: size };
+        VideoFrame { planes: [plane(16, 16), plane(128, 8), plane(128, 8)], pts: 0.0, display_aspect, matrix: 0, full_range: false, alpha: None }
+    }
+}
+
+/// One clip's frame, and how it is placed.
+#[derive(Clone)]
+pub struct Layer {
+    pub frame: Arc<VideoFrame>,
+    pub placement: Placement,
+    /// How big it is at a scale of 1, as parts of the timeline's frame, for
+    /// a title. Footage is fitted in the frame instead.
+    pub own_size: Option<(f64, f64)>,
+    pub look: Look,
+    pub effect: Effect,
+}
+
+/// How a layer's colours are changed.
+#[derive(Clone, Debug, Default)]
+pub struct Look {
+    pub grade: Grade,
+    /// The grade's LUT, unless it has none or it couldn't be read.
+    pub lut: Option<Arc<lut::Cube>>,
+}
+
+impl Look {
+    /// How much of the LUT there is.
+    pub fn lut_amount(&self) -> f64 {
+        self.lut.as_ref().and(self.grade.lut.as_ref()).map_or(0.0, |l| l.amount)
+    }
+
+    /// Whether it leaves the picture as it was.
+    pub fn is_plain(&self) -> bool {
+        !self.grade.adjusts() && self.lut_amount() == 0.0
+    }
+}
+
+/// Something tried on a clip, before it becomes an edit.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Trying {
+    Placement(Placement),
+    Grade(Grade),
+}
+
+/// What a transition does to a layer, besides moving or fading it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Effect {
+    /// A colour it is mixed with, and how much of it, from 0 to 1.
+    pub tint: Option<(Color, f64)>,
+    /// The only part of the timeline's frame it is drawn in: left, top,
+    /// right and bottom, from 0 to 1.
+    pub window: Option<[f64; 4]>,
+}
+
+/// What a frame of the timeline shows: the layers that can be seen, bottom
+/// to top, over black.
+pub struct Picture {
+    pub layers: Vec<Layer>,
+    /// The frame's width over its height.
+    pub aspect: f64,
+}
+
+impl Picture {
+    /// The topmost layer's frame, or `None` where it is all black.
+    pub fn top(&self) -> Option<&Arc<VideoFrame>> {
+        self.layers.last().map(|l| &l.frame)
+    }
+
+    /// The only frame there is to draw, when it is just fitted in the frame
+    /// with nothing to blend: then it needs no compositing.
+    pub fn plain(&self) -> Option<&Arc<VideoFrame>> {
+        match &self.layers[..] {
+            [only] if only.placement == Placement::default() && only.own_size.is_none() && only.effect == Effect::default() && only.look.is_plain() && only.frame.alpha.is_none() => Some(&only.frame),
+            _ => None,
+        }
+    }
 }
 
 pub enum RenderMsg {
     Resize { width: u32, height: u32 },
+    View(renderer::View),
     /// A new frame is waiting in the [`FrameSlot`].
     FrameReady,
 }
 
-/// Latest-frame mailbox between the player and the renderer. A new frame
+/// Latest-picture mailbox between the player and the renderer. A new frame
 /// replaces one the renderer hasn't picked up yet, so a stalled renderer holds
 /// at most one frame instead of a growing queue.
 #[derive(Default)]
-pub struct FrameSlot(Mutex<Option<Arc<VideoFrame>>>);
+pub struct FrameSlot(Mutex<Option<Arc<Picture>>>);
 
 impl FrameSlot {
-    pub fn put(&self, frame: Arc<VideoFrame>) {
-        *self.0.lock().unwrap() = Some(frame);
+    pub fn put(&self, picture: Arc<Picture>) {
+        *self.0.lock().unwrap() = Some(picture);
     }
 
-    pub fn take(&self) -> Option<Arc<VideoFrame>> {
+    pub fn take(&self) -> Option<Arc<Picture>> {
         self.0.lock().unwrap().take()
     }
 }
@@ -90,9 +180,10 @@ pub struct Preview {
 pub const PREVIEW_WINDOW: &str = "preview";
 
 impl Preview {
-    /// Plays this version of the project from now on.
-    pub fn set_project(&self, project: Arc<crate::project::Project>) -> Result<(), String> {
-        self.player(PlayerCmd::SetProject(project))
+    /// Plays this version of the project from now on, from timeline time
+    /// `at`, or from where the playhead is.
+    pub fn set_project(&self, project: Arc<crate::project::Project>, at: Option<f64>) -> Result<(), String> {
+        self.player(PlayerCmd::SetProject { project, at })
     }
 
     /// Decodes the files `paths` picks, such as proxies, instead of the
@@ -154,7 +245,7 @@ pub fn setup(app: &AppHandle) -> Result<(), String> {
                     Ok(v) => v,
                     Err(e) => return eprintln!("[preview] native view: {e}"),
                 };
-                let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+                let instance = renderer::instance();
                 let target = wgpu::SurfaceTargetUnsafe::RawHandle {
                     raw_display_handle: Some(RawDisplayHandle::AppKit(AppKitDisplayHandle::new())),
                     raw_window_handle: RawWindowHandle::AppKit(AppKitWindowHandle::new(native.ns_view_ptr())),
@@ -185,7 +276,7 @@ pub fn setup(app: &AppHandle) -> Result<(), String> {
                 }
             })
             .map_err(|e| e.to_string())?;
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let instance = renderer::instance();
         let output = renderer::Output::Offscreen(Box::new(linux::show));
         let render_app = app.clone();
         std::thread::Builder::new()
@@ -330,8 +421,10 @@ pub(crate) fn fullscreen_on(window: &tauri::WebviewWindow, monitor: &tauri::Moni
 }
 
 /// Places the preview over a rect of the calling window's webview, in CSS
-/// pixels. Ignored from a window the picture isn't in.
+/// pixels, with the height the page is laid out in. Ignored from a window
+/// the picture isn't in.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // A command's arguments are its fields.
 pub fn preview_set_rect(
     window: tauri::WebviewWindow,
     preview: State<'_, Preview>,
@@ -340,6 +433,7 @@ pub fn preview_set_rect(
     width: f64,
     height: f64,
     scale: f64,
+    page_height: Option<f64>,
 ) -> Result<(), String> {
     if *preview.host.lock().unwrap() != window.label() {
         return Ok(());
@@ -353,7 +447,7 @@ pub fn preview_set_rect(
                 // before the picture moved belongs to the old window.
                 if *app.state::<Preview>().host.lock().unwrap() == label {
                     #[cfg(target_os = "macos")]
-                    macos::NativeView::with(|v| v.set_rect(x, y, width, height));
+                    macos::NativeView::with(|v| v.set_rect(x, y, width, height, page_height));
                     #[cfg(target_os = "linux")]
                     linux::set_rect(x, y, width, height);
                 }
@@ -361,7 +455,9 @@ pub fn preview_set_rect(
             .map_err(|e| e.to_string())?;
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let _ = (x, y);
+    let _ = (x, y, page_height);
+    #[cfg(target_os = "linux")]
+    let _ = page_height;
 
     let msg = RenderMsg::Resize {
         width: (width * scale).round() as u32,
@@ -373,6 +469,15 @@ pub fn preview_set_rect(
 #[tauri::command]
 pub fn preview_play(preview: State<'_, Preview>) -> Result<(), String> {
     preview.player(PlayerCmd::Play)
+}
+
+/// How fast Play plays from now on: 1 normally, 1.5 or 2 for reviewing.
+#[tauri::command]
+pub fn preview_set_speed(preview: State<'_, Preview>, speed: f64) -> Result<(), String> {
+    if !speed.is_finite() || speed <= 0.0 {
+        return Err("the speed must be a number above 0".into());
+    }
+    preview.send(PlayerCmd::SetSpeed(speed))
 }
 
 /// Plays at `rate` times normal speed, negative backwards (J/K/L).
@@ -389,6 +494,17 @@ pub fn preview_pause(preview: State<'_, Preview>) -> Result<(), String> {
     preview.player(PlayerCmd::Pause)
 }
 
+/// Zooms the picture `zoom` times its fitted size and moves its centre by
+/// `x` widths and `y` heights of the space it is in.
+#[tauri::command]
+pub fn preview_set_view(preview: State<'_, Preview>, zoom: f32, x: f32, y: f32) -> Result<(), String> {
+    if !(zoom.is_finite() && zoom > 0.0 && x.is_finite() && y.is_finite()) {
+        return Err("the view must be made of numbers".into());
+    }
+    let msg = RenderMsg::View(renderer::View { zoom, x, y });
+    preview.render.lock().unwrap().send(msg).map_err(|_| "render thread stopped".to_string())
+}
+
 /// Output volume from 0.0 to 1.0. Mute is volume 0.
 #[tauri::command]
 pub fn preview_set_volume(preview: State<'_, Preview>, volume: f32) {
@@ -398,6 +514,40 @@ pub fn preview_set_volume(preview: State<'_, Preview>, volume: f32) {
 #[tauri::command]
 pub fn preview_seek(preview: State<'_, Preview>, time: f64) -> Result<(), String> {
     preview.player(PlayerCmd::Seek(time))
+}
+
+/// The font families titles can use.
+#[tauri::command]
+pub async fn title_fonts() -> Vec<String> {
+    titles::families()
+}
+
+/// How big `title`'s box is in a frame of this size, as parts of its width
+/// and height.
+#[tauri::command]
+pub async fn title_size(title: crate::project::Title, width: u32, height: u32) -> (f64, f64) {
+    titles::inner_size(&title, (width.max(1), height.max(1)))
+}
+
+/// Draws `clip` as if it were placed like this, until the project next
+/// changes, so the picture follows a drag before it becomes an edit; `None`
+/// goes back to how it is.
+#[tauri::command]
+pub fn preview_try_placement(preview: State<'_, Preview>, clip: ClipId, placement: Option<Placement>) -> Result<(), String> {
+    if placement.is_some_and(|p| !p.is_finite()) {
+        return Err("a placement must be made of numbers".into());
+    }
+    // Left to finish what it's drawing, so the clips below don't come and go.
+    preview.send(PlayerCmd::Try(placement.map(|p| (clip, Trying::Placement(p.clamped())))))
+}
+
+/// As [`preview_try_placement`], for a clip's colours.
+#[tauri::command]
+pub fn preview_try_grade(preview: State<'_, Preview>, clip: ClipId, grade: Option<Grade>) -> Result<(), String> {
+    if grade.as_ref().is_some_and(|g| !g.is_finite()) {
+        return Err("a change to colour must be made of numbers".into());
+    }
+    preview.send(PlayerCmd::Try(grade.map(|g| (clip, Trying::Grade(g.clamped())))))
 }
 
 /// Loops playback over `[start, end]` timeline seconds; `None` stops.

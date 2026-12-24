@@ -10,9 +10,16 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use super::keys::Keys;
+use super::speed::Speed;
 use super::time::{Rate, Time};
+use super::grade::Grade;
+use super::title::Title;
+use super::transition::Transition;
 
-pub const FORMAT_VERSION: u32 = 1;
+/// 2 added scripts, 3 titles, whose clips have no media, 4 transitions,
+/// 5 speeds, 6 colour, and 7 keyframes.
+pub const FORMAT_VERSION: u32 = 7;
 
 /// Ids fit in 53 bits so they survive a round trip through JavaScript
 /// numbers in the UI.
@@ -50,6 +57,108 @@ macro_rules! id {
 id!(MediaId, "media-");
 id!(TrackId, "track-");
 id!(ClipId, "clip-");
+id!(ScriptId, "script-");
+id!(MarkerId, "marker-");
+
+impl MediaId {
+    /// What a title's clip has for media. No file ever gets this id.
+    pub const NONE: Self = Self(0);
+}
+
+/// A moment in a media file worth finding on the timeline, such as where a
+/// script's cue falls. Kept in the media's own time, so it moves with the
+/// clips that show that moment however the timeline is cut, and shows
+/// wherever one does.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Marker {
+    pub id: MarkerId,
+    pub media: MediaId,
+    pub at: Time,
+    pub label: String,
+    /// The script cue it stands for, if any.
+    #[serde(default)]
+    pub cue: Option<CueRef>,
+    /// For a placeholder: how long the shot it holds a place for runs, in
+    /// timeline time from the marker. Placeholders sit on the video track
+    /// above the footage and never render; the picture below shows until
+    /// a clip fills them.
+    #[serde(default)]
+    pub length: Option<Time>,
+}
+
+/// What a script's cue asks of the edit (see the plan's script pipeline).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CueKind {
+    /// Already in the footage, such as "holding the Kindle".
+    Performance,
+    /// Words on screen.
+    Text,
+    /// A card from a template: a link, a name, an end card.
+    Card,
+    /// A map zoom, diagram or image composition.
+    Illustration,
+    /// A screen recording or screenshot the user supplies.
+    Screen,
+    /// A beat or pause: changes timing, not what's seen.
+    Pacing,
+    /// A photo or clip the user supplies.
+    Asset,
+}
+
+/// Which cue of a script: by its text, and which of the cues with that text
+/// it is (from 0). Numbers change as cues are added before it; this only
+/// changes when the cue's own words do.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CueKey {
+    pub script: ScriptId,
+    pub text: String,
+    pub occurrence: usize,
+}
+
+/// What an agent decided a cue is. Kept with the project, so the script's
+/// Markdown stays as the user wrote it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CueClass {
+    pub kind: CueKind,
+    /// What will be done for it, in a few words, for the cue sheet.
+    pub plan: String,
+    /// For a pacing cue, the silence to keep there, in seconds.
+    #[serde(default)]
+    pub hold: Option<f64>,
+    /// For a screen or asset cue, how long the shot runs, in seconds.
+    #[serde(default)]
+    pub length: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CueEntry {
+    #[serde(flatten)]
+    pub key: CueKey,
+    #[serde(flatten)]
+    pub class: CueClass,
+}
+
+/// A cue in a script: its number, counting from 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CueRef {
+    pub script: ScriptId,
+    pub number: usize,
+}
+
+/// A script, as the Markdown it was written in (see [`crate::script`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptDoc {
+    pub id: ScriptId,
+    pub name: String,
+    pub source: String,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -58,11 +167,14 @@ pub struct Settings {
     pub height: u32,
     pub rate: Rate,
     pub sample_rate: u32,
+    /// The user picked the size and rate, so the first video doesn't.
+    #[serde(default)]
+    pub chosen: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { width: 1920, height: 1080, rate: Rate { num: 30, den: 1 }, sample_rate: 48_000 }
+        Self { width: 1920, height: 1080, rate: Rate { num: 30, den: 1 }, sample_rate: 48_000, chosen: false }
     }
 }
 
@@ -76,12 +188,19 @@ pub struct Media {
     pub duration: Time,
     pub has_video: bool,
     pub has_audio: bool,
+    /// A picture that doesn't move, such as a photo or a logo. Clips of it
+    /// can be any length; `duration` is only what a new one starts with.
+    #[serde(default)]
+    pub still: bool,
+    /// Width over height as displayed, when it was read on import.
+    #[serde(default)]
+    pub aspect: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TrackKind {
-    /// Stacked: the top video track wins where clips overlap in time. A clip
+    /// Stacked: a clip is drawn over those on the tracks below it. A clip
     /// here also plays its media's own sound, unless that was detached.
     Video,
     /// Music, voice-over and detached sound, all mixed together.
@@ -94,27 +213,177 @@ pub struct Track {
     pub id: TrackId,
     pub kind: TrackKind,
     pub name: String,
+    /// Its sound isn't heard.
+    #[serde(default)]
+    pub muted: bool,
+    /// Its picture isn't seen, for a video track.
+    #[serde(default)]
+    pub hidden: bool,
+    /// Its clips can't be changed, and stay put when others close or open
+    /// gaps.
+    #[serde(default)]
+    pub locked: bool,
     /// Sorted by start, never overlapping. Gaps are just space between clips.
     pub clips: Vec<Clip>,
 }
 
-/// A span of media placed on a track.
+/// A span of media, or a title, placed on a track.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Clip {
     pub id: ClipId,
+    /// [`MediaId::NONE`] for a title.
     pub media: MediaId,
     /// Where the clip starts on the timeline.
     pub start: Time,
-    /// Where it starts in the media.
+    /// Where the part of the media it plays starts, in the media.
     pub source_in: Time,
+    /// How long it is on the timeline.
     pub duration: Time,
+    /// How fast it plays, and which way.
+    #[serde(default, skip_serializing_if = "Speed::is_normal")]
+    pub speed: Speed,
     /// Whether the clip plays its media's own sound. Picture and sound travel
     /// together, so cuts keep them in sync; detaching the sound moves it to a
     /// clip of its own on an audio track and sets this to false. Always true
     /// on audio tracks.
     #[serde(default = "yes")]
     pub sound: bool,
+    /// How loud that sound is.
+    #[serde(default)]
+    pub level: Level,
+    /// Where and how its picture is drawn, on a video track.
+    #[serde(default)]
+    pub placement: Placement,
+    /// How that picture's colours are changed.
+    #[serde(default, skip_serializing_if = "Grade::is_neutral")]
+    pub grade: Grade,
+    /// The words it shows, for a title, which has no media.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<Title>,
+    /// How it comes on, from the clip before it when they meet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enter: Option<Transition>,
+    /// How it goes off, unless the clip that follows right on says how that
+    /// one comes on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<Transition>,
+    /// What of it changes as it plays.
+    #[serde(default, skip_serializing_if = "Keys::is_empty")]
+    pub keys: Keys,
+}
+
+/// Where and how a clip's picture is drawn in the frame. The default fits
+/// the whole picture inside the frame, in the middle.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Placement {
+    /// How far the picture's middle is from the frame's: right by this many
+    /// frame widths, and down by this many frame heights.
+    pub x: f64,
+    pub y: f64,
+    /// Its size, where 1 fits it inside the frame.
+    pub scale: f64,
+    /// Degrees clockwise.
+    pub rotation: f64,
+    /// 1 is solid and 0 can't be seen.
+    pub opacity: f64,
+    pub crop: Crop,
+}
+
+/// How much of a picture is cut off at each side, as parts of its width or
+/// height. What is left stays where it was.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Crop {
+    pub left: f64,
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+}
+
+impl Default for Placement {
+    fn default() -> Self {
+        Self { x: 0.0, y: 0.0, scale: 1.0, rotation: 0.0, opacity: 1.0, crop: Crop::default() }
+    }
+}
+
+impl Placement {
+    pub const SMALLEST: f64 = 0.01;
+    pub const LARGEST: f64 = 20.0;
+    /// How far off the frame a picture's middle can go, in frames.
+    pub const FARTHEST: f64 = 10.0;
+    /// The most a crop leaves out across or down, so something is left.
+    pub const MOST_CROPPED: f64 = 0.99;
+
+    /// The nearest placement that is allowed. Expects finite numbers.
+    pub fn clamped(self) -> Self {
+        let side = |v: f64| v.clamp(0.0, Self::MOST_CROPPED);
+        // Of two sides that cross, the second gives way.
+        let pair = |a: f64, b: f64| (side(a), side(b).min(Self::MOST_CROPPED - side(a)));
+        let (left, right) = pair(self.crop.left, self.crop.right);
+        let (top, bottom) = pair(self.crop.top, self.crop.bottom);
+        // -180 to 180, so turning round and round doesn't add up.
+        let rotation = if self.rotation.abs() <= 180.0 { self.rotation } else { (self.rotation + 180.0).rem_euclid(360.0) - 180.0 };
+        Self {
+            x: self.x.clamp(-Self::FARTHEST, Self::FARTHEST),
+            y: self.y.clamp(-Self::FARTHEST, Self::FARTHEST),
+            scale: self.scale.clamp(Self::SMALLEST, Self::LARGEST),
+            rotation,
+            opacity: self.opacity.clamp(0.0, 1.0),
+            crop: Crop { left, top, right, bottom },
+        }
+    }
+
+    pub fn is_finite(&self) -> bool {
+        let Crop { left, top, right, bottom } = self.crop;
+        [self.x, self.y, self.scale, self.rotation, self.opacity, left, top, right, bottom].iter().all(|v| v.is_finite())
+    }
+
+    fn valid(&self) -> bool {
+        self.is_finite() && self.clamped() == *self
+    }
+
+    /// The picture's width and height as parts of the frame's, before it is
+    /// cropped or turned, for a picture and a frame of these shapes (width
+    /// over height).
+    pub fn size(&self, picture: f64, frame: f64) -> (f64, f64) {
+        let (w, h) = if picture > frame { (1.0, frame / picture) } else { (picture / frame, 1.0) };
+        (w * self.scale, h * self.scale)
+    }
+
+    /// Whether a solid picture placed like this fills the frame, so nothing
+    /// below it shows. Within about a pixel, as shapes are rarely exact.
+    pub fn covers(&self, picture: f64, frame: f64) -> bool {
+        let (w, h) = self.size(picture, frame);
+        let reaches = |size: f64, off: f64| size / 2.0 - off.abs() >= 0.499;
+        self.opacity >= 1.0 && self.rotation == 0.0 && self.crop == Crop::default() && reaches(w, self.x) && reaches(h, self.y)
+    }
+}
+
+/// How loud a clip's sound is: its volume, and how long it takes to fade in
+/// and out at its ends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Level {
+    /// Decibels; 0 leaves it as recorded, and [`Level::SILENT`] is silence.
+    pub gain: f64,
+    pub fade_in: Time,
+    pub fade_out: Time,
+}
+
+impl Level {
+    pub const SILENT: f64 = -60.0;
+    pub const LOUDEST: f64 = 24.0;
+
+    /// What the volume multiplies samples by.
+    pub fn factor(&self) -> f64 {
+        if self.gain <= Self::SILENT { 0.0 } else { 10f64.powf(self.gain / 20.0) }
+    }
+
+    fn valid(&self) -> bool {
+        (Self::SILENT..=Self::LOUDEST).contains(&self.gain) && self.fade_in >= Time::ZERO && self.fade_out >= Time::ZERO
+    }
 }
 
 fn yes() -> bool {
@@ -128,11 +397,16 @@ impl Clip {
 
     /// The media time shown at timeline time `t`, if the clip covers it.
     pub fn source_at(&self, t: Time) -> Option<Time> {
-        (self.start <= t && t < self.end()).then(|| self.source_in + (t - self.start))
+        (self.start <= t && t < self.end()).then(|| self.media_at(t))
     }
 }
 
 impl Track {
+    /// An empty track.
+    pub fn new(id: TrackId, kind: TrackKind, name: impl Into<String>) -> Self {
+        Self { id, kind, name: name.into(), muted: false, hidden: false, locked: false, clips: Vec::new() }
+    }
+
     pub fn clip_at(&self, t: Time) -> Option<&Clip> {
         let i = self.clips.partition_point(|c| c.start <= t);
         self.clips[..i].last().filter(|c| t < c.end())
@@ -167,11 +441,20 @@ pub struct Project {
     pub media: BTreeMap<MediaId, Media>,
     /// Top to bottom.
     pub tracks: Vec<Track>,
+    /// In the order the user sees them.
+    #[serde(default)]
+    pub scripts: Vec<ScriptDoc>,
+    /// In the order they were added.
+    #[serde(default)]
+    pub markers: Vec<Marker>,
+    /// What each classified script cue is.
+    #[serde(default)]
+    pub cues: Vec<CueEntry>,
 }
 
 impl Default for Project {
     fn default() -> Self {
-        Self { version: FORMAT_VERSION, settings: Settings::default(), media: BTreeMap::new(), tracks: Vec::new() }
+        Self { version: FORMAT_VERSION, settings: Settings::default(), media: BTreeMap::new(), tracks: Vec::new(), scripts: Vec::new(), markers: Vec::new(), cues: Vec::new() }
     }
 }
 
@@ -182,15 +465,27 @@ impl Default for Project {
 pub enum Op {
     AddMedia { media: Media },
     RemoveMedia { id: MediaId },
+    /// Replaces a source file, such as with where it is now.
+    SetMedia { media: Media },
     /// Inserts a whole track (with any clips) at `index`.
     AddTrack { index: usize, track: Track },
     RemoveTrack { id: TrackId },
+    /// Its name and switches; the clips are left alone.
+    SetTrack { id: TrackId, name: String, muted: bool, hidden: bool, locked: bool },
     AddClip { track: TrackId, clip: Clip },
     RemoveClip { id: ClipId },
     /// Replaces the clip with the same id, possibly on another track: trims,
     /// moves and slips are all this.
     SetClip { track: TrackId, clip: Clip },
     SetSettings { settings: Settings },
+    AddScript { index: usize, script: ScriptDoc },
+    RemoveScript { id: ScriptId },
+    /// Replaces the script with the same id: its name, its text, or both.
+    SetScript { script: ScriptDoc },
+    AddMarker { marker: Marker },
+    RemoveMarker { id: MarkerId },
+    /// Classifies a script's cue, or with no class forgets it.
+    SetCue { key: CueKey, class: Option<CueClass> },
 }
 
 impl Op {
@@ -200,6 +495,8 @@ impl Op {
             Op::AddMedia { media } => vec![media.id.0],
             Op::AddTrack { track, .. } => std::iter::once(track.id.0).chain(track.clips.iter().map(|c| c.id.0)).collect(),
             Op::AddClip { clip, .. } => vec![clip.id.0],
+            Op::AddScript { script, .. } => vec![script.id.0],
+            Op::AddMarker { marker } => vec![marker.id.0],
             _ => Vec::new(),
         }
     }
@@ -210,15 +507,30 @@ impl Op {
         match self {
             Op::AddMedia { media } => Op::AddMedia { media: Media { id: MediaId(f(media.id.0)), ..media } },
             Op::RemoveMedia { id } => Op::RemoveMedia { id: MediaId(f(id.0)) },
+            Op::SetMedia { media } => Op::SetMedia { media: Media { id: MediaId(f(media.id.0)), ..media } },
             Op::AddTrack { index, track } => Op::AddTrack {
                 index,
                 track: Track { id: TrackId(f(track.id.0)), clips: track.clips.into_iter().map(clip).collect(), ..track },
             },
             Op::RemoveTrack { id } => Op::RemoveTrack { id: TrackId(f(id.0)) },
+            Op::SetTrack { id, name, muted, hidden, locked } => Op::SetTrack { id: TrackId(f(id.0)), name, muted, hidden, locked },
             Op::AddClip { track, clip: c } => Op::AddClip { track: TrackId(f(track.0)), clip: clip(c) },
             Op::RemoveClip { id } => Op::RemoveClip { id: ClipId(f(id.0)) },
             Op::SetClip { track, clip: c } => Op::SetClip { track: TrackId(f(track.0)), clip: clip(c) },
             Op::SetSettings { settings } => Op::SetSettings { settings },
+            Op::AddScript { index, script } => Op::AddScript { index, script: ScriptDoc { id: ScriptId(f(script.id.0)), ..script } },
+            Op::RemoveScript { id } => Op::RemoveScript { id: ScriptId(f(id.0)) },
+            Op::SetScript { script } => Op::SetScript { script: ScriptDoc { id: ScriptId(f(script.id.0)), ..script } },
+            Op::AddMarker { marker } => Op::AddMarker {
+                marker: Marker {
+                    id: MarkerId(f(marker.id.0)),
+                    media: MediaId(f(marker.media.0)),
+                    cue: marker.cue.map(|c| CueRef { script: ScriptId(f(c.script.0)), ..c }),
+                    ..marker
+                },
+            },
+            Op::RemoveMarker { id } => Op::RemoveMarker { id: MarkerId(f(id.0)) },
+            Op::SetCue { key, class } => Op::SetCue { key: CueKey { script: ScriptId(f(key.script.0)), ..key }, class },
         }
     }
 }
@@ -232,11 +544,18 @@ pub enum EditError {
     MediaInUse(MediaId),
     Overlap { clip: ClipId, with: ClipId },
     BadRange(ClipId),
+    BadTitle(ClipId),
     WrongTrackKind { clip: ClipId, track: TrackId },
     BadTrackIndex(usize),
     BadSettings,
     BadMedia(MediaId),
     InvalidTrack(TrackId),
+    UnknownScript(ScriptId),
+    BadScriptIndex(usize),
+    UnknownMarker(MarkerId),
+    BadMarker(MarkerId),
+    /// The script has no cue with this text (any more).
+    UnknownCue(String),
 }
 
 impl fmt::Display for EditError {
@@ -249,11 +568,17 @@ impl fmt::Display for EditError {
             EditError::MediaInUse(id) => write!(f, "{id} is still used by clips"),
             EditError::Overlap { clip, with } => write!(f, "{clip} would overlap {with}"),
             EditError::BadRange(id) => write!(f, "{id} has an empty range or one outside its media"),
+            EditError::BadTitle(id) => write!(f, "{id} has a title that can't be drawn"),
             EditError::WrongTrackKind { clip, track } => write!(f, "{clip}'s media has nothing to play on {track}"),
             EditError::BadTrackIndex(i) => write!(f, "no track position {i}"),
             EditError::BadSettings => write!(f, "settings need a size, an exact frame rate and a sample rate"),
             EditError::BadMedia(id) => write!(f, "{id} needs a duration and a video or audio stream"),
             EditError::InvalidTrack(id) => write!(f, "{id} has invalid clips"),
+            EditError::UnknownScript(id) => write!(f, "no script {id}"),
+            EditError::BadScriptIndex(i) => write!(f, "no script position {i}"),
+            EditError::UnknownMarker(id) => write!(f, "no marker {id}"),
+            EditError::BadMarker(id) => write!(f, "{id} is outside its media"),
+            EditError::UnknownCue(text) => write!(f, "the script has no cue “{text}” any more"),
         }
     }
 }
@@ -275,6 +600,14 @@ impl Project {
         self.tracks.iter().find(|t| t.id == id)
     }
 
+    fn script_index(&self, id: ScriptId) -> Result<usize, EditError> {
+        self.scripts.iter().position(|s| s.id == id).ok_or(EditError::UnknownScript(id))
+    }
+
+    pub fn script(&self, id: ScriptId) -> Option<&ScriptDoc> {
+        self.scripts.iter().find(|s| s.id == id)
+    }
+
     fn track_index(&self, id: TrackId) -> Result<usize, EditError> {
         self.tracks.iter().position(|t| t.id == id).ok_or(EditError::UnknownTrack(id))
     }
@@ -291,6 +624,18 @@ impl Project {
         self.find_clip(id).map(|(t, c)| (&self.tracks[t], &self.tracks[t].clips[c]))
     }
 
+    /// Whether `clip` shows one picture that doesn't move, a still's or a
+    /// title's, so it can be any length.
+    pub fn is_still(&self, clip: &Clip) -> bool {
+        clip.title.is_some() || self.media.get(&clip.media).is_some_and(|m| m.still)
+    }
+
+    /// Whether `clip`'s media has sound to play at its speed, whether or not
+    /// the clip plays it.
+    pub fn has_sound(&self, clip: &Clip) -> bool {
+        !clip.speed.frozen() && self.media.get(&clip.media).is_some_and(|m| m.has_audio)
+    }
+
     /// Length of the timeline: the end of the last clip on any track.
     pub fn duration(&self) -> Time {
         self.tracks.iter().map(Track::end).max().unwrap_or(Time::ZERO)
@@ -299,6 +644,65 @@ impl Project {
     fn id_in_use(&self, id: u64) -> bool {
         self.media.contains_key(&MediaId(id))
             || self.tracks.iter().any(|t| t.id.0 == id || t.clips.iter().any(|c| c.id.0 == id))
+            || self.scripts.iter().any(|s| s.id.0 == id)
+            || self.markers.iter().any(|m| m.id.0 == id)
+    }
+
+    /// What the cue `key` was classified as, if it was.
+    pub fn cue_class(&self, key: &CueKey) -> Option<&CueClass> {
+        self.cues.iter().find(|c| c.key == *key).map(|c| &c.class)
+    }
+
+    /// Where on the timeline `marker` shows: wherever a clip playing its
+    /// media's sound shows that moment, or its picture when none plays the
+    /// sound. Earliest first.
+    pub fn marker_times(&self, marker: &Marker) -> Vec<Time> {
+        let clips = || self.tracks.iter().flat_map(|t| &t.clips).filter(|c| c.media == marker.media);
+        let heard = clips().any(|c| c.sound);
+        let mut times: Vec<Time> = clips()
+            .filter(|c| c.sound || !heard)
+            .filter_map(|c| c.shows_at(marker.at))
+            .collect();
+        times.sort();
+        times.dedup();
+        times
+    }
+
+    /// Whether something fills placeholder `marker` wherever it shows:
+    /// another file's picture covers the whole of its length there. Titles
+    /// over it don't count.
+    pub fn filled(&self, marker: &Marker) -> bool {
+        let Some(length) = marker.length else { return false };
+        let times = self.marker_times(marker);
+        !times.is_empty()
+            && times.iter().all(|&start| {
+                let end = start + length;
+                let mut covered = start;
+                let mut spans: Vec<(Time, Time)> = self
+                    .tracks
+                    .iter()
+                    .filter(|t| t.kind == TrackKind::Video)
+                    .flat_map(|t| &t.clips)
+                    .filter(|c| c.title.is_none() && c.media != marker.media && c.end() > start && c.start < end)
+                    .map(|c| (c.start, c.end()))
+                    .collect();
+                spans.sort();
+                for (s, e) in spans {
+                    if s > covered {
+                        break;
+                    }
+                    covered = covered.max(e);
+                }
+                covered >= end
+            })
+    }
+
+    fn check_marker(&self, marker: &Marker) -> Result<(), EditError> {
+        let media = self.media.get(&marker.media).ok_or(EditError::UnknownMedia(marker.media))?;
+        if marker.at < Time::ZERO || marker.at > media.duration || marker.length.is_some_and(|l| l <= Time::ZERO) {
+            return Err(EditError::BadMarker(marker.id));
+        }
+        Ok(())
     }
 
     fn check_new_id(&self, id: u64) -> Result<(), EditError> {
@@ -309,24 +713,43 @@ impl Project {
     }
 
     fn check_clip(&self, clip: &Clip, kind: TrackKind, track: TrackId) -> Result<(), EditError> {
-        let media = self.media.get(&clip.media).ok_or(EditError::UnknownMedia(clip.media))?;
+        // What there is to show and hear, and until when.
+        let (has_video, has_audio, media_end) = match &clip.title {
+            Some(title) => {
+                if clip.media != MediaId::NONE || clip.sound || !title.valid() {
+                    return Err(EditError::BadTitle(clip.id));
+                }
+                (true, false, None)
+            }
+            None => {
+                let media = self.media.get(&clip.media).ok_or(EditError::UnknownMedia(clip.media))?;
+                (media.has_video, media.has_audio, (!media.still).then_some(media.duration))
+            }
+        };
         // Checked, so absurd values from a file or an agent are rejected
         // rather than overflowing. Clips that pass can use plain arithmetic.
-        let source_end = clip.source_in.checked_add(clip.duration);
+        let source_end = clip.speed.checked_media(clip.duration).and_then(|m| clip.source_in.checked_add(m));
         let end = clip.start.checked_add(clip.duration);
         if clip.duration <= Time::ZERO
             || clip.source_in < Time::ZERO
             || clip.start < Time::ZERO
             || end.is_none()
-            || source_end.is_none_or(|e| e > media.duration)
+            || source_end.is_none_or(|e| media_end.is_some_and(|end| e > end))
+            || !clip.speed.valid()
+            || (media_end.is_none() && !clip.speed.is_normal())
+            || !clip.level.valid()
+            || !clip.placement.valid()
+            || !clip.grade.valid()
+            || !clip.keys.valid()
+            || [clip.enter, clip.exit].iter().flatten().any(|t| !t.valid())
         {
             return Err(EditError::BadRange(clip.id));
         }
         let plays = match kind {
-            TrackKind::Video => media.has_video,
-            TrackKind::Audio => media.has_audio,
+            TrackKind::Video => has_video,
+            TrackKind::Audio => has_audio,
         };
-        if !plays || (kind == TrackKind::Audio && !clip.sound) {
+        if !plays || (kind == TrackKind::Audio && (!clip.sound || clip.speed.frozen())) {
             return Err(EditError::WrongTrackKind { clip: clip.id, track });
         }
         Ok(())
@@ -344,11 +767,30 @@ impl Project {
                 Ok(Op::RemoveMedia { id })
             }
             Op::RemoveMedia { id } => {
-                if self.tracks.iter().any(|t| t.clips.iter().any(|c| c.media == id)) {
+                if self.tracks.iter().any(|t| t.clips.iter().any(|c| c.media == id)) || self.markers.iter().any(|m| m.media == id) {
                     return Err(EditError::MediaInUse(id));
                 }
                 let media = self.media.remove(&id).ok_or(EditError::UnknownMedia(id))?;
                 Ok(Op::AddMedia { media })
+            }
+            Op::SetMedia { media } => {
+                check_media(&media)?;
+                let id = media.id;
+                let old = self.media.insert(id, media).ok_or(EditError::UnknownMedia(id));
+                let clips = self.tracks.iter().flat_map(|t| t.clips.iter().filter(|c| c.media == id).map(move |c| (t, c)));
+                let fits = old.as_ref().map_err(Clone::clone).and_then(|_| clips.into_iter().try_for_each(|(t, c)| self.check_clip(c, t.kind, t.id)))
+                    .and_then(|()| self.markers.iter().filter(|m| m.media == id).try_for_each(|m| self.check_marker(m)));
+                match (old, fits) {
+                    (Ok(old), Ok(())) => Ok(Op::SetMedia { media: old }),
+                    (old, fits) => {
+                        // Back as it was.
+                        match old {
+                            Ok(old) => self.media.insert(id, old),
+                            Err(_) => self.media.remove(&id),
+                        };
+                        Err(fits.expect_err("one of them failed"))
+                    }
+                }
             }
             Op::AddTrack { index, track } => {
                 if index > self.tracks.len() {
@@ -376,6 +818,17 @@ impl Project {
                 let index = self.track_index(id)?;
                 let track = self.tracks.remove(index);
                 Ok(Op::AddTrack { index, track })
+            }
+            Op::SetTrack { id, name, muted, hidden, locked } => {
+                let index = self.track_index(id)?;
+                let t = &mut self.tracks[index];
+                Ok(Op::SetTrack {
+                    id,
+                    name: std::mem::replace(&mut t.name, name),
+                    muted: std::mem::replace(&mut t.muted, muted),
+                    hidden: std::mem::replace(&mut t.hidden, hidden),
+                    locked: std::mem::replace(&mut t.locked, locked),
+                })
             }
             Op::AddClip { track, clip } => {
                 let ti = self.track_index(track)?;
@@ -413,6 +866,51 @@ impl Project {
                 let old = std::mem::replace(&mut self.settings, settings);
                 Ok(Op::SetSettings { settings: old })
             }
+            Op::AddScript { index, script } => {
+                if index > self.scripts.len() {
+                    return Err(EditError::BadScriptIndex(index));
+                }
+                self.check_new_id(script.id.0)?;
+                let id = script.id;
+                self.scripts.insert(index, script);
+                Ok(Op::RemoveScript { id })
+            }
+            Op::RemoveScript { id } => {
+                let index = self.script_index(id)?;
+                let script = self.scripts.remove(index);
+                Ok(Op::AddScript { index, script })
+            }
+            Op::SetScript { script } => {
+                let index = self.script_index(script.id)?;
+                let old = std::mem::replace(&mut self.scripts[index], script);
+                Ok(Op::SetScript { script: old })
+            }
+            Op::AddMarker { marker } => {
+                self.check_marker(&marker)?;
+                self.check_new_id(marker.id.0)?;
+                let id = marker.id;
+                self.markers.push(marker);
+                Ok(Op::RemoveMarker { id })
+            }
+            Op::RemoveMarker { id } => {
+                let index = self.markers.iter().position(|m| m.id == id).ok_or(EditError::UnknownMarker(id))?;
+                let marker = self.markers.remove(index);
+                Ok(Op::AddMarker { marker })
+            }
+            Op::SetCue { key, class } => {
+                self.script_index(key.script)?;
+                let at = self.cues.iter().position(|c| c.key == key);
+                let old = match (at, class) {
+                    (Some(i), Some(class)) => Some(std::mem::replace(&mut self.cues[i].class, class)),
+                    (Some(i), None) => Some(self.cues.remove(i).class),
+                    (None, Some(class)) => {
+                        self.cues.push(CueEntry { key: key.clone(), class });
+                        None
+                    }
+                    (None, None) => None,
+                };
+                Ok(Op::SetCue { key, class: old })
+            }
         }
     }
 
@@ -447,6 +945,13 @@ impl Project {
             }
             check_media(media)?;
             claim(media.id.0)?;
+        }
+        for script in &self.scripts {
+            claim(script.id.0)?;
+        }
+        for marker in &self.markers {
+            claim(marker.id.0)?;
+            self.check_marker(marker)?;
         }
         for track in &self.tracks {
             claim(track.id.0)?;
@@ -499,6 +1004,15 @@ impl History {
         Ok(())
     }
 
+    /// Applies `ops` as part of the last transaction, so one undo takes back
+    /// both: for edits that come in bursts, like typing. Only right for ops
+    /// whose inverse in that transaction already restores what they change.
+    pub fn amend_last(&mut self, project: &mut Project, ops: Vec<Op>) -> Result<(), EditError> {
+        project.apply_all(ops)?;
+        self.redo.clear();
+        Ok(())
+    }
+
     /// Undoes the last transaction; returns its label.
     pub fn undo(&mut self, project: &mut Project) -> Option<String> {
         let tx = self.undo.pop()?;
@@ -539,20 +1053,20 @@ mod tests {
     fn project_with_media() -> (Project, MediaId) {
         let mut p = Project::default();
         let id = MediaId(p.new_id());
-        let media = Media { id, path: "/a.mp4".into(), duration: Time(1000), has_video: true, has_audio: true };
+        let media = Media { id, path: "/a.mp4".into(), duration: Time(1000), has_video: true, has_audio: true, still: false, aspect: None };
         p.apply(Op::AddMedia { media }).unwrap();
         (p, id)
     }
 
     fn clip(id: u64, media: MediaId, start: i64, source_in: i64, duration: i64) -> Clip {
-        Clip { id: ClipId(id), media, start: Time(start), source_in: Time(source_in), duration: Time(duration), sound: true }
+        Clip { id: ClipId(id), media, start: Time(start), source_in: Time(source_in), duration: Time(duration), sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, enter: None, exit: None, speed: Default::default(), keys: Default::default() }
     }
 
     #[test]
     fn a_failed_transaction_restores_everything() {
         let (mut p, m) = project_with_media();
         let before = p.clone();
-        let track = Track { id: TrackId(100), kind: TrackKind::Video, name: "V".into(), clips: vec![] };
+        let track = Track::new(TrackId(100), TrackKind::Video, "V");
         let ops = vec![
             Op::AddTrack { index: 0, track },
             Op::AddClip { track: TrackId(100), clip: clip(101, m, 0, 0, 10) },
@@ -566,7 +1080,7 @@ mod tests {
     #[test]
     fn a_new_track_cannot_reuse_its_own_id_for_a_clip() {
         let (mut p, m) = project_with_media();
-        let track = Track { id: TrackId(10), kind: TrackKind::Video, name: "V".into(), clips: vec![clip(10, m, 0, 0, 5)] };
+        let track = Track { clips: vec![clip(10, m, 0, 0, 5)], ..Track::new(TrackId(10), TrackKind::Video, "V") };
         assert_eq!(p.apply(Op::AddTrack { index: 0, track }), Err(EditError::DuplicateId(10)));
     }
 
@@ -574,7 +1088,7 @@ mod tests {
     fn unrepresentable_times_and_ids_are_rejected() {
         let (mut p, m) = project_with_media();
         let t = TrackId(p.new_id());
-        let track = Track { id: t, kind: TrackKind::Video, name: "V".into(), clips: vec![] };
+        let track = Track::new(t, TrackKind::Video, "V");
         p.apply(Op::AddTrack { index: 0, track }).unwrap();
         let before = p.clone();
         for c in [

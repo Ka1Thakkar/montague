@@ -1,14 +1,21 @@
+pub mod acp;
 pub mod adapter;
+pub mod align;
+pub mod clip_art;
 mod agents;
+pub mod connections;
 mod conversations;
 pub mod export;
 pub mod index;
 mod layout;
 pub mod mcp;
+mod panels;
 pub mod preview;
 pub mod project;
 pub mod proxy;
 mod recovery;
+pub mod script;
+mod scripts;
 mod speech;
 mod windows;
 mod workspace;
@@ -33,7 +40,7 @@ pub fn run() {
                 // The others go with it, so Montague quits.
                 "main" => {
                     windows::quitting(window.app_handle());
-                    for label in [preview::PREVIEW_WINDOW, agents::AGENT_WINDOW] {
+                    for label in panels::labels().chain([preview::PREVIEW_WINDOW]) {
                         if let Some(other) = window.app_handle().get_webview_window(label) {
                             let _ = other.destroy();
                         }
@@ -45,9 +52,9 @@ pub fn run() {
                         eprintln!("[preview] {e}");
                     }
                 }
-                agents::AGENT_WINDOW => {
-                    windows::changed(window.app_handle(), window.label());
-                    let _ = tauri::Emitter::emit(window.app_handle(), "agent-window://closed", ());
+                label if panels::labels().any(|l| l == label) => {
+                    windows::changed(window.app_handle(), label);
+                    panels::closed(window.app_handle(), label);
                 }
                 _ => {}
             },
@@ -58,8 +65,10 @@ pub fn run() {
         .setup(|app| {
             preview::setup(app.handle())?;
             speech::setup(app.handle())?;
+            clip_art::setup(app.handle())?;
             workspace::setup(app.handle())?;
             recovery::setup(app.handle())?;
+            connections::setup(app.handle())?;
             agents::setup(app.handle())?;
             windows::setup(app.handle())?;
             Ok(())
@@ -72,29 +81,57 @@ pub fn run() {
             preview::preview_attach,
             preview::preview_displays,
             preview::preview_fullscreen,
-            agents::agent_detach,
-            agents::agent_detached,
+            panels::panel_open,
+            panels::panel_close,
+            panels::panels_open,
             preview::preview_play,
             preview::preview_shuttle,
+            preview::preview_set_speed,
+            preview::preview_set_view,
             preview::preview_pause,
             preview::preview_seek,
             preview::preview_set_loop,
             preview::preview_set_volume,
+            preview::preview_try_placement,
+            preview::preview_try_grade,
+            preview::lut::lut_check,
+            preview::title_fonts,
+            preview::title_size,
             workspace::project_snapshot,
+            workspace::project_play,
             workspace::project_new,
             workspace::project_open,
             workspace::project_save,
             workspace::project_import,
+            workspace::media_missing,
+            workspace::media_found,
+            workspace::media_relink,
             workspace::project_edit,
             workspace::project_undo,
             workspace::project_redo,
             workspace::project_export,
+            workspace::export_formats,
             workspace::export_cancel,
+            clip_art::clip_waveform,
+            clip_art::clip_picture,
             workspace::proxy_statuses,
             workspace::proxy_set_enabled,
+            scripts::script_parse,
+            scripts::script_pace,
+            scripts::script_new,
+            scripts::script_type,
+            scripts::script_rename,
+            scripts::script_remove,
+            scripts::script_import,
+            scripts::script_export,
             agents::agent_connection,
+            connections::agent_connections,
+            connections::agent_connection_save,
+            connections::agent_connection_remove,
+            connections::agent_choose,
             agents::changeset_apply,
             agents::changeset_reject,
+            agents::changeset_preview,
             agents::agent_start,
             agents::agent_stop,
             agents::agent_new_conversation,
@@ -103,6 +140,7 @@ pub fn run() {
             agents::agent_close_conversation,
             speech::transcript_statuses,
             speech::transcript_get,
+            speech::transcript_search,
             speech::speech_models,
             speech::speech_model_use,
             speech::speech_model_download,

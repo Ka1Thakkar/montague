@@ -103,7 +103,9 @@ pub fn load(dir: &Path) -> Result<Project, StoreError> {
     if version > FORMAT_VERSION {
         return Err(StoreError::UnsupportedVersion(version));
     }
-    let project: Project = serde_json::from_slice(&bytes).map_err(StoreError::Format)?;
+    let mut project: Project = serde_json::from_slice(&bytes).map_err(StoreError::Format)?;
+    // Saved again, it may hold what older versions can't read.
+    project.version = FORMAT_VERSION;
     project.validate().map_err(StoreError::Invalid)?;
     Ok(project)
 }

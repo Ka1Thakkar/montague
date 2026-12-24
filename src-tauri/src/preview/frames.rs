@@ -51,8 +51,8 @@ fn key(t: f64) -> i64 {
     (t * 1e6).round() as i64
 }
 
-fn ready_bytes(frame: &VideoFrame) -> usize {
-    frame.planes.iter().map(|p| p.data.len()).sum()
+pub(super) fn ready_bytes(frame: &VideoFrame) -> usize {
+    frame.planes.iter().chain(&frame.alpha).map(|p| p.data.len()).sum()
 }
 
 /// Notes each decoded frame's start as the end of the one before it, when
@@ -342,6 +342,7 @@ mod tests {
             display_aspect: 1.0,
             matrix: 0,
             full_range: false,
+            alpha: None,
         })
     }
 

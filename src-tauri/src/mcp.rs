@@ -32,10 +32,13 @@ use tokio::net::TcpListener;
 
 use crate::index::{Index, stills};
 use crate::index::transcript::{Status as TranscriptStatus, Transcripts};
-use crate::project::changeset::Intent;
+use crate::project::changeset::{Intent, Mark};
 use crate::project::edit::Edge;
-use crate::project::session::{Edit, Session};
-use crate::project::{ClipId, MediaId, Project, TrackId, TrackKind};
+use crate::project::grade::GradeChange;
+use crate::project::session::{Animation, CropChange, Edit, NewKey, NewTransition, PlacementChange, Session};
+use crate::project::{
+    Align, ClipId, CueClass, CueEntry, CueKey, CueKind, CueRef, Direction, Ease, MediaId, Passage, Placement, Project, Prop, TitleChange, TitleStyle, TrackId, TrackKind, TransitionKind,
+};
 
 /// What a call to [`Desk::with_session`] changed, so the app can tell the UI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -251,6 +254,100 @@ pub struct FindSilences {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct ReadScript {
+    /// The script's id, from list_scripts. Default the first script.
+    script: Option<u64>,
+    /// Include every spoken word with its index (cues point at word indices). Default false.
+    words: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct AlignScript {
+    /// The script's id, from list_scripts. Default the first script.
+    script: Option<u64>,
+    /// Only these media files. Default every one with sound.
+    media: Option<Vec<u64>>,
+}
+
+#[derive(Deserialize, JsonSchema, Clone, Copy)]
+#[serde(rename_all = "camelCase")]
+pub enum CueType {
+    /// Already in the footage, such as "holding the Kindle". Check it with get_frames.
+    Performance,
+    /// Words on screen, possibly said at the same time.
+    Text,
+    /// A card from a template: a link, a name, an end card.
+    Card,
+    /// A map zoom, diagram or image composition.
+    Illustration,
+    /// A screen recording, screenshot or demo the user must supply.
+    Screen,
+    /// A beat, pause or "let it sit": changes timing, not what's seen.
+    Pacing,
+    /// A photo or clip the user must supply, such as "say hi to Satyarth".
+    Asset,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct CueChoice {
+    /// The cue's number, from read_script.
+    number: usize,
+    #[serde(rename = "type")]
+    kind: CueType,
+    /// What will be done for it, in a few words the user will see, e.g. "Seen in A-cam at 0:42" or "Needs a recording from you".
+    plan: String,
+    /// For a pacing cue: the seconds of silence to keep there when assembling.
+    hold: Option<f64>,
+    /// For a screen or asset cue: how many seconds the shot runs, from the cue. Default 4.
+    length: Option<f64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SetCues {
+    /// The script's id, from list_scripts. Default the first script.
+    script: Option<u64>,
+    cues: Vec<CueChoice>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct FillShot {
+    /// The placeholder's marker id, from get_shot_list or get_timeline.
+    marker: u64,
+    /// The media file to fill it with, from get_timeline.
+    media: u64,
+    /// Where in the file the shot starts, seconds of its own time. Default 0.
+    from: Option<f64>,
+    /// A few words for the user, e.g. "the library recording, from the first scroll".
+    label: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ShotList {
+    /// The script's id, from list_scripts. Default the first script.
+    script: Option<u64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct Pick {
+    /// The sentence's index, from align_script.
+    sentence: usize,
+    /// The chosen take's id, from align_script.
+    take: String,
+    /// Why this take, in a few words the user will see, e.g. "the only one without a stumble".
+    reason: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct Assemble {
+    /// The script's id, from list_scripts. Default the first script.
+    script: Option<u64>,
+    /// One chosen take per sentence to use, in any order; they're laid out in script order. Leave out sentences to skip.
+    picks: Vec<Pick>,
+    /// The longest silence to keep, in seconds: inside a take and between lines. Default 0.4.
+    pause: Option<f64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct GetTranscript {
     /// The media file's id, from get_timeline.
     media: u64,
@@ -287,6 +384,21 @@ pub struct CutMedia {
     /// clips show them. The gaps close on every track.
     ranges: Vec<Range>,
     /// A few words for the user's checklist, e.g. "Cut 14 silences".
+    label: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct RestoreCut {
+    /// The media file's id.
+    media: u64,
+    /// The stretch to bring back, in seconds of the media file's own time:
+    /// a whole cut from get_timeline's `cuts`, or part of one.
+    from: f64,
+    to: f64,
+    /// Where on the timeline (seconds) the cut is, when the same stretch
+    /// was cut in more than one place.
+    at: Option<f64>,
+    /// A few words for the user's checklist.
     label: Option<String>,
 }
 
@@ -335,9 +447,337 @@ pub struct MoveClips {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SetVolume {
+    clips: Vec<u64>,
+    /// Decibels: 0 is as recorded, -60 is silent, 24 is the loudest. Left as
+    /// it is when not given.
+    volume: Option<f64>,
+    /// Seconds to fade in over at the clip's start; 0 for none.
+    fade_in: Option<f64>,
+    /// Seconds to fade out over at the clip's end; 0 for none.
+    fade_out: Option<f64>,
+    label: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SetPicture {
+    clips: Vec<u64>,
+    /// How far right of the frame's middle the picture's middle is, in frame
+    /// widths: 0 is centred, 0.5 is on the right edge, negative is left.
+    /// Anything not given stays as it is.
+    x: Option<f64>,
+    /// How far below the frame's middle, in frame heights; negative is up.
+    y: Option<f64>,
+    /// Size, where 1 just fits the whole picture inside the frame: 0.3 for a
+    /// small picture in a corner, 1.2 to punch in.
+    scale: Option<f64>,
+    /// Degrees clockwise.
+    rotation: Option<f64>,
+    /// From 0, unseen, to 1, solid.
+    opacity: Option<f64>,
+    #[serde(default)]
+    crop: CropParam,
+    /// Go back to just filling the frame first.
+    #[serde(default)]
+    reset: bool,
+    label: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SetColour {
+    clips: Vec<u64>,
+    /// Stops brighter, or negative for darker, from -5 to 5. Half a stop is
+    /// already plain to see. Anything not given stays as it is.
+    exposure: Option<f64>,
+    /// This and the rest go from -1 to 1, where 0 is as shot. A tenth or two
+    /// is usually enough.
+    contrast: Option<f64>,
+    /// The bright parts: negative brings back a bright sky or window.
+    highlights: Option<f64>,
+    /// The dark parts: positive lifts them.
+    shadows: Option<f64>,
+    /// Warmer (more orange), or negative for cooler (more blue).
+    temperature: Option<f64>,
+    /// More magenta, or negative for more green.
+    tint: Option<f64>,
+    /// -1 is black and white.
+    saturation: Option<f64>,
+    /// Put all of those back as shot first. A LUT the user chose stays.
+    #[serde(default)]
+    reset: bool,
+    label: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Animate {
+    clips: Vec<u64>,
+    /// Each thing to change, with all of its keyframes: these replace any it
+    /// has now.
+    animations: Vec<AnimationParam>,
+    label: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AnimationParam {
+    /// In the units set_picture, set_colour and set_volume take: x, y, scale,
+    /// rotation (which can go past a full turn), opacity, the crop's sides
+    /// from 0 to 1, the colours, and gain in decibels.
+    property: Prop,
+    /// Two or more to change it from one to the next. None at all stops it
+    /// changing.
+    keyframes: Vec<KeyframeParam>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct KeyframeParam {
+    /// Seconds from the clip's start, not the timeline's.
+    at: f64,
+    value: f64,
+    /// How it goes from this one to the next: smooth sets off and arrives
+    /// gently, and suits most things.
+    #[serde(default)]
+    ease: Ease,
+}
+
+/// How much to cut off each side, as a part of the picture's own width or
+/// height from 0 to 1. What is left stays where it was, and sides not given
+/// stay as they are.
+#[derive(Default, Deserialize, JsonSchema)]
+pub struct CropParam {
+    left: Option<f64>,
+    top: Option<f64>,
+    right: Option<f64>,
+    bottom: Option<f64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct PlaceOnTop {
+    media: u64,
+    /// Timeline seconds where it starts.
+    at: f64,
+    /// Seconds into the file to start from; 0 when not given.
+    from: Option<f64>,
+    /// How many seconds it shows for. A video plays to its end when not
+    /// given, and a still shows for 5 seconds.
+    length: Option<f64>,
+    label: Option<String>,
+}
+
+#[derive(Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum StyleParam {
+    /// Large words over the picture.
+    Title,
+    /// Words on a plain background that covers the picture.
+    Card,
+    /// A name, and who they are, low on the left.
+    LowerThird,
+    /// A line of text along the bottom.
+    Caption,
+}
+
+#[derive(Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum AlignParam {
+    Left,
+    Center,
+    Right,
+}
+
+/// How a title's words look. Anything not given stays as it is. Colours are
+/// written #rrggbb, or #rrggbbaa to be see-through.
+#[derive(Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LookParam {
+    /// A font family on the user's computer; empty for the system's own.
+    /// Falls back to that when it isn't there.
+    font: Option<String>,
+    /// Height of the letters, as a part of the frame's shorter side: 0.1 is
+    /// a large title and 0.045 a caption.
+    size: Option<f64>,
+    /// 100 to 900: 400 is regular and 700 bold.
+    weight: Option<u16>,
+    italic: Option<bool>,
+    color: Option<String>,
+    align: Option<AlignParam>,
+    /// Distance between lines, in letter sizes.
+    line_height: Option<f64>,
+    /// How wide the text can be before it wraps, as a part of the frame's
+    /// width.
+    width: Option<f64>,
+    /// Drawn behind the words; #00000000 for none.
+    background: Option<String>,
+    /// Whether the background covers the whole frame.
+    fill: Option<bool>,
+    /// The colour of a line around the letters.
+    outline: Option<String>,
+    /// In letter sizes, such as 0.05; 0 for none.
+    outline_width: Option<f64>,
+    /// A soft shadow behind the words, from 0, none, to 1.
+    shadow: Option<f64>,
+}
+
+impl LookParam {
+    fn change(self, text: Option<String>, detail: Option<String>) -> Result<TitleChange, String> {
+        let color = |c: Option<String>| c.map(|c| c.parse()).transpose();
+        Ok(TitleChange {
+            text,
+            detail,
+            font: self.font,
+            size: self.size,
+            weight: self.weight,
+            italic: self.italic,
+            color: color(self.color)?,
+            align: self.align.map(|a| match a {
+                AlignParam::Left => Align::Left,
+                AlignParam::Center => Align::Center,
+                AlignParam::Right => Align::Right,
+            }),
+            line_height: self.line_height,
+            width: self.width,
+            background: color(self.background)?,
+            fill: self.fill,
+            outline: color(self.outline)?,
+            outline_width: self.outline_width,
+            shadow: self.shadow,
+        })
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct AddTitle {
+    text: String,
+    /// A smaller line below, such as what the person named does.
+    detail: Option<String>,
+    /// Timeline seconds where it starts.
+    at: f64,
+    /// How many seconds it shows for; 4 when not given.
+    length: Option<f64>,
+    /// What it starts out as; look then changes it.
+    style: StyleParam,
+    #[serde(default)]
+    look: LookParam,
+    /// How far right of the frame's middle its box's middle is, in frame
+    /// widths; negative is left. The style's own place when not given.
+    x: Option<f64>,
+    /// How far below the frame's middle, in frame heights; negative is up.
+    y: Option<f64>,
+    label: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SetTitle {
+    clips: Vec<u64>,
+    text: Option<String>,
+    /// The smaller line below; empty for none.
+    detail: Option<String>,
+    #[serde(default)]
+    look: LookParam,
+    label: Option<String>,
+}
+
+#[derive(Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum TransitionParam {
+    /// None: straight from one to the next.
+    Cut,
+    /// One picture fades into the other.
+    Dissolve,
+    /// Fades to a colour, then from it.
+    Dip,
+    /// An edge crosses the frame, with the new picture behind it.
+    Wipe,
+    /// The new picture pushes the old one out.
+    Push,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum DirectionParam {
+    #[default]
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SetTransition {
+    clips: Vec<u64>,
+    /// Which end of the clips. Where two meet there is one transition
+    /// between them, set from either side.
+    edge: EdgeParam,
+    kind: TransitionParam,
+    /// Seconds; 0.5 when not given. It never takes more than half of a clip.
+    length: Option<f64>,
+    /// The way a wipe or push moves.
+    #[serde(default)]
+    direction: DirectionParam,
+    /// What a dip fades through, as #rrggbb; black when not given.
+    color: Option<String>,
+    label: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SetSpeed {
+    clips: Vec<u64>,
+    /// Times normal speed, from 0.1 to 10: 2 is twice as fast. Stays as it
+    /// is when not given.
+    speed: Option<f64>,
+    /// Whether to play backwards.
+    reverse: Option<bool>,
+    /// Leave what follows where it is, instead of moving it along as the
+    /// clips get longer or shorter. A clip that would get longer then stops
+    /// where the next one starts.
+    #[serde(default)]
+    keep_the_rest: bool,
+    label: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct FreezeFrame {
+    /// Timeline seconds of the frame to hold.
+    at: f64,
+    /// How many seconds to hold it; 2 when not given.
+    length: Option<f64>,
+    /// Whose frame; the topmost video there when not given.
+    clip: Option<u64>,
+    label: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SetTrack {
+    track: u64,
+    name: Option<String>,
+    /// Silences the track.
+    muted: Option<bool>,
+    /// Hides a video track's picture.
+    hidden: Option<bool>,
+    label: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct NameChangeset {
     /// What the changes are for, e.g. "Tighten the intro".
     title: String,
+}
+
+fn transition(p: &Passage) -> serde_json::Value {
+    let t = &p.transition;
+    json!({
+        "kind": t.kind,
+        "start": secs(p.from),
+        "end": secs(p.to),
+        "betweenClips": p.across,
+        "direction": matches!(t.kind, TransitionKind::Wipe | TransitionKind::Push).then_some(t.direction),
+        "color": (t.kind == TransitionKind::Dip).then_some(t.color),
+    })
 }
 
 fn ok(value: serde_json::Value) -> Result<CallToolResult, ErrorData> {
@@ -362,9 +802,130 @@ fn caller(context: &rmcp::service::RequestContext<rmcp::RoleServer>) -> Caller {
         .unwrap_or_else(|| Caller { name: "Agent".into() })
 }
 
+/// The project as the caller sees it: with their proposals applied.
+fn seen<'a>(session: &'a Session, caller: &Caller) -> &'a Project {
+    open_changeset(session, caller).and_then(|id| session.staged(id).ok()).unwrap_or(session.project())
+}
+
+/// The key of cue `i` of a parsed script.
+fn cue_key(script: crate::project::ScriptId, parsed: &crate::script::Script, i: usize) -> CueKey {
+    CueKey { script, text: parsed.cues[i].text.clone(), occurrence: crate::script::occurrence(&parsed.cues, i) }
+}
+
+fn kind_name(kind: CueKind) -> &'static str {
+    match kind {
+        CueKind::Performance => "performance",
+        CueKind::Text => "text",
+        CueKind::Card => "card",
+        CueKind::Illustration => "illustration",
+        CueKind::Screen => "screen",
+        CueKind::Pacing => "pacing",
+        CueKind::Asset => "asset",
+    }
+}
+
+/// A script's screen and asset cues: what to record, and their
+/// placeholders on the timeline.
+fn shot_list(project: &Project, doc: &crate::project::ScriptDoc) -> Vec<serde_json::Value> {
+    let parsed = crate::script::parse(&doc.source);
+    (0..parsed.cues.len())
+        .filter_map(|i| {
+            let cue = &parsed.cues[i];
+            let class = project.cue_class(&cue_key(doc.id, &parsed, i))?;
+            if !matches!(class.kind, CueKind::Screen | CueKind::Asset) {
+                return None;
+            }
+            let slots: Vec<_> = project
+                .markers
+                .iter()
+                .filter(|m| m.length.is_some() && m.cue == Some(CueRef { script: doc.id, number: cue.number }))
+                .map(|m| json!({
+                    "marker": m.id.0,
+                    "timeline": project.marker_times(m).first().map(|t| secs(*t)),
+                    "filled": project.filled(m),
+                }))
+                .collect();
+            Some(json!({
+                "cue": cue.number,
+                "text": cue.text,
+                "type": kind_name(class.kind),
+                "plan": class.plan,
+                "length": class.length,
+                "placeholders": slots,
+            }))
+        })
+        .collect()
+}
+
+/// The names of Montague's tools, as agents see them.
+pub fn tool_names() -> Vec<String> {
+    Tools::tool_router().list_all().into_iter().map(|t| t.name.to_string()).collect()
+}
+
 /// The caller's open changeset, if any.
 fn open_changeset(session: &Session, caller: &Caller) -> Option<u64> {
     session.changesets().iter().rev().find(|c| c.author == caller.name).map(|c| c.id)
+}
+
+/// A take's id for tools: its media and media-time start, as "m3@12.400".
+fn take_id(media: u64, start: f64) -> String {
+    format!("m{media}@{start:.3}")
+}
+
+/// The media and start of a take id made by [`take_id`].
+fn parse_take_id(id: &str) -> Option<(u64, f64)> {
+    let (media, start) = id.strip_prefix('m')?.split_once('@')?;
+    Some((media.parse().ok()?, start.parse().ok()?))
+}
+
+/// "1:05.2" for 65.2 seconds of media time.
+fn clock(secs: f64) -> String {
+    let tenths = (secs * 10.0).round() as u64;
+    format!("{}:{:02}.{}", tenths / 600, tenths / 10 % 60, tenths % 10)
+}
+
+/// A script as an agent reads it: what's spoken in each section, and where
+/// each cue and note sits among the spoken words.
+fn describe_script(doc: &crate::project::ScriptDoc, with_words: bool, project: &Project) -> serde_json::Value {
+    let script = crate::script::parse(&doc.source);
+    let spoken = |range: std::ops::Range<usize>| script.words[range].iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+    // The few words before a place, so it can be found in a transcript.
+    let lead_in = |after: Option<usize>| after.map(|i| spoken(i.saturating_sub(5)..i + 1));
+    json!({
+        "id": doc.id.0,
+        "name": doc.name,
+        "title": script.title.as_ref().map(|t| &t.text),
+        "preamble": script.preamble.as_ref().map(|t| &t.text),
+        "wordCount": script.words.len(),
+        "sections": script.sections.iter().enumerate().map(|(i, s)| json!({
+            "index": i,
+            "heading": s.heading.as_ref().map(|h| &h.text),
+            "words": [s.words.start, s.words.end],
+            "spoken": spoken(s.words.clone()),
+        })).collect::<Vec<_>>(),
+        "cues": script.cues.iter().enumerate().map(|(i, c)| {
+            let class = project.cue_class(&cue_key(doc.id, &script, i));
+            json!({
+                "number": c.number,
+                "text": c.text,
+                "section": c.section,
+                "afterWord": c.after_word,
+                "beforeWord": c.before_word,
+                "after": lead_in(c.after_word),
+                "type": class.map(|k| kind_name(k.kind)),
+                "plan": class.map(|k| &k.plan),
+                "hold": class.and_then(|k| k.hold),
+            })
+        }).collect::<Vec<_>>(),
+        "notes": script.notes.iter().map(|n| json!({
+            "text": n.text,
+            "section": n.section,
+            "afterWord": n.after_word,
+            "after": lead_in(n.after_word),
+        })).collect::<Vec<_>>(),
+        "warnings": script.warnings.iter().map(|w| &w.message).collect::<Vec<_>>(),
+        "spokenWords": with_words.then(|| script.words.iter().map(|w| &w.text).collect::<Vec<_>>()),
+    })
 }
 
 fn describe(project: &Project) -> serde_json::Value {
@@ -380,18 +941,53 @@ fn describe(project: &Project) -> serde_json::Value {
             "duration": secs(m.duration),
             "hasVideo": m.has_video,
             "hasAudio": m.has_audio,
+            "still": m.still,
+            "aspect": m.aspect,
+        })).collect::<Vec<_>>(),
+        "markers": project.markers.iter().map(|m| json!({
+            "id": m.id.0,
+            "label": m.label,
+            "cue": m.cue.map(|c| json!({ "script": c.script.0, "number": c.number })),
+            "media": m.media.0,
+            "at": secs(m.at),
+            "timeline": project.marker_times(m).into_iter().map(secs).collect::<Vec<_>>(),
+            "placeholder": m.length.map(|l| json!({ "length": secs(l), "filled": project.filled(m) })),
+        })).collect::<Vec<_>>(),
+        "cuts": crate::project::edit::cuts(project).iter().map(|c| json!({
+            "track": c.track.0,
+            "timeline": secs(c.at),
+            "media": c.media.0,
+            "from": secs(c.from),
+            "to": secs(c.to),
         })).collect::<Vec<_>>(),
         "tracks": project.tracks.iter().map(|t| json!({
             "id": t.id.0,
             "kind": match t.kind { TrackKind::Video => "video", TrackKind::Audio => "audio" },
             "name": t.name,
-            "clips": t.clips.iter().map(|c| json!({
+            "muted": t.muted,
+            "hidden": t.hidden,
+            "locked": t.locked,
+            "clips": t.clips.iter().enumerate().map(|(i, c)| json!({
                 "id": c.id.0,
-                "media": c.media.0,
+                "media": c.title.is_none().then_some(c.media.0),
+                "title": c.title,
                 "start": secs(c.start),
                 "end": secs(c.end()),
                 "sourceIn": secs(c.source_in),
-                "sourceOut": secs(c.source_in + c.duration),
+                "sourceOut": secs(c.source_out()),
+                "speed": c.speed.factor(),
+                "sound": c.sound,
+                "volume": c.level.gain,
+                "fadeIn": secs(c.level.fade_in),
+                "fadeOut": secs(c.level.fade_out),
+                "picture": (t.kind == TrackKind::Video && c.placement != Placement::default()).then_some(c.placement),
+                "colour": (t.kind == TrackKind::Video && !c.grade.is_neutral()).then_some(&c.grade),
+                "keyframes": (!c.keys.is_empty()).then(|| c.keys.iter().map(|(prop, keys)| json!({
+                    "property": prop,
+                    "keyframes": keys.iter().map(|k| json!({ "at": secs(k.at), "value": k.value, "ease": k.ease })).collect::<Vec<_>>(),
+                })).collect::<Vec<_>>()),
+                "transitionIn": t.entering(i).as_ref().map(transition),
+                "transitionOut": t.leaving(i).as_ref().map(transition),
             })).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
     })
@@ -436,7 +1032,65 @@ impl Tools {
     }
 }
 
+/// A script lined up with the transcripts of the project's media.
+struct Aligned {
+    doc: crate::project::ScriptDoc,
+    script: crate::script::Script,
+    sentences: Vec<std::ops::Range<usize>>,
+    /// Each sentence's takes.
+    takes: Vec<Vec<crate::align::Take>>,
+    /// What was heard in each transcribed media file.
+    heard: Vec<(u64, Vec<crate::index::transcript::Word>)>,
+    /// Media not transcribed yet, and why.
+    pending: Vec<serde_json::Value>,
+}
+
 impl Tools {
+    /// Lines up `script` (default the first) with the media in `only`
+    /// (default all with sound).
+    fn aligned(&self, script: Option<u64>, only: Option<&[u64]>) -> Result<Aligned, String> {
+        let mut doc = None;
+        let mut media: Vec<(u64, std::path::PathBuf)> = Vec::new();
+        self.desk.with_session(&mut |session| {
+            let project = session.project();
+            doc = match script {
+                Some(id) => project.scripts.iter().find(|d| d.id.0 == id),
+                None => project.scripts.first(),
+            }
+            .cloned();
+            media = project
+                .media
+                .values()
+                .filter(|m| m.has_audio && only.is_none_or(|ids| ids.contains(&m.id.0)))
+                .map(|m| (m.id.0, m.path.clone()))
+                .collect();
+            Changed::Nothing
+        });
+        let Some(doc) = doc else {
+            return Err(match script {
+                Some(id) => format!("no script {id}; list_scripts lists them"),
+                None => "this project has no scripts yet".into(),
+            });
+        };
+        if media.is_empty() {
+            return Err("there's no footage with sound to line the script up with; import some first".into());
+        }
+        let mut heard = Vec::new();
+        let mut pending = Vec::new();
+        for (id, path) in &media {
+            match self.transcript(path) {
+                Ok(t) => heard.push((*id, t.words().cloned().collect::<Vec<_>>())),
+                Err(why) => pending.push(json!({ "media": id, "why": why })),
+            }
+        }
+        let script = crate::script::parse(&doc.source);
+        let words: Vec<String> = script.words.iter().map(|w| w.text.clone()).collect();
+        let sentences = crate::align::sentences(&script.words);
+        let lists: Vec<(u64, &[crate::index::transcript::Word])> = heard.iter().map(|(id, w)| (*id, w.as_slice())).collect();
+        let takes = crate::align::align(&words, &sentences, &lists);
+        Ok(Aligned { doc, script, sentences, takes, heard, pending })
+    }
+
     fn media_path(&self, media: u64) -> Option<std::path::PathBuf> {
         let mut path = None;
         self.desk.with_session(&mut |session| {
@@ -474,7 +1128,7 @@ impl Tools {
 
 #[tool_router]
 impl Tools {
-    #[tool(description = "The timeline as it would be with your proposed changes applied: settings, media files (ids, names, durations) and tracks with their clips. Times are seconds; a clip shows its media from sourceIn to sourceOut, placed from start to end on the timeline. Also lists your open changeset.")]
+    #[tool(description = "The timeline as it would be with your proposed changes applied: settings, media files (ids, names, durations) and tracks with their clips. Times are seconds; a clip shows its media from sourceIn to sourceOut, placed from start to end on the timeline, at speed times normal (negative plays from sourceOut back to sourceIn). Also lists your open changeset.")]
     fn get_timeline(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>) -> Result<CallToolResult, ErrorData> {
         let caller = caller(&context);
         let mut result = None;
@@ -581,15 +1235,16 @@ impl Tools {
         };
         let times = p.times.clone();
         let made = tokio::task::spawn_blocking(move || -> Result<Vec<Vec<u8>>, String> {
-            let frames: Vec<Arc<crate::preview::VideoFrame>> = match source {
+            match source {
                 Ok(path) => times
                     .iter()
-                    .map(|&t| stills::media_frame(&path, t).map(Arc::new))
-                    .collect::<Result<_, _>>()
-                    .map_err(|e| e.to_string())?,
-                Err(project) => stills::timeline_frames(project, &times).map_err(|e| e.to_string())?,
-            };
-            frames.iter().map(|f| stills::jpeg(f, width).map_err(|e| e.to_string())).collect()
+                    .map(|&t| stills::media_frame(&path, t).and_then(|f| stills::jpeg(&f, width)).map_err(|e| e.to_string()))
+                    .collect(),
+                Err(project) => {
+                    let pictures = stills::timeline_pictures(project, &times).map_err(|e| e.to_string())?;
+                    stills::picture_jpegs(&pictures, width)
+                }
+            }
         })
         .await
         .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
@@ -651,6 +1306,281 @@ impl Tools {
             }
         }
         ok(json!({ "matches": matches }))
+    }
+
+    #[tool(description = "The project's scripts: ids, names and how long each is in spoken words.")]
+    fn list_scripts(&self) -> Result<CallToolResult, ErrorData> {
+        let mut scripts = Vec::new();
+        self.desk.with_session(&mut |session| {
+            scripts = session.project().scripts.iter().map(|d| json!({
+                "id": d.id.0,
+                "name": d.name,
+                "words": crate::script::parse(&d.source).words.len(),
+            })).collect();
+            Changed::Nothing
+        });
+        ok(json!({ "scripts": scripts }))
+    }
+
+    #[tool(description = "Read a script the user wrote for this video. Paragraphs are spoken lines; cues (`_{...}_` in the text) are instructions for the edit, anchored between spoken words (afterWord/beforeWord are word indices, `after` is the words just before); notes are questions for the author, never spoken. Sections follow `## Heading` or `---`. Reading only: scripts aren't changed through tools.")]
+    fn read_script(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<ReadScript>) -> Result<CallToolResult, ErrorData> {
+        let caller = caller(&context);
+        let mut result = None;
+        self.desk.with_session(&mut |session| {
+            let project = seen(session, &caller);
+            let scripts = &project.scripts;
+            let doc = match p.script {
+                Some(id) => scripts.iter().find(|d| d.id.0 == id),
+                None => scripts.first(),
+            };
+            result = Some(match doc {
+                Some(doc) => ok(describe_script(doc, p.words.unwrap_or(false), project)),
+                None if scripts.is_empty() => refuse("this project has no scripts yet"),
+                None => refuse(format!("no script {}; list_scripts lists them", p.script.unwrap_or_default())),
+            });
+            Changed::Nothing
+        });
+        result.expect("with_session runs its closure")
+    }
+
+    #[tool(description = "Line a script up with the footage: for each sentence of the script, every take of it in the transcripts (retakes included), in the order they were said. Each take has an id (use it to choose takes), its media and media-time start and end, coverage (share of the sentence's words said), quality 0 to 1, and flags such as words left out, restarts, added words and long pauses. `best` is the suggested take: the highest quality, the later one when two are close, since later takes are usually the keeper. Check the flagged ones with get_frames or get_transcript before trusting them. Reading only.")]
+    fn align_script(&self, Parameters(p): Parameters<AlignScript>) -> Result<CallToolResult, ErrorData> {
+        let Aligned { doc, script, sentences, takes, pending, .. } = match self.aligned(p.script, p.media.as_deref()) {
+            Ok(a) => a,
+            Err(why) => return refuse(why),
+        };
+        let round = |x: f64| (x * 1000.0).round() / 1000.0;
+        let out: Vec<_> = sentences
+            .iter()
+            .zip(&takes)
+            .enumerate()
+            .map(|(i, (range, takes))| {
+                let text = script.words[range.clone()].iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+                let cues: Vec<usize> =
+                    script.cues.iter().filter(|c| c.after_word.is_some_and(|w| range.contains(&w))).map(|c| c.number).collect();
+                let best = crate::align::best(takes).map(|t| take_id(t.media, t.start));
+                json!({
+                    "index": i,
+                    "text": text,
+                    "words": [range.start, range.end],
+                    "section": script.words[range.start].section,
+                    "cuesAfter": cues,
+                    "takes": takes.iter().map(|t| json!({
+                        "take": take_id(t.media, t.start),
+                        "media": t.media,
+                        "start": round(t.start),
+                        "end": round(t.end),
+                        "coverage": round(t.coverage),
+                        "quality": (t.quality * 100.0).round() / 100.0,
+                        "flags": t.flags,
+                    })).collect::<Vec<_>>(),
+                    "best": best,
+                })
+            })
+            .collect();
+        let unsaid: Vec<usize> = takes.iter().enumerate().filter(|(_, t)| t.is_empty()).map(|(i, _)| i).collect();
+        ok(json!({ "script": doc.id.0, "sentences": out, "unsaid": unsaid, "notTranscribed": pending }))
+    }
+
+    #[tool(description = "Say what script cues are, for the cue sheet and the edit: performance (already in the footage), text, card, illustration, screen (a recording the user supplies), pacing (a beat; give `hold`, the seconds of silence to keep, which assemble honours) or asset (a photo or clip the user supplies), with a short plan the user sees. Classify cues before assembling. One proposal in your changeset; read_script shows them as you've set them.")]
+    fn set_cues(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<SetCues>) -> Result<CallToolResult, ErrorData> {
+        if p.cues.is_empty() {
+            return refuse("give at least one cue");
+        }
+        let caller = caller(&context);
+        let mut found = Err(String::new());
+        self.desk.with_session(&mut |session| {
+            let project = seen(session, &caller);
+            found = match p.script {
+                Some(id) => project.scripts.iter().find(|d| d.id.0 == id),
+                None => project.scripts.first(),
+            }
+            .cloned()
+            .ok_or_else(|| match p.script {
+                Some(id) => format!("no script {id}; list_scripts lists them"),
+                None => "this project has no scripts yet".into(),
+            });
+            Changed::Nothing
+        });
+        let doc = match found {
+            Ok(doc) => doc,
+            Err(why) => return refuse(why),
+        };
+        let parsed = crate::script::parse(&doc.source);
+        let mut entries = Vec::new();
+        for c in &p.cues {
+            let Some(i) = parsed.cues.iter().position(|q| q.number == c.number) else {
+                return refuse(format!("the script has no cue {}; it has {}", c.number, parsed.cues.len()));
+            };
+            let kind = match c.kind {
+                CueType::Performance => CueKind::Performance,
+                CueType::Text => CueKind::Text,
+                CueType::Card => CueKind::Card,
+                CueType::Illustration => CueKind::Illustration,
+                CueType::Screen => CueKind::Screen,
+                CueType::Pacing => CueKind::Pacing,
+                CueType::Asset => CueKind::Asset,
+            };
+            let hold = match (kind, c.hold) {
+                (_, Some(h)) if !(h.is_finite() && (0.0..=10.0).contains(&h)) => {
+                    return refuse(format!("cue {}: hold is seconds of silence, from 0 to 10", c.number));
+                }
+                (CueKind::Pacing, h) => h,
+                (_, Some(_)) => return refuse(format!("cue {}: only pacing cues hold", c.number)),
+                (_, None) => None,
+            };
+            let shot = matches!(kind, CueKind::Screen | CueKind::Asset);
+            let length = match (shot, c.length) {
+                (_, Some(l)) if !(l.is_finite() && l > 0.0 && l <= 600.0) => {
+                    return refuse(format!("cue {}: length is the shot's seconds, more than 0 and at most 600", c.number));
+                }
+                (true, l) => Some(l.unwrap_or(4.0)),
+                (false, Some(_)) => return refuse(format!("cue {}: only screen and asset cues have a length", c.number)),
+                (false, None) => None,
+            };
+            entries.push(CueEntry {
+                key: cue_key(doc.id, &parsed, i),
+                class: CueClass { kind, plan: c.plan.trim().to_string(), hold, length },
+            });
+        }
+        let n = entries.len();
+        let label = if n == 1 { format!("Cue {}: {}", p.cues[0].number, kind_name(entries[0].class.kind)) } else { format!("Classify {n} cues") };
+        self.propose(&caller, label, Intent::SetCues { cues: entries })
+    }
+
+    #[tool(description = "The shots the user must supply for a script: its screen and asset cues, as you've classified them, with how long each runs and its placeholders on the timeline (marker id, timeline start, filled or not). Use it to tell the user what to record, and to fill placeholders with fill_shot when files arrive. Reading only.")]
+    fn get_shot_list(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<ShotList>) -> Result<CallToolResult, ErrorData> {
+        let caller = caller(&context);
+        let mut result = None;
+        self.desk.with_session(&mut |session| {
+            let project = seen(session, &caller);
+            let doc = match p.script {
+                Some(id) => project.scripts.iter().find(|d| d.id.0 == id),
+                None => project.scripts.first(),
+            };
+            result = Some(match doc {
+                Some(doc) => ok(json!({ "script": doc.id.0, "shots": shot_list(project, doc) })),
+                None if project.scripts.is_empty() => refuse("this project has no scripts yet"),
+                None => refuse(format!("no script {}; list_scripts lists them", p.script.unwrap_or_default())),
+            });
+            Changed::Nothing
+        });
+        result.expect("with_session runs its closure")
+    }
+
+    #[tool(description = "Propose filling a placeholder (from get_shot_list) with a file the user supplied: its picture from `from` seconds, for the placeholder's length, on the video track above the footage, so the talking footage's sound plays on underneath. Look at the file with get_frames first to pick where the shot starts. Goes into your changeset for the user to review.")]
+    fn fill_shot(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<FillShot>) -> Result<CallToolResult, ErrorData> {
+        let from = p.from.unwrap_or(0.0);
+        if !(from.is_finite() && from >= 0.0) {
+            return refuse("from is seconds into the file, 0 or more");
+        }
+        let label = p.label.unwrap_or_else(|| "Fill a placeholder".into());
+        self.propose(
+            &caller(&context),
+            label,
+            Intent::Fill { marker: crate::project::MarkerId(p.marker), media: MediaId(p.media), from },
+        )
+    }
+
+    #[tool(description = "Propose a first cut from chosen takes: each sentence's take, trimmed to its words with silences longer than `pause` closed up, put one after another at the end of the timeline in script order (picture on V1, sound alone on A1). A take that carries straight on from the one before joins it without a cut. Each sentence is its own proposal, labelled with your reason, so the user can leave lines out. Takes come from align_script; check doubtful ones with get_frames first. Goes into your changeset for the user to review.")]
+    fn assemble(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<Assemble>) -> Result<CallToolResult, ErrorData> {
+        if p.picks.is_empty() {
+            return refuse("pick at least one take");
+        }
+        let pause = p.pause.unwrap_or(0.4);
+        if !(pause.is_finite() && (0.0..=5.0).contains(&pause)) {
+            return refuse("pause is seconds of silence to keep, from 0 to 5");
+        }
+        let mut picks = p.picks;
+        picks.sort_by_key(|k| k.sentence);
+        if let Some(w) = picks.windows(2).find(|w| w[0].sentence == w[1].sentence) {
+            return refuse(format!("sentence {} is picked twice; choose one take for it", w[0].sentence));
+        }
+        let only: Vec<u64> = picks.iter().filter_map(|k| parse_take_id(&k.take).map(|(m, _)| m)).collect();
+        let a = match self.aligned(p.script, Some(&only)) {
+            Ok(a) => a,
+            Err(why) => return refuse(why),
+        };
+        let caller = caller(&context);
+        let mut classes = Vec::new();
+        self.desk.with_session(&mut |session| {
+            classes = seen(session, &caller).cues.clone();
+            Changed::Nothing
+        });
+        // Work everything out before proposing anything, so a bad pick
+        // leaves the changeset as it was.
+        let mut placed = Vec::new();
+        for pick in &picks {
+            let Some(takes) = a.takes.get(pick.sentence) else {
+                return refuse(format!("there's no sentence {}; align_script numbers them from 0", pick.sentence));
+            };
+            let Some(take) = takes.iter().find(|t| take_id(t.media, t.start) == pick.take) else {
+                return refuse(format!(
+                    "{} isn't a take of sentence {}; its takes are {}",
+                    pick.take,
+                    pick.sentence,
+                    if takes.is_empty() { "none".into() } else { takes.iter().map(|t| take_id(t.media, t.start)).collect::<Vec<_>>().join(", ") }
+                ));
+            };
+            let heard = a.heard.iter().find(|(id, _)| *id == take.media).map(|(_, w)| w.as_slice()).unwrap_or_default();
+            let range = &a.sentences[pick.sentence];
+            // Pacing cues in this line keep their silence.
+            let holds: Vec<(f64, f64)> = a
+                .script
+                .cues
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| {
+                    let hold = classes.iter().find(|e| e.key == cue_key(a.doc.id, &a.script, i))?.class.hold?;
+                    Some((crate::align::cue_time(take, range, c.after_word, c.before_word)?, hold))
+                })
+                .collect();
+            let ranges = crate::align::keep(take, heard, pause, &holds);
+            let text: Vec<&str> = a.script.words[range.clone()].iter().map(|w| w.text.as_str()).collect();
+            let mut line = text.iter().take(8).copied().collect::<Vec<_>>().join(" ");
+            if text.len() > 8 {
+                line.push('…');
+            }
+            let mut label = format!("“{line}” from {}", clock(take.start));
+            if let Some(why) = pick.reason.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+                label.push_str(" · ");
+                label.push_str(why);
+            }
+            let marks = a
+                .script
+                .cues
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| {
+                    let at = crate::align::cue_time(take, range, c.after_word, c.before_word)?;
+                    let length = classes.iter().find(|e| e.key == cue_key(a.doc.id, &a.script, i)).and_then(|e| e.class.length);
+                    Some(Mark { at, label: c.text.clone(), cue: Some(CueRef { script: a.doc.id, number: c.number }), length })
+                })
+                .collect();
+            placed.push((label, Intent::Place { media: MediaId(take.media), ranges, marks }));
+        }
+        let mut results = Vec::new();
+        for (label, intent) in placed {
+            let result = self.propose(&caller, label, intent)?;
+            if result.is_error == Some(true) {
+                return Ok(result);
+            }
+            results.push(result);
+        }
+        let title = format!("First cut of {}", a.doc.name);
+        self.desk.with_session(&mut |session| {
+            if let Some(id) = open_changeset(session, &caller) {
+                let _ = session.rename_changeset(id, &title);
+            }
+            Changed::Changesets
+        });
+        let skipped: Vec<usize> = (0..a.sentences.len()).filter(|i| !picks.iter().any(|k| k.sentence == *i)).collect();
+        ok(json!({
+            "proposed": results.len(),
+            "title": title,
+            "skipped": skipped,
+            "note": "Proposed, one proposal per sentence. Call get_timeline to see the cut as it would be.",
+        }))
     }
 
     #[tool(description = "What is said in a media file: sentences (and optionally each word) with their times in the media's own seconds. Transcribed in the background; if it isn't ready yet this says so.")]
@@ -723,6 +1653,11 @@ impl Tools {
         self.propose(&caller(&context), label, Intent::CutSource { media: MediaId(p.media), ranges })
     }
 
+    #[tool(description = "Propose bringing back something that was cut, whole or in part. get_timeline lists what was cut under `cuts`; to find what was said there, read the transcript for those times. Every track makes room, so they stay in sync.")]
+    fn restore_cut(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<RestoreCut>) -> Result<CallToolResult, ErrorData> {
+        self.propose_edit(&context, p.label, "Restore a cut", Edit::Restore { media: MediaId(p.media), from: p.from, to: p.to, at: p.at })
+    }
+
     #[tool(description = "Propose splitting clips at a timeline time (seconds), or every clip under it when no clips are given.")]
     fn split_clips(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<Split>) -> Result<CallToolResult, ErrorData> {
         let clips = p.clips.unwrap_or_default().into_iter().map(ClipId).collect();
@@ -751,6 +1686,122 @@ impl Tools {
         self.propose_edit(&context, p.label, "Move", Edit::Move { clips, by: p.by, track: p.track.map(TrackId) })
     }
 
+    #[tool(description = "Propose changing how loud clips are: their volume in decibels, and fades at their ends, such as music brought down under speech or faded out at the end.")]
+    fn set_volume(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<SetVolume>) -> Result<CallToolResult, ErrorData> {
+        let clips = p.clips.into_iter().map(ClipId).collect();
+        self.propose_edit(&context, p.label, "Change volume", Edit::SetLevel { clips, gain: p.volume, fade_in: p.fade_in, fade_out: p.fade_out, at: None })
+    }
+
+    #[tool(description = "Propose changing where and how clips' pictures are drawn: position, size, turn, opacity and crop. For picture in picture, punch-ins, split screens and see-through overlays. Clips on tracks listed first in get_timeline are drawn over those on later ones. Check the result with get_frames.")]
+    fn set_picture(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<SetPicture>) -> Result<CallToolResult, ErrorData> {
+        let clips = p.clips.into_iter().map(ClipId).collect();
+        let crop = CropChange { left: p.crop.left, top: p.crop.top, right: p.crop.right, bottom: p.crop.bottom };
+        let change = PlacementChange { x: p.x, y: p.y, scale: p.scale, rotation: p.rotation, opacity: p.opacity, crop };
+        self.propose_edit(&context, p.label, "Change the picture", Edit::Place { clips, change, reset: p.reset, at: None })
+    }
+
+    #[tool(description = "Propose making something about clips change as they play, with keyframes: a slow push in (scale 1 to 1.15), a pan, a title that slides in, a picture that fades, music that dips under speech. It holds its first value before the first keyframe and its last after the last. set_picture, set_colour and set_volume take a property's keyframes off when they set it. Check it with get_frames at a few times.")]
+    fn animate(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<Animate>) -> Result<CallToolResult, ErrorData> {
+        let clips = p.clips.into_iter().map(ClipId).collect();
+        let key = |k: KeyframeParam| NewKey { at: k.at, value: k.value, ease: k.ease };
+        let changes = p.animations.into_iter().map(|a| Animation { prop: a.property, keys: a.keyframes.into_iter().map(key).collect() }).collect();
+        self.propose_edit(&context, p.label, "Animate", Edit::Animate { clips, changes })
+    }
+
+    #[tool(description = "Propose changing clips' colours: exposure, contrast, bright and dark parts, warmth, tint and saturation. For shots that are too dark, too blue, or don't match the ones beside them. Look at them with get_frames before and after.")]
+    fn set_colour(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<SetColour>) -> Result<CallToolResult, ErrorData> {
+        let clips = p.clips.into_iter().map(ClipId).collect();
+        let or = |v: Option<f64>| v.or(p.reset.then_some(0.0));
+        let change = GradeChange {
+            exposure: or(p.exposure),
+            contrast: or(p.contrast),
+            highlights: or(p.highlights),
+            shadows: or(p.shadows),
+            temperature: or(p.temperature),
+            tint: or(p.tint),
+            saturation: or(p.saturation),
+            lut: None,
+        };
+        self.propose_edit(&context, p.label, "Change the colour", Edit::Grade { clips, change, reset: false, at: None })
+    }
+
+    #[tool(description = "Propose laying a video or still image from the project over what is on the timeline at a time, on a track above it, moving nothing. It fills the frame at first: get_timeline shows the new clip, and set_picture makes it smaller or moves it. A video's sound plays too; set_volume turns it down.")]
+    fn place_on_top(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<PlaceOnTop>) -> Result<CallToolResult, ErrorData> {
+        let edit = Edit::Overlay { media: MediaId(p.media), at: p.at, from: p.from, length: p.length };
+        self.propose_edit(&context, p.label, "Add on top", edit)
+    }
+
+    #[tool(description = "Propose adding words on screen at a time, on a track above what is there: a title, a card that covers the picture, a lower third naming someone, or a caption. get_timeline then shows it as a clip with a title and no media: set_title changes it, set_picture moves, turns or fades it, and trim_clip changes how long it shows. Check it with get_frames.")]
+    fn add_title(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<AddTitle>) -> Result<CallToolResult, ErrorData> {
+        let style = match p.style {
+            StyleParam::Title => TitleStyle::Title,
+            StyleParam::Card => TitleStyle::Card,
+            StyleParam::LowerThird => TitleStyle::LowerThird,
+            StyleParam::Caption => TitleStyle::Caption,
+        };
+        // Never the style's stand-in words.
+        let title = match p.look.change(Some(p.text), Some(p.detail.unwrap_or_default())) {
+            Ok(title) => Box::new(title),
+            Err(why) => return refuse(why),
+        };
+        let change = PlacementChange { x: p.x, y: p.y, ..Default::default() };
+        self.propose_edit(&context, p.label, "Add a title", Edit::AddTitle { at: p.at, length: p.length, style, title, change })
+    }
+
+    #[tool(description = "Propose changing what titles say or how they look. What isn't given stays as it is.")]
+    fn set_title(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<SetTitle>) -> Result<CallToolResult, ErrorData> {
+        let clips = p.clips.into_iter().map(ClipId).collect();
+        match p.look.change(p.text, p.detail) {
+            Ok(change) => self.propose_edit(&context, p.label, "Change a title", Edit::SetTitle { clips, change: Box::new(change) }),
+            Err(why) => refuse(why),
+        }
+    }
+
+    #[tool(description = "Propose how clips come on at their start or go off at their end: a dissolve, a dip through a colour, a wipe, a push, or a plain cut. Between two clips that meet it runs either side of the cut, showing and playing a little of what was cut off each. Their sound fades along with it, on audio tracks too, which crossfades music. A clip with nothing beside it fades in from, or out to, what is below. Straight cuts suit most edits: keep transitions for changes of subject or time.")]
+    fn set_transition(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<SetTransition>) -> Result<CallToolResult, ErrorData> {
+        let kind = match p.kind {
+            TransitionParam::Cut => None,
+            TransitionParam::Dissolve => Some(TransitionKind::Dissolve),
+            TransitionParam::Dip => Some(TransitionKind::Dip),
+            TransitionParam::Wipe => Some(TransitionKind::Wipe),
+            TransitionParam::Push => Some(TransitionKind::Push),
+        };
+        let direction = match p.direction {
+            DirectionParam::Left => Direction::Left,
+            DirectionParam::Right => Direction::Right,
+            DirectionParam::Up => Direction::Up,
+            DirectionParam::Down => Direction::Down,
+        };
+        let color = match p.color.map(|c| c.parse()).transpose() {
+            Ok(color) => color,
+            Err(why) => return refuse(why),
+        };
+        let edge = match p.edge {
+            EdgeParam::Start => Edge::Start,
+            EdgeParam::End => Edge::End,
+        };
+        let clips = p.clips.into_iter().map(ClipId).collect();
+        let transition = kind.map(|kind| NewTransition { kind, length: p.length, direction, color });
+        self.propose_edit(&context, p.label, "Change a transition", Edit::SetTransition { clips, edge, transition })
+    }
+
+    #[tool(description = "Propose playing clips faster, slower or backwards, voices at their own pitch. The same part of the media plays, so the clips get shorter or longer, and what follows moves along on every track. Name a clip's detached sound with it, so both change together. A speed of 0 in get_timeline is a freeze frame, which has none to change.")]
+    fn set_speed(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<SetSpeed>) -> Result<CallToolResult, ErrorData> {
+        let clips = p.clips.into_iter().map(ClipId).collect();
+        self.propose_edit(&context, p.label, "Change speed", Edit::SetSpeed { clips, speed: p.speed, reverse: p.reverse, ripple: !p.keep_the_rest })
+    }
+
+    #[tool(description = "Propose holding one frame of a video on screen for a while, silently, before it plays on. Everything after moves along; music playing across it goes on.")]
+    fn freeze_frame(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<FreezeFrame>) -> Result<CallToolResult, ErrorData> {
+        self.propose_edit(&context, p.label, "Freeze frame", Edit::Freeze { at: p.at, length: p.length, clip: p.clip.map(ClipId) })
+    }
+
+    #[tool(description = "Propose renaming a track, muting its sound or hiding its picture. Only the user locks and unlocks tracks; what is on a locked track can't be changed.")]
+    fn set_track(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<SetTrack>) -> Result<CallToolResult, ErrorData> {
+        let edit = Edit::SetTrack { track: TrackId(p.track), name: p.name, muted: p.muted, hidden: p.hidden, locked: None };
+        self.propose_edit(&context, p.label, "Change a track", edit)
+    }
+
     #[tool(description = "Give your open changeset a title the user will see, e.g. \"Cut the silences\".")]
     fn name_changeset(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<NameChangeset>) -> Result<CallToolResult, ErrorData> {
         let caller = caller(&context);
@@ -772,6 +1823,13 @@ impl ServerHandler for Tools {
                 "Montague is a video editor. Read the timeline with get_timeline, what is said with get_transcript and search_transcript, quiet parts with find_silences, \
                  shots with find_shots, and look at the picture with get_frames. Write down what you see with describe_media, and \
                  check search_descriptions before looking again. \
+                 For a cut from the user's script: read_script, say what each cue is with set_cues, then align_script to find every take of each sentence, \
+                 choose one per sentence (check doubtful ones with get_frames), and assemble them. \
+                 Screen and asset cues leave placeholders: get_shot_list says what the user must supply, and fill_shot places the files they bring. \
+                 Lay pictures over others with place_on_top, and place, size and crop them with set_picture. \
+                 Fix or match shots' colours with set_colour. \
+                 Put words on screen with add_title, such as for a script's text and card cues. \
+                 Soften a change of subject with set_transition. \
                  Changes you ask for are proposals: they go into your changeset, which the user reviews and applies in \
                  Montague. Prefer cut_media_ranges for removing material, since media time stays right as the timeline changes.",
             )

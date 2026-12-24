@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { baseName, Media } from "./project";
+import { Icon } from "./Icon";
 
 /// A media file's transcript, as `transcript://status` reports it.
 type TranscriptStatus =
@@ -19,12 +20,13 @@ type SpeechModels = { models: SpeechModel[]; current: string | null; downloading
 
 const megabytes = (bytes: number) => `${Math.round(bytes / 1_000_000)} MB`;
 
-/// The header's transcription status, and the dialog for speech models.
-export function Speech({ media, onError }: { media: Media[]; onError: (e: unknown) => void }) {
+export type Speech = ReturnType<typeof useSpeech>;
+
+/// Transcripts of this project's media, and the speech models that make them.
+export function useSpeech(media: Media[], onError: (e: unknown) => void) {
   const [statuses, setStatuses] = useState<Record<string, TranscriptStatus>>({});
   const [models, setModels] = useState<SpeechModels | null>(null);
   const [download, setDownload] = useState<{ name: string; fraction: number } | null>(null);
-  const [open, setOpen] = useState(false);
 
   useEffect(() => {
     const events = [
@@ -80,82 +82,91 @@ export function Speech({ media, onError }: { media: Media[]; onError: (e: unknow
         onError(e);
       });
   };
+  const use = (name: string) => invoke<SpeechModels>("speech_model_use", { name }).then(setModels).catch(onError);
+  const cancel = () => invoke("speech_model_cancel").catch(onError);
 
-  const label = work.pending
-    ? `Transcribing ${work.pending}${work.fraction > 0 ? ` · ${Math.floor(work.fraction * 100)}%` : ""}`
-    : "Speech";
+  return { statuses, models, download, work, startDownload, use, cancel };
+}
+
+/// The header's word on transcription: shown only while it's working or
+/// when it needs you, and opening Settings › Speech.
+export function SpeechStatus({ speech, onOpen }: { speech: Speech; onOpen: () => void }) {
+  const { work } = speech;
   const warn = (work.needsModel && work.files.length > 0) || work.failed.length > 0;
+  if (!work.pending && !warn) return null;
+  return (
+    <button
+      onClick={onOpen}
+      className={warn ? "ghost warn" : "ghost"}
+      title={
+        work.needsModel
+          ? "Download a speech model to transcribe this project's sound"
+          : warn
+            ? "Some files couldn't be transcribed"
+            : "Transcribing what is said, for searching and for the agent"
+      }
+    >
+      <Icon name="speech" />
+      {work.pending
+        ? `Transcribing ${work.pending}${work.fraction > 0 ? ` · ${Math.floor(work.fraction * 100)}%` : ""}`
+        : work.needsModel
+          ? "Needs a speech model"
+          : "Transcripts failed"}
+    </button>
+  );
+}
 
+/// Settings › Speech: the models, and where this project's transcripts are.
+export function SpeechSettings({ speech }: { speech: Speech }) {
+  const { models, download, work, statuses, startDownload, use, cancel } = speech;
   return (
     <>
-      <button
-        onClick={() => setOpen(true)}
-        className={warn ? "warn" : undefined}
-        title={
-          work.needsModel
-            ? "Download a speech model to transcribe this project's sound"
-            : "Transcripts of what is said, for searching and for the agent"
-        }
-      >
-        {label}
-        {warn ? " ⚠" : ""}
-      </button>
-      {open && (
-        <div className="dialog-backdrop" onClick={() => setOpen(false)}>
-          <div className="dialog" onClick={(e) => e.stopPropagation()} role="dialog" aria-label="Speech">
-            <h2>Speech</h2>
-            <p className="meta">
-              Montague transcribes what is said in your media on this computer, so you and the agent can find and cut by
-              words. Pick a model to download; bigger ones are more accurate and slower.
-            </p>
-            <ul className="model-list">
-              {models?.models.map((m) => {
-                const current = models.current === m.name;
-                const downloading = download?.name === m.name;
-                return (
-                  <li key={m.name} className={current ? "current" : undefined}>
-                    <div>
-                      <strong>{m.label}</strong> <span className="meta">· {megabytes(m.bytes)}</span>
-                      <div className="meta">{m.note}</div>
-                    </div>
-                    {downloading ? (
-                      <span className="exporting">
-                        <progress max={1} value={download.fraction} />
-                        <button onClick={() => invoke("speech_model_cancel").catch(onError)}>Cancel</button>
-                      </span>
-                    ) : current ? (
-                      <span className="meta">In use</span>
-                    ) : m.installed ? (
-                      <button onClick={() => invoke<SpeechModels>("speech_model_use", { name: m.name }).then(setModels).catch(onError)}>
-                        Use
-                      </button>
-                    ) : (
-                      <button onClick={() => startDownload(m)} disabled={download !== null}>
-                        Download
-                      </button>
-                    )}
-                  </li>
-                );
-              })}
-            </ul>
-            {work.files.length > 0 && (
-              <>
-                <h3>This project</h3>
-                <ul className="transcript-list">
-                  {work.files.map((m) => (
-                    <li key={m.id}>
-                      <span>{baseName(m.path)}</span>
-                      <span className="meta">{describe(statuses[m.path])}</span>
-                    </li>
-                  ))}
-                </ul>
-              </>
-            )}
-            <div className="changeset-actions">
-              <button onClick={() => setOpen(false)}>Done</button>
-            </div>
-          </div>
-        </div>
+      <h2>Speech</h2>
+      <p className="dim">
+        Montague transcribes what is said in your media on this computer, so you and the agent can find and cut by words.
+        Bigger models are more accurate and slower.
+      </p>
+      <h3>Model</h3>
+      <ul className="model-list">
+        {models?.models.map((m) => {
+          const current = models.current === m.name;
+          const downloading = download?.name === m.name;
+          return (
+            <li key={m.name} className={current ? "current" : undefined}>
+              <div>
+                <strong>{m.label}</strong> <span className="faint">· {megabytes(m.bytes)}</span>
+                <div className="help">{m.note}</div>
+              </div>
+              {downloading ? (
+                <span className="exporting">
+                  <progress max={1} value={download.fraction} />
+                  <button onClick={cancel}>Cancel</button>
+                </span>
+              ) : current ? (
+                <span className="faint">In use</span>
+              ) : m.installed ? (
+                <button onClick={() => use(m.name)}>Use</button>
+              ) : (
+                <button onClick={() => startDownload(m)} disabled={download !== null}>
+                  Download
+                </button>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+      {work.files.length > 0 && (
+        <>
+          <h3>This project</h3>
+          <ul className="transcript-list">
+            {work.files.map((m) => (
+              <li key={m.id}>
+                <span>{baseName(m.path)}</span>
+                <span className="faint">{describe(statuses[m.path])}</span>
+              </li>
+            ))}
+          </ul>
+        </>
       )}
     </>
   );

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use ffmpeg_next as ffmpeg;
 use montague_lib::preview::decode::{self, Media};
-use montague_lib::preview::timeline_video::{MediaPaths, TimelineVideo};
+use montague_lib::preview::timeline_video::{MediaPaths, Shown, TimelineVideo};
 use montague_lib::project::{Clip, ClipId, Op, Project, Time, TrackKind, edit};
 use montague_lib::proxy::{self, Proxies, ProxyError, Status};
 
@@ -174,15 +174,27 @@ fn the_timeline_shows_the_proxy_with_the_original_timing() {
         source_in: Time::from_secs_f64(1.0),
         duration: Time::from_secs_f64(0.5),
         sound: false,
+        level: Default::default(),
+        placement: Default::default(),
+        grade: Default::default(),
+        title: None,
+        enter: None,
+        exit: None,
+        speed: Default::default(),
+        keys: Default::default(),
     };
     p.apply(Op::AddClip { track, clip }).unwrap();
     let project = Arc::new(p);
 
+    let at = |shown: &Shown| {
+        let frame = shown.picture.top().unwrap();
+        (frame.planes[0].width, frame.pts)
+    };
     let frames = |video: &mut TimelineVideo| -> Vec<(u32, f64)> {
         let first = video.seek(0.0, &|| false).unwrap().unwrap();
-        let mut out = vec![(first.frame.planes[0].width, first.frame.pts)];
+        let mut out = vec![at(&first)];
         while let Some(shown) = video.next(None).unwrap() {
-            out.push((shown.frame.planes[0].width, shown.frame.pts));
+            out.push(at(&shown));
         }
         out
     };
@@ -201,7 +213,7 @@ fn the_timeline_shows_the_proxy_with_the_original_timing() {
 
     // Turning proxies off reopens the original.
     let mut back = TimelineVideo::reusing(project, Some(with_proxy), None);
-    assert_eq!(back.seek(0.25, &|| false).unwrap().unwrap().frame.planes[0].width, 1280);
+    assert_eq!(at(&back.seek(0.25, &|| false).unwrap().unwrap()).0, 1280);
 }
 
 /// How the preview would show `path`'s first frame: its colour matrix (0 is
@@ -242,4 +254,33 @@ fn a_proxy_shows_the_colours_and_shape_of_the_original() {
     assert!((shown(&wide).1 - 16.0 / 9.0).abs() < 0.01);
     assert!((aspect - 16.0 / 9.0).abs() < 0.01, "{aspect}");
     assert_eq!(matrix, 0);
+}
+
+#[test]
+fn the_timeline_gets_small_pictures_of_the_right_frames() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let pictures = montague_lib::clip_art::Pictures::default();
+    let size = |jpeg: &[u8], name: &str| {
+        let file = dir().join(name);
+        std::fs::write(&file, jpeg).unwrap();
+        let (_, info) = Media::open(&file).unwrap();
+        (info.width, info.height)
+    };
+    let small = generate("pictures.mp4", "320x180", "25", "2");
+    let first = pictures.at(&small, 0.0).unwrap();
+    assert_eq!(size(&first, "picture.jpg"), (206, 116));
+    // Within one frame it's the same picture, and later another; past the
+    // end, the last one.
+    let later = pictures.at(&small, 1.0).unwrap();
+    assert_eq!(later, pictures.at(&small, 1.02).unwrap());
+    assert_ne!(later, first);
+    assert_eq!(pictures.at(&small, 1.97).unwrap(), pictures.at(&small, 9.0).unwrap());
+    // Back again, after other files took its place.
+    for i in 0..4 {
+        pictures.at(&generate(&format!("other{i}.mp4"), "320x180", "25", "1"), 0.5).unwrap();
+    }
+    assert_eq!(pictures.at(&small, 0.0).unwrap(), first);
+    assert!(pictures.at(Path::new("/nowhere.mp4"), 0.0).is_err());
 }

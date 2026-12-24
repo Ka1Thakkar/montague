@@ -1,33 +1,135 @@
 // The project as the backend sends it (see src-tauri/src/project). Times are
 // integer flicks; the UI converts to seconds only for display and input.
 
+import type { Ease, Keys, Prop } from "./keys";
+
 export const FLICKS_PER_SECOND = 705_600_000;
 
 export type Rate = { num: number; den: number };
-export type Settings = { width: number; height: number; rate: Rate; sampleRate: number };
+export type Settings = { width: number; height: number; rate: Rate; sampleRate: number; chosen: boolean };
 export type Media = {
   id: number;
   path: string;
   duration: number;
   hasVideo: boolean;
   hasAudio: boolean;
+  /// A picture that doesn't move; clips of it can be any length.
+  still: boolean;
+  /// Width over height as displayed, when known.
+  aspect: number | null;
 };
 export type Clip = {
   id: number;
+  /// 0 for a title, which has no media.
   media: number;
   start: number;
   sourceIn: number;
   duration: number;
+  /// Thousandths of normal speed: negative is backwards and 0 a freeze
+  /// frame. Left out at normal speed.
+  speed?: number;
   sound: boolean;
+  level: Level;
+  placement: Placement;
+  /// Left out when it is as shot.
+  grade?: Grade;
+  title?: Title;
+  /// How it comes on, from the clip before it when they meet, and goes off.
+  enter?: Transition;
+  exit?: Transition;
+  /// What of it changes as it plays.
+  keys?: Keys;
 };
+/// See transition.rs. `length` is in flicks.
+export type Transition = { kind: "dissolve" | "dip" | "wipe" | "push"; length: number; direction: "left" | "right" | "up" | "down"; color: string };
+export type Align = "left" | "center" | "right";
+/// What a title says and how it looks (see title.rs). Sizes are parts of the
+/// frame, and colours `#rrggbb` or `#rrggbbaa`.
+export type Title = {
+  text: string;
+  detail: string;
+  font: string;
+  size: number;
+  weight: number;
+  italic: boolean;
+  color: string;
+  align: Align;
+  lineHeight: number;
+  width: number;
+  background: string;
+  fill: boolean;
+  outline: string;
+  outlineWidth: number;
+  shadow: number;
+};
+export type TitleChange = Partial<Title>;
+/// What a new title starts as.
+export type TitleStyle = "title" | "card" | "lowerThird" | "caption";
+/// Where a clip's picture is drawn: its middle's distance from the frame's in
+/// frame widths and heights, its size where 1 fits the frame, degrees
+/// clockwise, how solid it is, and the parts cut off each side.
+export type Placement = { x: number; y: number; scale: number; rotation: number; opacity: number; crop: Crop };
+export type Crop = { left: number; top: number; right: number; bottom: number };
+/// Sides and values left out stay as they are.
+export type PlacementChange = Partial<Omit<Placement, "crop">> & { crop?: Partial<Crop> };
+/// How a clip's colours are changed: stops of exposure, the rest from -1 to 1,
+/// and a `.cube` file, `amount` of which (0 to 1) comes first. See grade.rs.
+export type Grade = {
+  exposure: number;
+  contrast: number;
+  highlights: number;
+  shadows: number;
+  temperature: number;
+  tint: number;
+  saturation: number;
+  lut?: { path: string; amount: number };
+};
+export const AS_SHOT: Grade = { exposure: 0, contrast: 0, highlights: 0, shadows: 0, temperature: 0, tint: 0, saturation: 0 };
+/// What is left out stays as it is, and a null LUT is taken off.
+export type GradeChange = Partial<Omit<Grade, "lut">> & { lut?: Grade["lut"] | null };
+/// How loud a clip is: decibels (-60 is silent), and fades in flicks.
+export type Level = { gain: number; fadeIn: number; fadeOut: number };
 export type TrackKind = "video" | "audio";
-export type Track = { id: number; kind: TrackKind; name: string; clips: Clip[] };
+export type Track = { id: number; kind: TrackKind; name: string; muted: boolean; hidden: boolean; locked: boolean; clips: Clip[] };
+/// A clip on the clipboard, and the track it came from.
+export type Copied = { track: number; kind: TrackKind; clip: Clip };
+/// A script, as the Markdown it was written in.
+export type ScriptDoc = { id: number; name: string; source: string };
+/// A moment in a media file, such as where a script's cue falls. In the
+/// media's own time, so it shows wherever a clip plays that moment.
+export type Marker = {
+  id: number;
+  media: number;
+  at: number;
+  label: string;
+  cue: { script: number; number: number } | null;
+  /// For a placeholder: how long the shot runs, flicks of timeline time.
+  length: number | null;
+};
+/// How fast a script is spoken in its takes (see `align::Pace`).
+export type Pace = { wpm: number; words: number; seconds: number; sentences: number };
+export type CueKind = "performance" | "text" | "card" | "illustration" | "screen" | "pacing" | "asset";
+/// What an agent decided a script's cue is, found by the cue's text and
+/// which of the cues with that text it is.
+export type CueEntry = {
+  script: number;
+  text: string;
+  occurrence: number;
+  kind: CueKind;
+  plan: string;
+  hold: number | null;
+  /// For a screen or asset cue: the shot's seconds.
+  length: number | null;
+};
 export type Project = {
   version: number;
   settings: Settings;
   // JSON object keys are strings.
   media: Record<string, Media>;
   tracks: Track[];
+  scripts: ScriptDoc[];
+  markers: Marker[];
+  cues: CueEntry[];
 };
 export type Snapshot = {
   /// Counts snapshots sent; a lower number is an older state.
@@ -41,12 +143,21 @@ export type Snapshot = {
   redo: string | null;
   /// Changes agents have proposed, waiting for the user.
   changesets: Changeset[];
+  /// What cuts took out, to bring back.
+  cuts: Cut[];
 };
+
+/// Media a cut took out (see `Cut` in edit.rs): at `at` on the timeline,
+/// `from`–`to` of the media's own time, all in flicks.
+export type Cut = { track: number; at: number; media: number; from: number; to: number; speed: number };
 
 /// What a proposal does (see `Intent` in changeset.rs).
 export type Intent =
   | { kind: "cutSource"; media: number; ranges: [number, number][] }
-  | { kind: "edit"; edit: Edit };
+  | { kind: "edit"; edit: Edit }
+  | { kind: "place"; media: number; ranges: [number, number][] }
+  | { kind: "setCues"; cues: CueEntry[] }
+  | { kind: "fill"; marker: number; media: number; from: number };
 export type Proposal = {
   id: number;
   label: string;
@@ -63,9 +174,61 @@ export type Edit =
   | { kind: "delete"; clips: number[]; ripple: boolean }
   | { kind: "detachSound"; clips: number[] }
   | { kind: "trim"; clip: number; edge: "start" | "end"; to: number }
-  | { kind: "move"; clips: number[]; by: number; track: number | null };
+  | { kind: "move"; clips: number[]; by: number; track: number | null }
+  /// `from` and `to` are seconds of the media's own time.
+  | { kind: "restore"; media: number; from: number; to: number; at: number | null }
+  /// Decibels, and fades in seconds; what is left out stays as it is. With
+  /// `at`, here and below, what has keyframes gets one there; with none, it
+  /// stops having any.
+  | { kind: "setLevel"; clips: number[]; gain?: number; fadeIn?: number; fadeOut?: number; at?: number }
+  /// What is left out of `change` stays as it is, or with `reset` goes back
+  /// to filling the frame.
+  | { kind: "place"; clips: number[]; change: PlacementChange; reset: boolean; at?: number }
+  /// With `reset`, what is left out goes back to as shot.
+  | { kind: "grade"; clips: number[]; change: GradeChange; reset: boolean; at?: number }
+  /// Adds keyframes at `at`, or with `on` false takes them away; left out,
+  /// whichever changes something.
+  | { kind: "key"; clips: number[]; props: Prop[]; at: number; on?: boolean }
+  | { kind: "moveKeys"; clip: number; from: number; to: number }
+  | { kind: "ease"; clips: number[]; at: number; ease: Ease }
+  | { kind: "addTitle"; at: number; style: TitleStyle }
+  /// What is left out of `change` stays as it is.
+  | { kind: "setTitle"; clips: number[]; change: TitleChange }
+  /// Null is a plain cut. `length` is in seconds.
+  | { kind: "setTransition"; clips: number[]; edge: "start" | "end"; transition: Partial<Omit<Transition, "kind">> & Pick<Transition, "kind"> | null }
+  /// The whole file, after the last clip or at `at`. See session.rs.
+  | { kind: "placeMedia"; media: number; at?: number; track?: number; insert?: boolean }
+  | { kind: "removeMedia"; media: number[] }
+  | { kind: "setFormat"; width: number; height: number; rate: Rate }
+  /// Times normal speed; what is left out stays as it is.
+  | { kind: "setSpeed"; clips: number[]; speed?: number; reverse?: boolean; ripple: boolean }
+  | { kind: "freeze"; at: number; clip: number | null }
+  | { kind: "paste"; clips: Copied[]; at: number; insert: boolean }
+  | { kind: "addTrack"; track: TrackKind }
+  | { kind: "removeTrack"; track: number }
+  | { kind: "setTrack"; track: number; name?: string; muted?: boolean; hidden?: boolean; locked?: boolean };
 
 export const secs = (flicks: number) => flicks / FLICKS_PER_SECOND;
+/// "1:05" for 65 seconds.
+export const clock = (seconds: number) => {
+  const s = Math.round(seconds);
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+};
+/// Times normal speed, negative backwards, and 0 for a freeze frame.
+export const speedOf = (clip: Clip) => (clip.speed ?? 1000) / 1000;
+/// Where the media a clip plays ends, in the media. Mirrors speed.rs.
+export const sourceOut = (clip: Clip) => clip.sourceIn + Math.floor((clip.duration * Math.abs(clip.speed ?? 1000)) / 1000);
+/// When a clip shows media time `m`, on the timeline.
+export function shownAt(clip: Clip, m: number) {
+  const speed = speedOf(clip);
+  if (speed === 0) return clip.start;
+  return clip.start + (speed < 0 ? sourceOut(clip) - m : m - clip.sourceIn) / Math.abs(speed);
+}
+/// "2×", "−1×" or "Freeze"; nothing at normal speed.
+export function speedName(clip: Clip) {
+  const speed = speedOf(clip);
+  return speed === 1 ? null : speed === 0 ? "Freeze" : `${speed < 0 ? "−" : ""}${Number(Math.abs(speed).toFixed(2))}×`;
+}
 export const fps = (rate: Rate) => rate.num / rate.den;
 
 export function duration(project: Project) {
@@ -79,6 +242,88 @@ export function duration(project: Project) {
 
 export const baseName = (path: string) => path.split(/[\\/]/).pop() ?? path;
 
+/// What a clip is called: its file, or a title's first line. Mirrors
+/// `Title::name`.
+export function clipName(project: Project, clip: Clip) {
+  if (clip.title) {
+    const lines = `${clip.title.text}\n${clip.title.detail}`.split("\n");
+    return lines.map((l) => l.trim()).find(Boolean) ?? "Title";
+  }
+  const media = project.media[String(clip.media)];
+  return media ? baseName(media.path) : "missing";
+}
+
 /// "Talk" for ".../Talk.montague".
 export const projectName = (path: string | null) =>
   path ? baseName(path).replace(/\.montague$/, "") : "Untitled";
+
+// A parsed script (see src-tauri/src/script.rs). `from`/`to` are UTF-16
+// offsets into the source, which is how the editor counts.
+export type Span = { start: number; end: number; from: number; to: number };
+export type ScriptText = { text: string; span: Span };
+export type ScriptWord = { text: string; span: Span; section: number; emphasis: boolean };
+export type Cue = {
+  number: number;
+  text: string;
+  span: Span;
+  section: number;
+  afterWord: number | null;
+  beforeWord: number | null;
+};
+export type Note = { text: string; span: Span; section: number; afterWord: number | null };
+export type Section = { heading: ScriptText | null; span: Span; words: { start: number; end: number } };
+export type Parsed = {
+  title: ScriptText | null;
+  preamble: ScriptText | null;
+  sections: Section[];
+  words: ScriptWord[];
+  cues: Cue[];
+  notes: Note[];
+  warnings: { message: string; span: Span }[];
+};
+
+/// Where on the timeline (flicks) a marker shows: wherever a clip playing
+/// its media's sound shows that moment, or its picture when none plays the
+/// sound. Mirrors `Project::marker_times`.
+export function markerTimes(project: Project, marker: Marker): number[] {
+  const clips = project.tracks.flatMap((t) => t.clips).filter((c) => c.media === marker.media);
+  const heard = clips.some((c) => c.sound);
+  const times = clips
+    .filter((c) => (c.sound || !heard) && marker.at >= c.sourceIn && marker.at < sourceOut(c))
+    .map((c) => Math.floor(shownAt(c, marker.at)));
+  return [...new Set(times)].sort((a, b) => a - b);
+}
+
+/// Whether another file's picture covers placeholder `marker` wherever it
+/// shows. Titles over it don't count. Mirrors `Project::filled`.
+export function filled(project: Project, marker: Marker): boolean {
+  if (marker.length == null) return false;
+  const times = markerTimes(project, marker);
+  const length = marker.length;
+  return (
+    times.length > 0 &&
+    times.every((start) => {
+      const end = start + length;
+      const spans = project.tracks
+        .filter((t) => t.kind === "video")
+        .flatMap((t) => t.clips)
+        .filter((c) => !c.title && c.media !== marker.media && c.start + c.duration > start && c.start < end)
+        .map((c) => [c.start, c.start + c.duration] as const)
+        .sort((a, b) => a[0] - b[0]);
+      let covered = start;
+      for (const [s, e] of spans) {
+        if (s > covered) break;
+        covered = Math.max(covered, e);
+      }
+      return covered >= end;
+    })
+  );
+}
+
+export function formatTime(t: number, fps: number) {
+  const total = Math.max(0, t);
+  const m = Math.floor(total / 60);
+  const s = Math.floor(total % 60);
+  const f = Math.floor((total % 1) * fps + 1e-6);
+  return `${m}:${String(s).padStart(2, "0")}:${String(f).padStart(2, "0")}`;
+}

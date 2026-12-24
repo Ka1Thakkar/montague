@@ -8,10 +8,10 @@ use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
 use montague_lib::preview::audio::AudioSource;
-use montague_lib::preview::decode;
+use montague_lib::preview::{Picture, Trying, decode};
 use montague_lib::preview::timeline_audio::TimelineAudio;
 use montague_lib::preview::timeline_video::TimelineVideo;
-use montague_lib::project::{Clip, ClipId, MediaId, Op, Project, Rate, Settings, Time, TrackId, TrackKind, edit};
+use montague_lib::project::{Clip, ClipId, Ease, Key, Keys, MediaId, Op, Placement, Project, Rate, Settings, Speed, Time, TrackId, TrackKind, Transition, TransitionKind, edit};
 
 const FRAME: f64 = 1.0 / 30.0;
 /// Where the tone starts in the generated clip's audio.
@@ -90,6 +90,14 @@ impl Fixture {
             source_in: secs(source_in),
             duration: secs(duration),
             sound,
+            level: Default::default(),
+            placement: Default::default(),
+            grade: Default::default(),
+            title: None,
+            enter: None,
+            exit: None,
+            speed: Default::default(),
+            keys: Default::default(),
         };
         self.project.apply(Op::AddClip { track: self.tracks[track], clip }).unwrap();
         id
@@ -105,15 +113,12 @@ fn expected_source(project: &Project, index: i64) -> Option<f64> {
     Some(((source + 1e-6) / FRAME).floor() * FRAME)
 }
 
-fn is_black(frame: &montague_lib::preview::VideoFrame) -> bool {
-    frame.planes[0].width == 16 && frame.planes[0].data.iter().all(|&y| y == 16)
-}
-
-fn check_frame(project: &Project, index: i64, frame: &montague_lib::preview::VideoFrame, how: &str) {
+fn check_frame(project: &Project, index: i64, picture: &Picture, how: &str) {
     match expected_source(project, index) {
-        None => assert!(is_black(frame), "{how}: frame {index} should be black"),
+        None => assert!(picture.layers.is_empty(), "{how}: frame {index} should be black"),
         Some(want) => {
-            assert!(!is_black(frame), "{how}: frame {index} is black, want media {want:.4}");
+            assert_eq!(picture.layers.len(), 1, "{how}: frame {index}, want only media {want:.4}");
+            let frame = picture.top().unwrap();
             assert!((frame.pts - want).abs() < FRAME / 4.0, "{how}: frame {index} shows {:.4}, want {want:.4}", frame.pts);
         }
     }
@@ -140,12 +145,12 @@ fn playback_shows_the_right_frame_across_cuts_gaps_and_tracks() {
     let project = Arc::new(f.project);
     let mut video = TimelineVideo::new(project.clone());
     let first = video.seek(0.0, &|| false).unwrap().unwrap();
-    check_frame(&project, 0, &first.frame, "seek");
+    check_frame(&project, 0, &first.picture, "seek");
     let mut index = 0;
     while let Some(shown) = video.next(None).unwrap() {
         index += 1;
         assert!((shown.time - index as f64 * FRAME).abs() < 1e-9, "timeline time of frame {index}");
-        check_frame(&project, index, &shown.frame, "playback");
+        check_frame(&project, index, &shown.picture, "playback");
     }
     assert_eq!(index, 74, "2.5 s at 30 fps is frames 0–74");
 }
@@ -164,7 +169,7 @@ fn cuts_are_prepared_ahead_and_show_the_right_frame() {
     let mut prepared = Vec::new();
     while let Some(shown) = video.next(None).unwrap() {
         index += 1;
-        check_frame(&project, index, &shown.frame, "playback with preparation");
+        check_frame(&project, index, &shown.picture, "playback with preparation");
         if shown.prepared {
             prepared.push(index);
         }
@@ -190,10 +195,10 @@ fn seeking_anywhere_shows_the_right_frame() {
     for index in [0, 12, 13, 17, 18, 40, 29, 30, 44, 45, 50, 59, 60, 74, 3, 70, 31] {
         let t = index as f64 * FRAME + FRAME / 3.0;
         let shown = video.seek(t, &|| false).unwrap().unwrap();
-        check_frame(&project, index, &shown.frame, &format!("seek to {t:.4}"));
+        check_frame(&project, index, &shown.picture, &format!("seek to {t:.4}"));
         // Playing on from a seek continues correctly.
         if let Some(next) = video.next(None).unwrap() {
-            check_frame(&project, index + 1, &next.frame, "after seek");
+            check_frame(&project, index + 1, &next.picture, "after seek");
         }
     }
 }
@@ -210,7 +215,7 @@ fn dropping_frames_catches_up_with_the_clock() {
     video.seek(0.0, &|| false).unwrap();
     let shown = video.next(Some(1.2)).unwrap().unwrap();
     assert!((shown.time - 36.0 * FRAME).abs() < 1e-9, "jumped to {}", shown.time);
-    check_frame(&project, 36, &shown.frame, "after drop");
+    check_frame(&project, 36, &shown.picture, "after drop");
 }
 
 /// The whole mix, read from `from` seconds, as mono-ish peaks per 10 ms.
@@ -308,7 +313,7 @@ fn seeking_reaches_a_final_partial_frame() {
     let mut video = TimelineVideo::new(project.clone());
     let shown = video.seek(5.0, &|| false).unwrap().unwrap();
     assert!((shown.time - 1.0).abs() < 1e-9, "seek past the end shows {:.4}", shown.time);
-    check_frame(&project, 30, &shown.frame, "last frame");
+    check_frame(&project, 30, &shown.picture, "last frame");
     assert!(video.next(None).unwrap().is_none(), "nothing after the last frame");
 }
 
@@ -334,4 +339,375 @@ fn splitting_a_clip_leaves_the_sound_sample_identical() {
     assert_eq!(a.len(), b.len());
     let first_diff = a.iter().zip(&b).position(|(x, y)| x != y);
     assert_eq!(first_diff, None, "mix differs at sample {:?}", first_diff.map(|i| i / 2));
+}
+
+#[test]
+fn volume_fades_and_switched_off_tracks_are_heard_and_seen() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let mut f = fixture(&make_clip(), &[TrackKind::Video, TrackKind::Video]);
+    // Two seconds of tone, on the lower track under silence without sound.
+    let id = f.clip(1, 0.0, 2.0, 2.0, true);
+    f.clip(0, 0.0, 0.0, 1.0, false);
+    let mix = |p: &Project| read_all(&mut TimelineAudio::new(Arc::new(p.clone()), RATE, 2));
+    let full = peak(&mix(&f.project), 0.9, 1.1);
+    let mut clip = f.project.clip(id).unwrap().1.clone();
+    clip.level = montague_lib::project::Level { gain: -20.0, fade_in: secs(1.0), fade_out: secs(0.5) };
+    f.project.apply(Op::SetClip { track: f.tracks[1], clip: clip.clone() }).unwrap();
+    let faded = mix(&f.project);
+    let at = |t: f64| peak(&faded, t - 0.01, t + 0.01) / full;
+    assert!((at(1.2) - 0.1).abs() < 0.01, "20 dB down is a tenth: {}", at(1.2));
+    assert!((at(0.5) - 0.05).abs() < 0.01, "half way in: {}", at(0.5));
+    assert!((at(1.75) - 0.05).abs() < 0.01, "half way out: {}", at(1.75));
+    assert!(peak(&faded, 0.0, 0.005) / full < 0.002);
+    clip.level.gain = montague_lib::project::Level::SILENT;
+    f.project.apply(Op::SetClip { track: f.tracks[1], clip: clip.clone() }).unwrap();
+    assert_eq!(peak(&mix(&f.project), 0.0, 2.0), 0.0);
+    clip.level = Default::default();
+    f.project.apply(Op::SetClip { track: f.tracks[1], clip }).unwrap();
+
+    let switch = |p: &mut Project, id, muted, hidden| {
+        p.apply(Op::SetTrack { id, name: "T".into(), muted, hidden, locked: false }).unwrap();
+    };
+    // Hiding the top track shows the one below, and leaves the sound.
+    switch(&mut f.project, f.tracks[0], false, true);
+    let mut video = TimelineVideo::new(Arc::new(f.project.clone()));
+    let below = video.seek(0.5, &|| false).unwrap().unwrap();
+    assert!((below.picture.top().unwrap().pts - 2.5).abs() < FRAME, "the lower clip's frame, not {}", below.picture.top().unwrap().pts);
+    assert!(peak(&mix(&f.project), 0.9, 1.1) > 0.3);
+    // Muting leaves the picture.
+    switch(&mut f.project, f.tracks[1], true, false);
+    assert_eq!(peak(&mix(&f.project), 0.0, 2.0), 0.0);
+    let mut video = TimelineVideo::new(Arc::new(f.project));
+    assert!(video.seek(0.5, &|| false).unwrap().unwrap().picture.top().is_some());
+}
+
+/// The media times of a picture's layers, bottom to top.
+fn layer_times(shown: &montague_lib::preview::timeline_video::Shown) -> Vec<f64> {
+    shown.picture.layers.iter().map(|l| l.frame.pts).collect()
+}
+
+#[test]
+fn layers_of_one_file_play_side_by_side() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let mut f = fixture(&make_clip(), &[TrackKind::Video, TrackKind::Video]);
+    f.clip(1, 0.0, 0.0, 2.0, true);
+    let small = f.clip(0, 0.5, 3.0, 0.5, true);
+    f.clip(0, 1.5, 2.0, 0.2, true); // fills the frame
+    let mut clip = f.project.clip(small).unwrap().1.clone();
+    clip.placement = Placement { x: 0.3, y: 0.3, scale: 0.3, ..Default::default() };
+    f.project.apply(Op::SetClip { track: f.tracks[0], clip }).unwrap();
+    let want = |i: i64| -> Vec<f64> {
+        let at = i as f64 * FRAME;
+        match i {
+            15..30 => vec![at, at - 0.5 + 3.0],
+            45..51 => vec![at - 1.5 + 2.0],
+            _ => vec![at],
+        }
+    };
+    let check = |i: i64, shown: &montague_lib::preview::timeline_video::Shown, how: &str| {
+        let (got, want) = (layer_times(shown), want(i));
+        let same = got.len() == want.len() && got.iter().zip(&want).all(|(a, b)| (a - b).abs() < FRAME / 4.0);
+        assert!(same, "{how}: frame {i} shows {got:?}, want {want:?}");
+    };
+    let project = Arc::new(f.project);
+    let mut video = TimelineVideo::new(project.clone());
+    check(0, &video.seek(0.0, &|| false).unwrap().unwrap(), "seek");
+    let mut index = 0;
+    while let Some(shown) = video.next(None).unwrap() {
+        index += 1;
+        check(index, &shown, "playback");
+    }
+    assert_eq!(index, 59);
+    for index in [20, 46, 5, 29, 30, 16, 55] {
+        let shown = video.seek(index as f64 * FRAME + 0.001, &|| false).unwrap().unwrap();
+        check(index, &shown, "seek");
+        check(index + 1, &video.next(None).unwrap().unwrap(), "after a seek");
+    }
+    // Trying a placement shows what is below, without a new project.
+    let top = project.tracks[0].clips[1].id;
+    video.try_on(Some((top, Trying::Placement(Placement { opacity: 0.5, ..Default::default() }))));
+    assert_eq!(layer_times(&video.seek(1.55, &|| false).unwrap().unwrap()).len(), 2);
+    video.try_on(Some((top, Trying::Placement(Placement { opacity: 0.0, ..Default::default() }))));
+    assert_eq!(layer_times(&video.seek(1.55, &|| false).unwrap().unwrap()).len(), 1);
+}
+
+impl Fixture {
+    /// Has a clip come on with a transition `length` seconds long.
+    fn enter(&mut self, id: ClipId, kind: TransitionKind, length: f64) {
+        let (track, clip) = self.project.clip(id).unwrap();
+        let enter = Some(Transition { kind, length: secs(length), direction: Default::default(), color: montague_lib::project::Color::BLACK });
+        let op = Op::SetClip { track: track.id, clip: Clip { enter, ..clip.clone() } };
+        self.project.apply(op).unwrap();
+    }
+}
+
+#[test]
+fn a_dissolve_plays_on_into_what_was_cut_off_and_holds_where_there_is_nothing() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let mut f = fixture(&make_clip(), &[TrackKind::Video]);
+    f.clip(0, 0.0, 0.0, 1.0, true); // Then 0.2 s more of it.
+    let second = f.clip(0, 1.0, 3.0, 1.0, true); // To the end of the file.
+    let third = f.clip(0, 2.0, 0.0, 1.0, true); // From its start.
+    f.enter(second, TransitionKind::Dissolve, 0.4);
+    f.enter(third, TransitionKind::Dissolve, 0.4);
+    let project = Arc::new(f.project);
+    let check = |t: f64, shown: &montague_lib::preview::timeline_video::Shown, how: &str| {
+        let times = layer_times(shown);
+        // The old picture below, and the new one fading in over it.
+        let want = match t {
+            t if (0.8..1.2).contains(&t) => vec![t, t + 2.0],
+            t if (1.8..2.2).contains(&t) => vec![(t + 2.0).min(4.0 - FRAME), (t - 2.0).max(0.0)],
+            t if t < 1.0 => vec![t],
+            t if t < 2.0 => vec![t + 2.0],
+            t => vec![t - 2.0],
+        };
+        assert_eq!(times.len(), want.len(), "{how} {t:.3}: {times:?}");
+        for (got, want) in times.iter().zip(&want) {
+            assert!((got - want).abs() < FRAME * 0.6, "{how} {t:.3}: {times:?}, want {want:.3}");
+        }
+        let top = &shown.picture.layers[times.len() - 1];
+        if times.len() == 2 {
+            let on = (t + FRAME / 2.0 - if t < 1.5 { 0.8 } else { 1.8 }) / 0.4;
+            assert!((top.placement.opacity - on).abs() < 1e-3, "{how} {t:.3}: {}", top.placement.opacity);
+            assert_eq!(shown.picture.layers[0].placement.opacity, 1.0);
+        }
+    };
+    let mut video = TimelineVideo::new(project.clone());
+    let mut shown = video.seek(0.0, &|| false).unwrap();
+    let mut index = 0;
+    while let Some(s) = shown {
+        check(f64::from(index) * FRAME + 1e-9, &s, "playing");
+        index += 1;
+        shown = video.next(None).unwrap();
+    }
+    assert_eq!(index, 90);
+    for index in [70, 24, 35, 54, 65, 30, 29, 60] {
+        check(f64::from(index) * FRAME + 1e-9, &video.seek(f64::from(index) * FRAME, &|| false).unwrap().unwrap(), "seeking");
+    }
+}
+
+#[test]
+fn transitions_mix_the_sound() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let path = make_clip();
+    let mix = |kind: Option<TransitionKind>, second: f64| {
+        let mut f = fixture(&path, &[TrackKind::Audio]);
+        f.clip(0, 0.0, 2.2, 1.0, true);
+        let next = f.clip(0, 1.0, second, 0.8, true);
+        if let Some(kind) = kind {
+            f.enter(next, kind, 0.4);
+        }
+        read_all(&mut TimelineAudio::new(Arc::new(f.project), RATE, 2))
+    };
+    // From the tone to silence: heard a little past the cut, going down.
+    let cut = mix(None, 0.5);
+    assert!(peak(&cut, 1.02, 1.8) < 0.05);
+    let crossed = mix(Some(TransitionKind::Dissolve), 0.5);
+    assert_eq!(crossed.len(), cut.len());
+    let loud = peak(&cut, 0.5, 0.78);
+    assert!(loud > 0.3, "the tone is there: {loud}");
+    assert!((peak(&crossed, 0.5, 0.78) - loud).abs() < 0.02, "as loud as before until then");
+    let half = peak(&crossed, 0.99, 1.01);
+    assert!((half - loud * std::f32::consts::FRAC_1_SQRT_2).abs() < 0.04, "half way: {half}");
+    assert!(peak(&crossed, 1.15, 1.19) < 0.35 && peak(&crossed, 1.15, 1.19) > 0.05);
+    assert!(peak(&crossed, 1.21, 1.8) < 0.05);
+    // A dip is silent at the cut and doesn't reach past it.
+    let dipped = mix(Some(TransitionKind::Dip), 0.5);
+    assert!(peak(&dipped, 0.995, 1.8) < 0.06);
+    assert!((peak(&dipped, 0.895, 0.905) - loud / 2.0).abs() < 0.04, "half way down");
+    // Where the recording carries on through the cut, nothing changes.
+    let (plain, crossed) = (mix(None, 3.2), mix(Some(TransitionKind::Dissolve), 3.2));
+    let most = plain.iter().zip(&crossed).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(most < 0.02, "differs by up to {most}");
+}
+
+impl Fixture {
+    /// Has a clip play its media at another speed, over the same time.
+    fn speed(&mut self, id: ClipId, speed: Speed, source_in: f64) {
+        let (track, clip) = self.project.clip(id).unwrap();
+        let op = Op::SetClip { track: track.id, clip: Clip { speed, source_in: secs(source_in), ..clip.clone() } };
+        self.project.apply(op).unwrap();
+    }
+}
+
+#[test]
+fn clips_play_faster_slower_backwards_and_held() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let mut f = fixture(&make_clip(), &[TrackKind::Video]);
+    for (i, (speed, source_in)) in [(2000, 1.0), (500, 0.5), (-1000, 2.0), (-2000, 0.0), (0, 3.0), (1000, 3.0)].into_iter().enumerate() {
+        let id = f.clip(0, i as f64, 0.0, 1.0, false);
+        f.speed(id, Speed(speed), source_in);
+    }
+    let project = Arc::new(f.project);
+    // The media frame for timeline frame `i`.
+    let want = |i: i64| {
+        let into = i % 30;
+        match i / 30 {
+            0 => 30 + into * 2,
+            1 => 15 + into / 2,
+            2 => 89 - into,
+            3 => 58 - into * 2,
+            4 => 90,
+            _ => 90 + into,
+        }
+    };
+    let check = |i: i64, shown: &montague_lib::preview::timeline_video::Shown, how: &str| {
+        let got = (shown.picture.top().unwrap().pts / FRAME).round() as i64;
+        assert_eq!(got, want(i), "{how} frame {i}");
+    };
+    let mut video = TimelineVideo::new(project.clone());
+    let mut shown = video.seek(0.0, &|| false).unwrap();
+    let mut index = 0;
+    while let Some(s) = shown {
+        check(index, &s, "playing");
+        index += 1;
+        shown = video.next(None).unwrap();
+    }
+    assert_eq!(index, 180);
+    for i in [100, 10, 75, 119, 45, 130, 60, 89, 90, 29] {
+        check(i, &video.seek(i as f64 * FRAME, &|| false).unwrap().unwrap(), "seeking");
+    }
+}
+
+#[test]
+fn sound_follows_the_speed_at_its_own_pitch() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let path = make_clip();
+    // The tone starts 2 s in. How it sounds from `source_in`, for 1 s.
+    let mix = |speed: i32, source_in: f64, split: bool| {
+        let mut f = fixture(&path, &[TrackKind::Audio]);
+        let id = f.clip(0, 0.0, 0.0, 1.0, true);
+        f.speed(id, Speed(speed), source_in);
+        if split {
+            let ops = edit::split(&f.project, id, secs(0.7)).unwrap();
+            f.project.apply_all(ops).unwrap();
+        }
+        read_all(&mut TimelineAudio::new(Arc::new(f.project), RATE, 2))
+    };
+    let pitch = |samples: &[f32], a: f64, b: f64| {
+        let at = |t: f64| (t * f64::from(RATE)) as usize * 2;
+        let left: Vec<f32> = samples[at(a)..at(b)].iter().step_by(2).copied().collect();
+        left.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count() as f64 / (b - a)
+    };
+    for (speed, source_in, starts) in [(2000, 1.0, 0.5), (500, 1.75, 0.5)] {
+        let sound = mix(speed, source_in, false);
+        assert_eq!(sound.len(), RATE as usize * 2);
+        assert!(peak(&sound, 0.0, starts - 0.05) < 0.05 && peak(&sound, starts + 0.05, 0.95) > 0.3, "{speed}: from {starts} s");
+        assert!((pitch(&sound, 0.6, 0.95) - 440.0).abs() < 12.0, "{speed}: {} Hz", pitch(&sound, 0.6, 0.95));
+        assert_eq!(sound, mix(speed, source_in, true), "{speed}: a split isn't heard");
+    }
+    // Backwards the tone comes first and stops.
+    for (speed, source_in, stops) in [(-1000, 1.5, 0.5), (-2000, 1.0, 0.5)] {
+        let sound = mix(speed, source_in, false);
+        assert!(peak(&sound, 0.02, stops - 0.05) > 0.3 && peak(&sound, stops + 0.05, 1.0) < 0.05, "{speed}: until {stops} s");
+        assert!((pitch(&sound, 0.05, 0.45) - 440.0).abs() < 12.0, "{speed}: {} Hz", pitch(&sound, 0.05, 0.45));
+        assert_eq!(sound, mix(speed, source_in, true), "{speed}: a split isn't heard");
+    }
+}
+
+#[test]
+fn a_reversed_clip_is_silent_once_back_at_the_start() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    // The tone file reversed down to its very start, dissolving into silence.
+    let mut f = fixture(&make_clip(), &[TrackKind::Audio]);
+    let a = f.clip(0, 0.0, 0.0, 2.5, true);
+    f.speed(a, Speed(-1000), 0.0);
+    let b = f.clip(0, 2.5, 0.5, 1.0, true);
+    let (track, clip) = f.project.clip(b).unwrap();
+    let enter = Some(Transition { kind: TransitionKind::Dissolve, length: secs(1.0), direction: Default::default(), color: montague_lib::project::Color { r: 0, g: 0, b: 0, a: 255 } });
+    let op = Op::SetClip { track: track.id, clip: Clip { enter, ..clip.clone() } };
+    f.project.apply(op).unwrap();
+    let mut sound = TimelineAudio::new(Arc::new(f.project), RATE, 2);
+    let whole = read_all(&mut sound);
+    // Starting past its end sounds the same as playing up to there.
+    sound.seek(2.7).unwrap();
+    let rest = read_all(&mut sound);
+    let tail = &whole[whole.len() - rest.len()..];
+    assert!(rest.iter().zip(tail).all(|(a, b)| (a - b).abs() < 1e-3));
+}
+
+/// Keyframes `at` seconds into the clip, going evenly from one to the next.
+fn keys(prop: &str, values: &[(f64, f64)]) -> Keys {
+    let list: Vec<Key> = values.iter().map(|&(at, value)| Key { at: secs(at), value, ease: Ease::Linear }).collect();
+    serde_json::from_value(serde_json::json!({ prop: list })).unwrap()
+}
+
+#[test]
+fn a_picture_with_keyframes_moves_as_it_plays() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let mut f = fixture(&make_clip(), &[TrackKind::Video, TrackKind::Video]);
+    f.clip(1, 0.0, 0.0, 2.0, false);
+    let top = f.clip(0, 0.0, 1.0, 2.0, false);
+    let clip = f.project.clip(top).unwrap().1.clone();
+    let clip = Clip { keys: keys("opacity", &[(0.5, 0.0), (1.5, 1.0)]), ..clip };
+    f.project.apply(Op::SetClip { track: f.tracks[0], clip }).unwrap();
+    let mut video = TimelineVideo::new(Arc::new(f.project));
+    let mut shown = video.seek(0.0, &|| false).unwrap().unwrap();
+    for index in 0..60 {
+        let t = index as f64 * FRAME;
+        let layers = &shown.picture.layers;
+        let want = (t - 0.5).clamp(0.0, 1.0);
+        // Unseen it isn't drawn, and solid it hides the one below.
+        let count = if want < 1e-9 || want > 1.0 - 1e-9 { 1 } else { 2 };
+        assert_eq!(layers.len(), count, "frame {index}");
+        if count == 2 {
+            assert!((layers[1].placement.opacity - want).abs() < 1e-6, "frame {index}: {}", layers[1].placement.opacity);
+        }
+        match video.next(None).unwrap() {
+            Some(next) => shown = next,
+            None => assert_eq!(index, 59),
+        }
+    }
+}
+
+#[test]
+fn a_volume_with_keyframes_changes_without_steps() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let mut f = fixture(&make_clip(), &[TrackKind::Audio]);
+    let plain = f.clip(0, 0.0, ONSET, 1.5, true);
+    let as_is = read_all(&mut TimelineAudio::new(Arc::new(f.project.clone()), RATE, 1));
+    let clip = f.project.clip(plain).unwrap().1.clone();
+    let clip = Clip { keys: keys("gain", &[(0.5, 0.0), (1.0, -20.0)]), ..clip };
+    f.project.apply(Op::SetClip { track: f.tracks[0], clip }).unwrap();
+    let project = Arc::new(f.project);
+    let changed = read_all(&mut TimelineAudio::new(project.clone(), RATE, 1));
+    assert_eq!(changed.len(), as_is.len());
+    for (i, (a, b)) in as_is.iter().zip(&changed).enumerate() {
+        let t = i as f64 / f64::from(RATE);
+        let want = a * 10f64.powf(-((t - 0.5) / 0.5).clamp(0.0, 1.0)) as f32;
+        assert!((b - want).abs() < 1e-3, "sample {i}: {b}, want {want}");
+    }
+    // The same from wherever it starts.
+    let mut audio = TimelineAudio::new(project, RATE, 1);
+    audio.seek(0.7).unwrap();
+    let from = (0.7 * f64::from(RATE)) as usize;
+    let late = read_all(&mut audio);
+    assert!(late.iter().zip(&changed[from..]).skip(2000).all(|(a, b)| (a - b).abs() < 1e-2));
 }

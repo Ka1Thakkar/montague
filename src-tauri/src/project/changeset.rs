@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use super::edit;
 use std::collections::HashMap;
 
-use super::model::{ClipId, EditError, MediaId, Op, Project};
-use super::session::{Edit, SessionError, edit_ops, snap};
+use super::model::{Clip, ClipId, CueEntry, CueRef, EditError, Marker, MarkerId, MediaId, Op, Project, TrackKind};
+use super::session::{Edit, SessionError, edit_ops, respect_locks, snap};
 use super::time::Time;
 
 /// What a proposal does.
@@ -26,6 +26,35 @@ pub enum Intent {
     CutSource { media: MediaId, ranges: Vec<(f64, f64)> },
     /// A timeline edit, as the UI makes them.
     Edit { edit: Edit },
+    /// Puts these stretches of `media`'s own time (seconds) one after
+    /// another at the end of the cut: picture on the lowest video
+    /// track, sound alone on the first audio track. A stretch carrying straight on
+    /// from the clip before it lengthens that clip instead of adding one.
+    /// `marks` are markers to add in the same media, such as the script's
+    /// cues in the take.
+    Place {
+        media: MediaId,
+        ranges: Vec<(f64, f64)>,
+        #[serde(default)]
+        marks: Vec<Mark>,
+    },
+    /// Classifies script cues.
+    SetCues { cues: Vec<CueEntry> },
+    /// Fills placeholder `marker` with `media`'s picture from `from`
+    /// seconds of its own time, on the video track above the footage.
+    Fill { marker: MarkerId, media: MediaId, from: f64 },
+}
+
+/// A marker to add, in its media's own seconds.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Mark {
+    pub at: f64,
+    pub label: String,
+    pub cue: Option<CueRef>,
+    /// Seconds, for a placeholder.
+    #[serde(default)]
+    pub length: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -132,8 +161,11 @@ pub(super) fn intent_ops(project: &Project, intent: &Intent, made: &[u64]) -> Re
             edit_ops(project, edit)?.1
         }
         Intent::CutSource { media, ranges } => cut_source(project, *media, ranges)?,
+        Intent::Place { media, ranges, marks } => place(project, *media, ranges, marks)?,
+        Intent::SetCues { cues } => set_cues(project, cues)?,
+        Intent::Fill { marker, media, from } => fill(project, *marker, *media, *from)?,
     };
-    Ok(keep_ids(ops, made))
+    Ok(keep_ids(respect_locks(project, ops)?, made))
 }
 
 fn named_clips(edit: &Edit) -> Vec<ClipId> {
@@ -141,7 +173,10 @@ fn named_clips(edit: &Edit) -> Vec<ClipId> {
         Edit::Split { clips, .. } | Edit::Delete { clips, .. } | Edit::DetachSound { clips } | Edit::Move { clips, .. } => {
             clips.clone()
         }
-        Edit::Trim { clip, .. } => vec![*clip],
+        Edit::Trim { clip, .. } | Edit::MoveKeys { clip, .. } => vec![*clip],
+        Edit::SetLevel { clips, .. } | Edit::Place { clips, .. } | Edit::Grade { clips, .. } | Edit::SetTitle { clips, .. } | Edit::SetTransition { clips, .. } | Edit::SetSpeed { clips, .. } | Edit::Key { clips, .. } | Edit::Unkey { clips, .. } | Edit::Ease { clips, .. } | Edit::Animate { clips, .. } => clips.clone(),
+        Edit::Freeze { clip, .. } => clip.iter().copied().collect(),
+        Edit::Restore { .. } | Edit::Paste { .. } | Edit::Overlay { .. } | Edit::PlaceMedia { .. } | Edit::RemoveMedia { .. } | Edit::SetFormat { .. } | Edit::AddTitle { .. } | Edit::AddTrack { .. } | Edit::RemoveTrack { .. } | Edit::SetTrack { .. } => Vec::new(),
     }
 }
 
@@ -153,6 +188,115 @@ fn keep_ids(ops: Vec<Op>, made: &[u64]) -> Vec<Op> {
     }
     let map: HashMap<u64, u64> = now.into_iter().zip(made.iter().copied()).collect();
     ops.into_iter().map(|op| op.map_ids(&|id| map.get(&id).copied().unwrap_or(id))).collect()
+}
+
+fn set_cues(project: &Project, cues: &[CueEntry]) -> Result<Vec<Op>, SessionError> {
+    let mut ops = Vec::new();
+    for entry in cues {
+        let key = &entry.key;
+        let doc = project.script(key.script).ok_or(EditError::UnknownScript(key.script))?;
+        let parsed = crate::script::parse(&doc.source);
+        let there = (0..parsed.cues.len())
+            .any(|i| parsed.cues[i].text == key.text && crate::script::occurrence(&parsed.cues, i) == key.occurrence);
+        if !there {
+            return Err(EditError::UnknownCue(key.text.clone()).into());
+        }
+        if project.cue_class(key) != Some(&entry.class) {
+            ops.push(Op::SetCue { key: key.clone(), class: Some(entry.class.clone()) });
+        }
+    }
+    if ops.is_empty() {
+        return Err(SessionError::Nothing("those cues are already classified that way"));
+    }
+    Ok(ops)
+}
+
+fn fill(project: &Project, marker: MarkerId, media: MediaId, from: f64) -> Result<Vec<Op>, SessionError> {
+    let slot = project.markers.iter().find(|k| k.id == marker).ok_or(EditError::UnknownMarker(marker))?;
+    let length = slot.length.ok_or(SessionError::Nothing("that marker isn't a placeholder"))?;
+    let at = *project.marker_times(slot).first().ok_or(SessionError::Nothing("that placeholder isn't on the timeline"))?;
+    let m = project.media.get(&media).ok_or(EditError::UnknownMedia(media))?;
+    let video: Vec<_> = project.tracks.iter().filter(|t| t.kind == TrackKind::Video).collect();
+    if video.len() < 2 {
+        return Err(SessionError::Nothing("there's no video track above the footage to put it on"));
+    }
+    let rate = project.settings.rate;
+    let source_in = snap(from, rate);
+    let duration = if m.still { length } else { length.min(m.duration - source_in) };
+    if duration <= Time::ZERO {
+        return Err(SessionError::Nothing("the file ends before then"));
+    }
+    let clip = Clip { id: ClipId(project.new_id()), media, start: at, source_in, duration, sound: false, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, enter: None, exit: None, speed: Default::default(), keys: Default::default() };
+    Ok(vec![Op::AddClip { track: video[0].id, clip }])
+}
+
+fn place(project: &Project, media: MediaId, ranges: &[(f64, f64)], marks: &[Mark]) -> Result<Vec<Op>, SessionError> {
+    let m = project.media.get(&media).ok_or(EditError::UnknownMedia(media))?;
+    let rate = project.settings.rate;
+    let main = |kind| edit::main_track(project, kind);
+    let kind = if m.has_video { TrackKind::Video } else { TrackKind::Audio };
+    let track = main(kind)
+        .ok_or(SessionError::Nothing(if m.has_video { "there's no video track to put it on" } else { "there's no audio track to put it on" }))?
+        .id;
+    // The cut's end: picture and sound alone carry on from the same place,
+    // so the lines stay in script order whichever track they're on.
+    let mut at = [TrackKind::Video, TrackKind::Audio].into_iter().filter_map(main).map(|t| t.end()).max().unwrap_or(Time::ZERO);
+    let mut scratch = project.clone();
+    let mut ops = Vec::new();
+    for &(a, b) in ranges {
+        let to = snap(b, rate);
+        let (from, to) = (snap(a, rate), if m.still { to } else { to.min(m.duration) });
+        if to <= from {
+            continue;
+        }
+        let last = scratch.track(track).and_then(|t| t.clips.last()).cloned();
+        let op = match last {
+            // Carries straight on from the clip before, past its end:
+            // lengthen it. (A stretch it already shows is a repeat, and
+            // gets a clip of its own.)
+            Some(c)
+                if c.end() == at
+                    && c.media == media
+                    && c.speed.is_normal()
+                    && from >= c.source_in
+                    && from <= c.source_out() + rate.frame()
+                    && to > c.source_out() =>
+            {
+                let out = c.source_out();
+                at += to - out;
+                Op::SetClip { track, clip: Clip { duration: to - c.source_in, ..c } }
+            }
+            _ => {
+                let clip = Clip { id: ClipId(scratch.new_id()), media, start: at, source_in: from, duration: to - from, sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, enter: None, exit: None, speed: Default::default(), keys: Default::default() };
+                at += to - from;
+                Op::AddClip { track, clip }
+            }
+        };
+        scratch.apply(op.clone())?;
+        ops.push(op);
+    }
+    // Placeholders go on a video track above the footage.
+    if marks.iter().any(|k| k.length.is_some()) && scratch.tracks.iter().filter(|t| t.kind == TrackKind::Video).count() < 2 {
+        let op = edit::add_track(&scratch, TrackKind::Video, "V2", 0);
+        scratch.apply(op.clone())?;
+        ops.push(op);
+    }
+    for mark in marks {
+        let at = Time::from_secs_f64(mark.at.max(0.0)).min(m.duration);
+        let length = mark.length.map(|l| snap(l, rate)).filter(|&l| l > Time::ZERO);
+        // Placing the same take again doesn't mark it twice.
+        let near = |t: Time| (t - at).0.abs() < rate.frame().0;
+        if scratch.markers.iter().any(|k| k.media == media && k.cue == mark.cue && k.label == mark.label && k.length == length && near(k.at)) {
+            continue;
+        }
+        let op = Op::AddMarker { marker: Marker { id: MarkerId(scratch.new_id()), media, at, label: mark.label.clone(), cue: mark.cue, length } };
+        scratch.apply(op.clone())?;
+        ops.push(op);
+    }
+    if ops.is_empty() {
+        return Err(SessionError::Nothing("none of those parts of the media are there to place"));
+    }
+    Ok(ops)
 }
 
 fn cut_source(project: &Project, media: MediaId, ranges: &[(f64, f64)]) -> Result<Vec<Op>, SessionError> {
@@ -168,12 +312,14 @@ fn cut_source(project: &Project, media: MediaId, ranges: &[(f64, f64)]) -> Resul
     let heard = clips().any(|c| c.sound);
     let mut cuts: Vec<(Time, Time)> = Vec::new();
     for clip in clips().filter(|c| c.sound || !heard) {
-        let (source_in, source_out) = (clip.source_in.as_secs_f64(), (clip.source_in + clip.duration).as_secs_f64());
-        let offset = clip.start.as_secs_f64() - source_in;
+        let (source_in, source_out) = (clip.source_in.as_secs_f64(), clip.source_out().as_secs_f64());
+        let times = clip.speed.factor().abs();
         for &(a, b) in ranges {
             let (a, b) = (a.max(source_in), b.min(source_out));
             if b > a {
-                let (start, end) = (snap(a + offset, rate), snap(b + offset, rate));
+                let into = if clip.speed.reversed() { (source_out - b, source_out - a) } else { (a - source_in, b - source_in) };
+                let at = |media: f64| snap(clip.start.as_secs_f64() + media / times, rate);
+                let (start, end) = (at(into.0), at(into.1));
                 if end > start {
                     cuts.push((start, end));
                 }

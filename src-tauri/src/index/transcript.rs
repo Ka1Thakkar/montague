@@ -79,6 +79,16 @@ impl Transcript {
     /// Every place `phrase` is said, as whole words, ignoring case and
     /// punctuation.
     pub fn search(&self, phrase: &str) -> Vec<Match> {
+        self.find(phrase, false)
+    }
+
+    /// As [`Transcript::search`], for a phrase still being typed: its last
+    /// word may be only the start of one.
+    pub fn search_typed(&self, phrase: &str) -> Vec<Match> {
+        self.find(phrase, true)
+    }
+
+    fn find(&self, phrase: &str, typing: bool) -> Vec<Match> {
         let wanted: Vec<String> = phrase.split_whitespace().map(normalise).filter(|w| !w.is_empty()).collect();
         if wanted.is_empty() {
             return Vec::new();
@@ -87,7 +97,11 @@ impl Transcript {
             self.segments.iter().flat_map(|s| s.words.iter().map(move |w| (s, w, normalise(&w.text)))).filter(|(.., n)| !n.is_empty()).collect();
         let mut found = Vec::new();
         for i in 0..words.len().saturating_sub(wanted.len() - 1) {
-            if words[i..i + wanted.len()].iter().zip(&wanted).all(|((.., n), w)| n == w) {
+            let said = |j: usize| {
+                let n = &words[i + j].2;
+                n == &wanted[j] || (typing && j + 1 == wanted.len() && n.starts_with(&wanted[j]))
+            };
+            if (0..wanted.len()).all(said) {
                 let run = &words[i..i + wanted.len()];
                 found.push(Match {
                     start: run[0].1.start,
@@ -652,5 +666,10 @@ mod tests {
         assert!(transcript.search("the").is_empty(), "only whole words match");
         assert!(transcript.search("there so").is_empty());
         assert!(transcript.search(" ,. ").is_empty());
+
+        // Still being typed: the last word may go on, the others may not.
+        assert_eq!(transcript.search_typed("hello th").len(), 2);
+        assert_eq!(transcript.search_typed("hello th")[1].text, "Hello there!");
+        assert!(transcript.search_typed("hel there").is_empty());
     }
 }

@@ -1,7 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { Changeset } from "./project";
+import { Icon } from "./Icon";
+import { showProposal } from "./review";
+import { AgentPicker } from "./AgentPicker";
+import { useAgentConnections } from "./agentConnections";
 
 /// What an agent run reports (see `AgentEvent` in adapter.rs).
 type AgentEvent =
@@ -45,7 +49,6 @@ type Entry =
   | { kind: "tool"; id: string; tool: string; input: unknown; result?: { error: boolean; summary: string } }
   | { kind: "error"; text: string };
 
-type Connection = { url: string | null; token: string };
 
 /// The log with one more event in it.
 function addEvent(log: Entry[], e: RunEvent): Entry[] {
@@ -80,6 +83,9 @@ export function AgentPanel({
   shown,
   onError,
   onDetach,
+  onFold,
+  head,
+  onSettings,
 }: {
   changesets: Changeset[];
   /// The open project's session; ticks belong to it.
@@ -89,7 +95,15 @@ export function AgentPanel({
   onError: (e: unknown) => void;
   /// Opens the panel in a window of its own; absent when it is in one.
   onDetach?: () => void;
+  /// Folds the panel to the rail beside it; absent in a window of its own.
+  onFold?: () => void;
+  /// Tabs to show in place of its name.
+  head?: ReactNode;
+  /// Opens Settings › Agents; absent in a window of its own.
+  onSettings?: () => void;
 }) {
+  const [agents] = useAgentConnections((e) => onError(e));
+  const agent = agents?.connections.find((c) => c.id === agents.selected && c.installed);
   const [entries, setEntries] = useState<Entry[]>([]);
   const [conversations, setConversations] = useState<Conversation[]>([]);
   /// The conversation shown; the newest when none is chosen.
@@ -98,7 +112,6 @@ export function AgentPanel({
   const selected = current?.id ?? null;
   const running = current?.running ?? null;
   const [prompt, setPrompt] = useState("");
-  const [connecting, setConnecting] = useState<Connection | null>(null);
   /// Proposals left unticked, by id; everything else is applied.
   const [skipped, setSkipped] = useState<Set<number>>(new Set());
   const logRef = useRef<HTMLDivElement>(null);
@@ -116,6 +129,14 @@ export function AgentPanel({
       updates.then((f) => f());
     };
   }, [onError]);
+
+  // One started from elsewhere in the app, such as the Script page.
+  useEffect(() => {
+    const opened = listen<number>("agent://show", (e) => setChosen(e.payload));
+    return () => {
+      opened.then((f) => f());
+    };
+  }, []);
 
   // The shown conversation's log: fetch it, then follow new events, skipping
   // any the fetch already had.
@@ -182,21 +203,20 @@ export function AgentPanel({
 
   return (
     <aside className={onDetach ? "agent" : "agent standalone"} hidden={!shown}>
-      <div className="agent-head">
-        <span className="agent-title">Agent</span>
+      <div className="agent-head" data-tauri-drag-region={onDetach ? undefined : true}>
+        {head ?? <span className="agent-title">Agent</span>}
         <span className="spacer" />
-        <button onClick={newConversation} title="Start another conversation; others carry on">
-          New
-        </button>
-        <button
-          onClick={() => invoke<Connection>("agent_connection").then(setConnecting).catch(onError)}
-          title="Use Montague from another agent app"
-        >
-          Connect…
+        <button className="ghost icon" onClick={newConversation} aria-label="New conversation" title="Start another conversation; others carry on">
+          <Icon name="plus" />
         </button>
         {onDetach && (
-          <button onClick={onDetach} title="Open the agent panel in a window of its own, for another screen">
-            Pop out
+          <button className="ghost icon" onClick={onDetach} aria-label="Pop out" title="Open the agent panel in a window of its own, for another screen (⇧⌥⌘3)">
+            <Icon name="pop" />
+          </button>
+        )}
+        {onFold && (
+          <button className="ghost icon" onClick={onFold} aria-label="Hide" title="Hide this panel">
+            <Icon name="close" />
           </button>
         )}
       </div>
@@ -231,7 +251,7 @@ export function AgentPanel({
       <div className="agent-log" ref={logRef}>
         {entries.length === 0 && (
           <p className="meta agent-empty">
-            Ask Claude Code for an edit, like “cut the silences”. Its changes arrive below as a proposal you apply or
+            Ask {agent?.cliName ?? "an agent"} for an edit, like “cut the silences”. Its changes arrive below as a proposal you apply or
             reject.
           </p>
         )}
@@ -258,15 +278,23 @@ export function AgentPanel({
             return (
               <div key={c.id} className="changeset">
                 <div className="changeset-head">
-                  <span className="changeset-title">{c.title}</span>
+                  <button className="changeset-title" onClick={() => showProposal({ changeset: c.id, proposal: null })} title="Show all of these on the timeline">
+                    {c.title}
+                  </button>
                   <span className="meta"> · {c.author}</span>
                 </div>
                 {c.proposals.map((p) => (
-                  <label key={p.id} className={`proposal${p.conflict ? " conflict" : ""}`} title={p.conflict ?? undefined}>
-                    <input type="checkbox" checked={!skipped.has(p.id)} onChange={() => toggle(p.id)} />
-                    <span>{p.label}</span>
+                  <div key={p.id} className={`proposal${p.conflict ? " conflict" : ""}`}>
+                    <input type="checkbox" aria-label={`Include “${p.label}”`} checked={!skipped.has(p.id)} onChange={() => toggle(p.id)} />
+                    <button
+                      disabled={!!p.conflict}
+                      onClick={() => showProposal({ changeset: c.id, proposal: p.id })}
+                      title={p.conflict ?? "Show just this on the timeline"}
+                    >
+                      {p.label}
+                    </button>
                     {p.conflict && <span className="proposal-conflict">no longer fits</span>}
-                  </label>
+                  </div>
                 ))}
                 <div className="changeset-actions">
                   <button
@@ -300,65 +328,17 @@ export function AgentPanel({
             }
           }}
         />
-        {running !== null ? (
-          <button onClick={() => invoke("agent_stop", { conversation: selected }).catch(onError)}>Stop</button>
-        ) : (
-          <button className="primary" onClick={send} disabled={!prompt.trim()}>
-            Send
-          </button>
-        )}
-      </div>
-
-      {connecting && <ConnectDialog connection={connecting} onClose={() => setConnecting(null)} />}
-    </aside>
-  );
-}
-
-function ConnectDialog({ connection, onClose }: { connection: Connection; onClose: () => void }) {
-  const url = connection.url ?? "(the server hasn't started)";
-  const claude = `claude mcp add --transport http montague ${url} --header "Authorization: Bearer ${connection.token}"`;
-  const json = JSON.stringify(
-    { mcpServers: { montague: { type: "http", url, headers: { Authorization: `Bearer ${connection.token}` } } } },
-    null,
-    2,
-  );
-  return (
-    <div className="dialog-backdrop" onClick={onClose}>
-      <div className="dialog" onClick={(e) => e.stopPropagation()} role="dialog" aria-label="Connect an agent">
-        <h2>Connect an agent</h2>
-        <p className="meta">
-          Agent apps that speak MCP can edit in Montague while it's open. Their changes arrive as proposals here, like
-          the built-in agent's. Montague can't turn off their own shell and file tools.
-        </p>
-        <Copyable label="Claude Code" text={claude} />
-        <Copyable label="Other apps (MCP config)" text={json} />
-        <p className="meta">Keep the token private: anything with it can propose edits.</p>
-        <div className="changeset-actions">
-          <button onClick={onClose}>Done</button>
+        <div className="agent-input-bar">
+          <AgentPicker listing={agents} disabled={running !== null} onError={onError} onSettings={onSettings} />
+          {running !== null ? (
+            <button onClick={() => invoke("agent_stop", { conversation: selected }).catch(onError)}>Stop</button>
+          ) : (
+            <button className="primary" onClick={send} disabled={!prompt.trim() || !agent}>
+              Send
+            </button>
+          )}
         </div>
       </div>
-    </div>
-  );
-}
-
-function Copyable({ label, text }: { label: string; text: string }) {
-  const [copied, setCopied] = useState(false);
-  return (
-    <div className="copyable">
-      <div className="copyable-head">
-        <span>{label}</span>
-        <button
-          onClick={() =>
-            navigator.clipboard.writeText(text).then(() => {
-              setCopied(true);
-              setTimeout(() => setCopied(false), 1500);
-            })
-          }
-        >
-          {copied ? "Copied" : "Copy"}
-        </button>
-      </div>
-      <pre className="mono">{text}</pre>
-    </div>
+    </aside>
   );
 }

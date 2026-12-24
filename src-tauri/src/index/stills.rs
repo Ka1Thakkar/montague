@@ -11,7 +11,8 @@ use ffmpeg_next as ffmpeg;
 
 use crate::preview::decode::{self, Converter, Error, SeekResult};
 use crate::preview::timeline_video::TimelineVideo;
-use crate::preview::VideoFrame;
+use crate::preview::renderer::Compositor;
+use crate::preview::{Picture, VideoFrame};
 use crate::project::Project;
 
 /// JPEG quality scale: 2 is best, 31 worst.
@@ -24,6 +25,9 @@ const QP2LAMBDA: usize = 118;
 pub fn media_frame(path: &Path, t: f64) -> Result<VideoFrame, Error> {
     decode::init()?;
     let (mut media, _) = decode::Media::open(path)?;
+    if media.is_still() {
+        return decode::still(path);
+    }
     let decoded = match media.seek(t.clamp(0.0, media.duration.max(0.0)))? {
         SeekResult::Exact(d) | SeekResult::Approximate(d) => d,
         SeekResult::Nothing => return Err(Error::StreamNotFound),
@@ -33,15 +37,50 @@ pub fn media_frame(path: &Path, t: f64) -> Result<VideoFrame, Error> {
 
 /// The timeline's picture at each of `times` (seconds), as the preview shows
 /// it from the original files.
-pub fn timeline_frames(project: Arc<Project>, times: &[f64]) -> Result<Vec<Arc<VideoFrame>>, Error> {
+pub fn timeline_pictures(project: Arc<Project>, times: &[f64]) -> Result<Vec<Arc<Picture>>, Error> {
     decode::init()?;
     let mut video = TimelineVideo::new(project);
     times
         .iter()
         .map(|&t| {
-            Ok(video.seek(t, &|| false)?.ok_or(Error::StreamNotFound)?.frame)
+            Ok(video.seek(t, &|| false)?.ok_or(Error::StreamNotFound)?.picture)
         })
         .collect()
+}
+
+/// `pictures`, all of one timeline, as JPEGs at most `max_width` pixels wide.
+pub fn picture_jpegs(pictures: &[Arc<Picture>], max_width: u32) -> Result<Vec<Vec<u8>>, String> {
+    let mut compositor: Option<Compositor> = None;
+    pictures
+        .iter()
+        .map(|picture| {
+            // Only a frame of the timeline's own shape is the whole picture.
+            let whole = picture.plain().filter(|f| (f.display_aspect / picture.aspect - 1.0).abs() < 0.01);
+            if let Some(frame) = whole {
+                return jpeg(frame, max_width).map_err(|e| e.to_string());
+            }
+            if picture.layers.is_empty() {
+                return jpeg(&VideoFrame::black(picture.aspect), max_width).map_err(|e| e.to_string());
+            }
+            let width = even(f64::from(max_width.max(16)));
+            let height = even(f64::from(width) / picture.aspect);
+            if compositor.is_none() {
+                compositor = Some(Compositor::new(width, height)?);
+            }
+            let image = compositor.as_mut().expect("made above").draw(picture.clone())?;
+            let mut drawn = frame::Video::new(Pixel::BGRA, width, height);
+            image.copy_into(&mut drawn);
+            let mut out = frame::Video::empty();
+            crate::export::rgb_scaler((width, height), Pixel::YUVJ420P, (width, height), false, true)
+                .and_then(|mut scaler| scaler.run(&drawn, &mut out))
+                .and_then(|()| encode(out))
+                .map_err(|e| e.to_string())
+        })
+        .collect()
+}
+
+fn even(x: f64) -> u32 {
+    ((x / 2.0).round() as u32).max(1) * 2
 }
 
 /// `picture` as a JPEG at most `max_width` pixels wide, in its display
@@ -49,7 +88,6 @@ pub fn timeline_frames(project: Arc<Project>, times: &[f64]) -> Result<Vec<Arc<V
 pub fn jpeg(picture: &VideoFrame, max_width: u32) -> Result<Vec<u8>, Error> {
     let (w, h) = (picture.planes[0].width, picture.planes[0].height);
     let aspect = if picture.display_aspect > 0.0 { picture.display_aspect } else { f64::from(w) / f64::from(h) };
-    let even = |x: f64| ((x / 2.0).round() as u32).max(1) * 2;
     let out_w = even((f64::from(h) * aspect).min(f64::from(max_width.max(16))));
     let out_h = even(f64::from(out_w) / aspect);
 
@@ -77,11 +115,15 @@ pub fn jpeg(picture: &VideoFrame, max_width: u32) -> Result<Vec<u8>, Error> {
     }
     let mut out = frame::Video::empty();
     scaler.run(&src, &mut out)?;
+    encode(out)
+}
 
+/// A full-range BT.601 picture as a JPEG.
+fn encode(mut out: frame::Video) -> Result<Vec<u8>, Error> {
     let codec = encoder::find(codec::Id::MJPEG).ok_or(Error::EncoderNotFound)?;
     let mut video = codec::context::Context::new_with_codec(codec).encoder().video()?;
-    video.set_width(out_w);
-    video.set_height(out_h);
+    video.set_width(out.width());
+    video.set_height(out.height());
     video.set_format(Pixel::YUVJ420P);
     video.set_time_base(Rational(1, 1));
     video.set_flags(codec::Flags::QSCALE);

@@ -26,7 +26,8 @@ use std::time::Instant;
 
 use common::{TestDesk, call, ffmpeg_available};
 use montague_lib::adapter::{self, AgentEvent};
-use montague_lib::export::export;
+use montague_lib::connections::{Cli, Connection, DEFAULT_MODEL};
+use montague_lib::export::{Options, export};
 use montague_lib::index::loudness;
 use montague_lib::mcp::{self, Callers};
 use montague_lib::preview::VideoFrame;
@@ -198,7 +199,7 @@ where
 
     let out = dir().join(format!("{}-cut.mp4", stem(talk)));
     let started = Instant::now();
-    let exported = export(Arc::new(reopened), &out, &mut |_| true).unwrap();
+    let exported = export(Arc::new(reopened), &out, &Options::default(), &mut |_| true).unwrap();
     eprintln!("exported {} frames with {} in {:.1} s", exported.frames, exported.encoder, started.elapsed().as_secs_f64());
     assert_eq!((exported.width, exported.height), (talk.width, talk.height));
 
@@ -373,6 +374,17 @@ async fn a_long_4k_talk_loses_its_silences() {
     cut_the_silences(&talk, |addr, token| scripted_agent(&talk, addr, token)).await;
 }
 
+/// The model a live agent test runs, from `MONTAGUE_E2E_MODEL`; the
+/// account's default when unset.
+fn chosen_model() -> String {
+    std::env::var("MONTAGUE_E2E_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.into())
+}
+
+/// Its effort, from `MONTAGUE_E2E_EFFORT`.
+fn chosen_effort() -> Option<String> {
+    std::env::var("MONTAGUE_E2E_EFFORT").ok()
+}
+
 #[tokio::test]
 #[ignore = "runs the real Claude Code: set MONTAGUE_E2E_AGENT=claude and pass --ignored"]
 async fn claude_code_cuts_the_silences() {
@@ -390,7 +402,16 @@ async fn claude_code_cuts_the_silences() {
         let url = format!("http://{addr}/mcp");
         std::fs::write(&config, adapter::mcp_config(&url, token).to_string()).unwrap();
         let events = tokio::task::spawn_blocking(move || {
-            let mut child = adapter::claude_command(&cli, "Cut the silences.", &config, None, &work).spawn().expect("start claude");
+            let connection = Connection {
+                id: "e2e".into(),
+                cli: Cli::Claude,
+                label: "Claude Code".into(),
+                folder: None,
+                model: chosen_model(),
+                effort: chosen_effort(),
+                models: Vec::new(),
+            };
+            let mut child = adapter::claude_command(&cli, &connection, "Cut the silences.", &config, None, &work).spawn().expect("start claude");
             let stdout = std::io::BufReader::new(child.stdout.take().unwrap());
             let mut events = Vec::new();
             for line in stdout.lines() {
@@ -413,6 +434,68 @@ async fn claude_code_cuts_the_silences() {
         let used = |tool: &str| events.iter().any(|e| matches!(e, AgentEvent::ToolCall { tool: t, .. } if t == tool));
         assert!(used("find_silences"), "the agent looked for silences");
         Agent { silences: None }
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "runs the real Codex: set MONTAGUE_E2E_AGENT=codex and pass --ignored"]
+async fn codex_cuts_the_silences() {
+    if std::env::var("MONTAGUE_E2E_AGENT").as_deref() != Ok("codex") {
+        eprintln!("skipping: set MONTAGUE_E2E_AGENT=codex to run Codex");
+        return;
+    }
+    assert!(ffmpeg_available(), "needs ffmpeg");
+    let cli = adapter::find_cli("codex").expect("Codex is installed");
+    let talk = make_talk("codex-talk", 3.0 * PERIOD, 320, 180);
+    cut_the_silences(&talk, |addr, token| {
+        let token = token.to_string();
+        async move {
+            let work = dir().join("codex-workdir");
+            std::fs::create_dir_all(&work).unwrap();
+            let url = format!("http://{addr}/mcp");
+            let events = tokio::task::spawn_blocking(move || {
+                let connection = Connection {
+                    id: "e2e".into(),
+                    cli: Cli::Codex,
+                    label: "Codex".into(),
+                    folder: None,
+                    model: chosen_model(),
+                    effort: chosen_effort().or(Some("low".into())),
+                    models: Vec::new(),
+                };
+                let (mut command, input) = adapter::codex_command(&cli, &connection, "Cut the silences.", &url, None, &work);
+                let mut child = command.env(adapter::CODEX_TOKEN_VAR, &token).spawn().expect("start codex");
+                std::io::Write::write_all(&mut child.stdin.take().unwrap(), input.as_bytes()).unwrap();
+                let stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+                let mut events = Vec::new();
+                for line in stdout.lines() {
+                    let line = line.unwrap();
+                    let parsed = adapter::codex_events(&line);
+                    if parsed.is_empty() {
+                        eprintln!("(unread) {line}");
+                    }
+                    for event in parsed {
+                        eprintln!("{event:?}");
+                        events.push(event);
+                    }
+                }
+                let mut stderr = String::new();
+                std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
+                assert!(child.wait().unwrap().success(), "codex failed: {stderr}");
+                events
+            })
+            .await
+            .unwrap();
+            match events.last() {
+                Some(AgentEvent::Finished { error: None, .. }) => {}
+                other => panic!("the run didn't finish cleanly: {other:?}"),
+            }
+            assert!(matches!(events.first(), Some(AgentEvent::Started { .. })), "the session's id came first");
+            let used = |tool: &str| events.iter().any(|e| matches!(e, AgentEvent::ToolCall { tool: t, .. } if t == tool));
+            assert!(used("find_silences"), "the agent looked for silences");
+            Agent { silences: None }
+        }
     })
     .await;
 }

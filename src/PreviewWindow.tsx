@@ -3,7 +3,9 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { currentMonitor, getCurrentWindow } from "@tauri-apps/api/window";
 import { nextShuttleRate } from "./shuttle";
-import { SafeAreas } from "./SafeAreas";
+import { Guides, GuidesMenu } from "./Guides";
+import { useView } from "./view";
+import { useSafeAreas } from "./prefs";
 import type { Snapshot } from "./project";
 
 type Display = { name: string; width: number; height: number };
@@ -23,9 +25,10 @@ export function PreviewWindow() {
   const [fullscreen, setFullscreen] = useState(false);
   const [controls, setControls] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [guides, setGuides] = useState(false);
+  const [safe, setSafe] = useSafeAreas();
   /// The timeline's frame size, for fitting the guides to the picture.
   const [frame, setFrame] = useState<{ width: number; height: number } | null>(null);
+  const { view, toggle: toggleZoom } = useView(holeRef, frame, hosting);
   const playing = useRef({ playing: false, rate: 1 });
   const fail = (e: unknown) => setError(String(e));
 
@@ -68,7 +71,7 @@ export function PreviewWindow() {
     if (!hole || !hosting) return;
     const send = () => {
       const r = hole.getBoundingClientRect();
-      invoke("preview_set_rect", { x: r.left, y: r.top, width: r.width, height: r.height, scale: window.devicePixelRatio }).catch(fail);
+      invoke("preview_set_rect", { x: r.left, y: r.top, width: r.width, height: r.height, scale: window.devicePixelRatio, pageHeight: window.innerHeight }).catch(fail);
     };
     const observer = new ResizeObserver(send);
     observer.observe(hole);
@@ -88,7 +91,8 @@ export function PreviewWindow() {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape" && fullscreen) invoke("preview_fullscreen", { display: null }).catch(fail);
       else if (e.key === "f" && !e.metaKey && !e.ctrlKey) toggleFullscreen();
-      else if (e.key === "g" && !e.metaKey && !e.ctrlKey) setGuides((g) => !g);
+      else if (e.key === "g" && !e.metaKey && !e.ctrlKey) setSafe(!safe);
+      else if (e.key === "z" && !e.metaKey && !e.ctrlKey) toggleZoom();
       else if (e.code === "Space") {
         e.preventDefault();
         invoke(playing.current.playing ? "preview_pause" : "preview_play").catch(fail);
@@ -108,9 +112,9 @@ export function PreviewWindow() {
       onDoubleClick={toggleFullscreen}
     >
       {/* Transparent: the picture below the webview shows through. */}
-      <div className="preview-hole" ref={holeRef}>
+      <div className={`preview-hole${view.zoom > 1 ? " zoomed" : ""}`} ref={holeRef}>
         {!hosting && <div className="empty">Moving the picture here…</div>}
-        {hosting && guides && frame && <SafeAreas width={frame.width} height={frame.height} />}
+        {hosting && frame && <Guides width={frame.width} height={frame.height} view={view} />}
       </div>
       <div className="preview-window-controls" onDoubleClick={(e) => e.stopPropagation()}>
         {displays.length > 1 && !fullscreen && (
@@ -122,8 +126,9 @@ export function PreviewWindow() {
             ))}
           </select>
         )}
-        <button onClick={() => setGuides((g) => !g)} aria-pressed={guides} className={guides ? "on" : undefined} title="Action- and title-safe guides (G)">
-          Safe areas
+        <GuidesMenu />
+        <button onClick={toggleZoom} title="Fit the picture, or see it pixel for pixel (Z). Pinch to zoom, drag to move around.">
+          {view.zoom > 1 ? `${Math.round(view.zoom * 100)}%` : "Fit"}
         </button>
         <button onClick={toggleFullscreen} title="F, or double-click the picture">
           {fullscreen ? "Exit full screen" : "Full screen"}

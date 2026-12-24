@@ -1,0 +1,128 @@
+import { useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { Dialog } from "./Dialog";
+import { EXPORT_FORMATS, type ExportFormat, type ExportOptions, type ExportQuality, useExportPrefs } from "./exports";
+import { formatTime, type Settings } from "./project";
+
+const QUALITIES: { id: ExportQuality; name: string }[] = [
+  { id: "high", name: "High" },
+  { id: "good", name: "Good" },
+  { id: "small", name: "Small file" },
+];
+const SIDES = [2160, 1440, 1080, 720, 480];
+const even = (v: number) => 2 * Math.round(v / 2);
+
+/// What to export, and as what.
+export function ExportDialog({
+  settings,
+  fps,
+  duration,
+  marks,
+  onExport,
+  onClose,
+}: {
+  settings: Settings;
+  fps: number;
+  duration: number;
+  marks: { in: number | null; out: number | null };
+  onExport: (options: ExportOptions) => void;
+  onClose: () => void;
+}) {
+  const [prefs, setPrefs] = useExportPrefs();
+  const [formats, setFormats] = useState<ExportFormat[] | null>(null);
+  useEffect(() => {
+    invoke<ExportFormat[]>("export_formats")
+      .then(setFormats)
+      .catch(() => setFormats(["h264"]));
+  }, []);
+  const [side, setSide] = useState<number | null>(null);
+  const [from, to] = [Math.min(marks.in ?? 0, duration), Math.min(marks.out ?? duration, duration)];
+  const marked = (marks.in !== null || marks.out !== null) && to > from;
+  const [range, setRange] = useState(marked);
+  // One picked before may not be available here.
+  const format = !formats || formats.includes(prefs.format) ? prefs.format : (formats[0] ?? "h264");
+  const { picture, about } = EXPORT_FORMATS[format];
+  const own = Math.min(settings.width, settings.height);
+  const size = (s: number) =>
+    s === own ? `${settings.width & ~1}×${settings.height & ~1}` : `${even((settings.width * s) / own)}×${even((settings.height * s) / own)}`;
+  const ranged = marked && range;
+  return (
+    <Dialog title="Export" onClose={onClose}>
+      <div className="setrow">
+        <span>
+          Format
+          <div className="help">{about}</div>
+        </span>
+        <select aria-label="Format" value={format} onChange={(e) => setPrefs({ ...prefs, format: e.currentTarget.value as ExportFormat })}>
+          {([true, false] as const).map((video) => (
+            <optgroup key={String(video)} label={video ? "Video" : "Sound only"}>
+              {(formats ?? [format])
+                .filter((f) => EXPORT_FORMATS[f].picture === video)
+                .map((f) => (
+                  <option key={f} value={f}>
+                    {EXPORT_FORMATS[f].name}
+                  </option>
+                ))}
+            </optgroup>
+          ))}
+        </select>
+      </div>
+      {picture && (
+        <>
+          <div className="setrow">
+            <span>
+              Size
+              {side !== null && side > own && <div className="help">Bigger than the project: footage is enlarged.</div>}
+            </span>
+            <select aria-label="Size" value={side ?? ""} onChange={(e) => setSide(Number(e.currentTarget.value) || null)}>
+              <option value="">Same as the project ({size(own)})</option>
+              {SIDES.filter((s) => s !== own).map((s) => (
+                <option key={s} value={s}>
+                  {size(s)}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="setrow">
+            <span>Quality</span>
+            <span className="segments" role="group" aria-label="Quality">
+              {QUALITIES.map((q) => (
+                <button key={q.id} type="button" aria-pressed={prefs.quality === q.id} onClick={() => setPrefs({ ...prefs, quality: q.id })}>
+                  {q.name}
+                </button>
+              ))}
+            </span>
+          </div>
+        </>
+      )}
+      <div className="setrow">
+        <span>
+          Range
+          <div className="help">{marked ? `${formatTime(ranged ? from : 0, fps)} to ${formatTime(ranged ? to : duration, fps)}` : "Mark a part with I and O to export only that."}</div>
+        </span>
+        <span className="segments" role="group" aria-label="Range">
+          <button type="button" aria-pressed={!ranged} onClick={() => setRange(false)}>
+            Everything
+          </button>
+          <button type="button" aria-pressed={ranged} disabled={!marked} onClick={() => setRange(true)}>
+            Marked part
+          </button>
+        </span>
+      </div>
+      <div className="dialog-actions">
+        <button type="button" onClick={onClose}>
+          Cancel
+        </button>
+        <button
+          className="primary"
+          disabled={!formats?.length}
+          onClick={() =>
+            onExport({ format, quality: prefs.quality, shortSide: picture ? side : null, from: ranged ? from : null, to: ranged ? to : null })
+          }
+        >
+          Choose where…
+        </button>
+      </div>
+    </Dialog>
+  );
+}

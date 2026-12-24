@@ -9,7 +9,7 @@ use std::ptr::NonNull;
 
 use objc2::rc::Retained;
 use objc2::{msg_send, MainThreadMarker, MainThreadOnly};
-use objc2_app_kit::NSView;
+use objc2_app_kit::{NSAutoresizingMaskOptions, NSView};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
 /// `NSWindowOrderingMode::NSWindowBelow`.
@@ -66,15 +66,26 @@ impl NativeView {
     }
 
     /// Positions the view over a rect given in webview CSS pixels (which are
-    /// AppKit points on macOS), measured from the webview's top-left corner.
-    pub fn set_rect(&self, x: f64, y: f64, w: f64, h: f64) {
+    /// AppKit points on macOS), measured from the top-left corner of the page.
+    ///
+    /// `page_height` is the height the page is laid out in. The webview can
+    /// run up under the title bar while the page starts below it, so the
+    /// page's top is that far down from the webview's top.
+    pub fn set_rect(&self, x: f64, y: f64, w: f64, h: f64, page_height: Option<f64>) {
         let Some(parent) = (unsafe { self.view.superview() }) else { return };
         let wf = self.webview.frame();
-        let origin_y = if parent.isFlipped() {
-            wf.origin.y + y
+        let inset = page_height.map_or(0.0, |ph| (wf.size.height - ph).max(0.0));
+        let flipped = parent.isFlipped();
+        let origin_y = if flipped { wf.origin.y + inset + y } else { wf.origin.y + wf.size.height - inset - y - h };
+        // Hold the distance from the top, as the page does, when the parent
+        // resizes before the page sends a new rect. AppKit's default keeps
+        // the distance from the bottom, which in an unflipped parent slides
+        // the picture up under the header and leaves a gap below it.
+        self.view.setAutoresizingMask(if flipped {
+            NSAutoresizingMaskOptions::ViewMaxYMargin
         } else {
-            wf.origin.y + wf.size.height - y - h
-        };
+            NSAutoresizingMaskOptions::ViewMinYMargin
+        });
         self.view.setFrame(NSRect::new(
             NSPoint::new(wf.origin.x + x, origin_y),
             NSSize::new(w.max(0.0), h.max(0.0)),

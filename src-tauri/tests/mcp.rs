@@ -113,6 +113,14 @@ async fn an_agent_reads_finds_silences_and_proposes_cuts() {
         assert!((session.project().duration().as_secs_f64() - 3.5).abs() < 0.1);
     }
 
+    // What was cut is listed, and can be proposed back.
+    let cut = call(addr, "secret-a", "get_timeline", json!({})).await.unwrap()["cuts"][0].clone();
+    assert!((cut["from"].as_f64().unwrap() - 2.0).abs() < 0.05, "{cut}");
+    call(addr, "secret-a", "restore_cut", json!({"media": media, "from": cut["from"], "to": cut["to"], "at": cut["timeline"]})).await.unwrap();
+    let back = call(addr, "secret-a", "get_timeline", json!({})).await.unwrap();
+    assert!((back["duration"].as_f64().unwrap() - 5.0).abs() < 0.1, "{back}");
+    assert!(call(addr, "secret-a", "restore_cut", json!({"media": media, "from": 0.0, "to": 1.0})).await.is_err());
+
     // A revoked token stops working.
     callers.revoke("secret-a");
     assert_eq!(post(addr, Some("secret-a"), &[], json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})).await.0, 401);
@@ -244,4 +252,280 @@ async fn an_agent_finds_shots_and_looks_at_frames() {
     let listed = call(addr, "secret", "get_descriptions", json!({"media": media})).await.unwrap();
     assert_eq!(listed["descriptions"].as_array().unwrap().len(), 1, "{listed}");
     assert!(call(addr, "secret", "describe_media", json!({"media": media, "start": 3.0, "end": 1.0, "text": "x"})).await.is_err());
+}
+
+#[tokio::test]
+async fn an_agent_reads_the_script() {
+    let desk = Arc::new(TestDesk::default());
+    let callers = Arc::new(Callers::default());
+    callers.allow("secret", "Claude Code");
+    let server = mcp::serve(desk.clone(), callers, 0).await.unwrap();
+    let addr = server.addr;
+
+    let none = call(addr, "secret", "read_script", json!({})).await;
+    assert!(none.is_err(), "{none:?}");
+
+    let source = "# Launch\n\nHi, I'm Kavan. _{wave at camera}_ This is the app.\n\n## Demo\n\nOpen it. [CHECK: which build?]\n";
+    let id = desk.session.lock().unwrap().add_script("Launch script", source).unwrap();
+    let before = desk.session.lock().unwrap().project().clone();
+
+    let listed = call(addr, "secret", "list_scripts", json!({})).await.unwrap();
+    assert_eq!(listed["scripts"][0]["id"], id.0);
+    assert_eq!(listed["scripts"][0]["words"], 9);
+
+    let read = call(addr, "secret", "read_script", json!({"script": id.0, "words": true})).await.unwrap();
+    assert_eq!(read["title"], "Launch");
+    assert_eq!(read["sections"][0]["spoken"], "Hi, I'm Kavan. This is the app.");
+    assert_eq!(read["sections"][1]["heading"], "Demo");
+    let cue = &read["cues"][0];
+    assert_eq!(cue["text"], "wave at camera");
+    assert_eq!((cue["afterWord"].as_u64(), cue["beforeWord"].as_u64()), (Some(2), Some(3)));
+    assert_eq!(cue["after"], "Hi, I'm Kavan.");
+    assert_eq!(read["notes"][0]["text"], "which build?");
+    assert_eq!(read["notes"][0]["after"], "This is the app. Open it.");
+    assert_eq!(read["spokenWords"][3], "This");
+
+    // The first script is the default, and reading changes nothing.
+    assert_eq!(call(addr, "secret", "read_script", json!({})).await.unwrap()["id"], id.0);
+    assert!(call(addr, "secret", "read_script", json!({"script": 999})).await.is_err());
+    assert_eq!(desk.session.lock().unwrap().project(), &before);
+    server.stop();
+}
+
+#[tokio::test]
+async fn an_agent_lines_the_script_up_with_its_takes() {
+    if !ffmpeg_available() {
+        return;
+    }
+    decode::init().unwrap();
+    let path = footage();
+    let cache = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("montague-mcp-align-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache);
+    std::fs::create_dir_all(&cache).unwrap();
+    // Two goes at the first line (the first stumbles), one at the second,
+    // and nothing of the third.
+    let said = [
+        (0.0, "Hi,"), (0.3, "I'm"), (0.6, "uh"), (0.9, "Kavan."),
+        (2.0, "Hi,"), (2.3, "I'm"), (2.6, "Kavan."),
+        (3.5, "This"), (3.8, "is"), (4.1, "the"), (4.4, "app."),
+    ];
+    let words: Vec<Word> = said.iter().map(|&(t, w)| word(t, t + 0.25, &format!(" {w}"))).collect();
+    let transcript = Transcript {
+        language: "en".into(),
+        model: "cached".into(),
+        segments: vec![Segment { start: 0.0, end: 4.65, text: " Hi, I'm uh Kavan. Hi, I'm Kavan. This is the app.".into(), words }],
+    };
+    let key = montague_lib::index::cache_key(&path).unwrap();
+    std::fs::write(cache.join(format!("{key}.cached.json")), serde_json::to_vec(&Some(&transcript)).unwrap()).unwrap();
+    let transcripts = Transcripts::start(cache.clone(), |_| {});
+    transcripts.set_model(Some(("cached".into(), "/nowhere/model.bin".into())));
+
+    let desk = Arc::new(TestDesk { transcripts: Some(transcripts.clone()), ..TestDesk::default() });
+    let callers = Arc::new(Callers::default());
+    callers.allow("secret", "Claude Code");
+    let server = mcp::serve(desk.clone(), callers, 0).await.unwrap();
+    let addr = server.addr;
+
+    assert!(call(addr, "secret", "align_script", json!({})).await.unwrap_err().contains("no scripts"));
+    let source = "Hi, I'm Kavan. _{wave}_ This is the app.\n\nAnd this was never recorded.";
+    desk.session.lock().unwrap().add_script("Launch", source).unwrap();
+    assert!(call(addr, "secret", "align_script", json!({})).await.unwrap_err().contains("footage"));
+    desk.session.lock().unwrap().import(&[decode::probe(&path).unwrap()]).unwrap();
+    transcripts.request(&path);
+    assert_eq!(transcripts.wait(&path, std::time::Duration::from_secs(10)), Some(Status::Ready));
+    let before = desk.session.lock().unwrap().project().clone();
+
+    let aligned = call(addr, "secret", "align_script", json!({})).await.unwrap();
+    let sentences = aligned["sentences"].as_array().unwrap();
+    assert_eq!(sentences.len(), 3, "{aligned}");
+    let first = &sentences[0];
+    assert_eq!(first["text"], "Hi, I'm Kavan.");
+    assert_eq!(first["cuesAfter"], json!([1]));
+    let takes = first["takes"].as_array().unwrap();
+    assert_eq!(takes.len(), 2, "{first}");
+    assert_eq!(takes[0]["start"], 0.0);
+    assert!(takes[0]["flags"].as_array().unwrap().iter().any(|f| f == "adds: uh"), "{}", takes[0]);
+    assert_eq!(takes[1]["start"], 2.0);
+    // The clean second go is the one to use.
+    assert_eq!(first["best"], takes[1]["take"]);
+    assert_eq!(sentences[1]["takes"][0]["end"], 4.65);
+    assert_eq!(aligned["unsaid"], json!([2]));
+    assert_eq!(aligned["notTranscribed"], json!([]));
+    assert_eq!(desk.session.lock().unwrap().project(), &before, "lining up changes nothing");
+
+    // A take that isn't one of the sentence's is refused, and nothing is proposed.
+    let wrong = json!({ "picks": [{ "sentence": 0, "take": sentences[1]["takes"][0]["take"] }] });
+    assert!(call(addr, "secret", "assemble", wrong).await.unwrap_err().contains("isn't a take of sentence 0"));
+    assert!(desk.session.lock().unwrap().changesets().is_empty());
+
+    // The clean take of the first line, then the second line; given in any order.
+    let picks = json!({ "picks": [
+        { "sentence": 1, "take": sentences[1]["takes"][0]["take"] },
+        { "sentence": 0, "take": takes[1]["take"], "reason": "no stumble" },
+    ] });
+    let done = call(addr, "secret", "assemble", picks).await.unwrap();
+    assert_eq!(done["proposed"], 2, "{done}");
+    assert_eq!(done["skipped"], json!([2]));
+    let timeline = call(addr, "secret", "get_timeline", json!({})).await.unwrap();
+    assert_eq!(timeline["changeset"]["title"], "First cut of Launch");
+    let labels: Vec<&str> = timeline["changeset"]["proposals"].as_array().unwrap().iter().map(|p| p["label"].as_str().unwrap()).collect();
+    assert_eq!(labels, vec!["“Hi, I'm Kavan.” from 0:02.0 · no stumble", "“This is the app.” from 0:03.5"]);
+    // After the footage already there (0–6 s): each take trimmed to its
+    // words with 0.2 s either side, and the 0.65 s pause between them
+    // closed up, so they're two clips.
+    let clips = timeline["tracks"][0]["clips"].as_array().unwrap();
+    let shown: Vec<(f64, f64, f64)> = clips[1..]
+        .iter()
+        .map(|c| (c["start"].as_f64().unwrap(), c["sourceIn"].as_f64().unwrap(), c["sourceOut"].as_f64().unwrap()))
+        .collect();
+    let near = |a: f64, b: f64| (a - b).abs() <= 0.04 + 1e-9;
+    assert_eq!(shown.len(), 2, "{shown:?}");
+    assert!(near(shown[0].0, 6.0) && near(shown[0].1, 1.8) && near(shown[0].2, 3.05), "{shown:?}");
+    assert!(near(shown[1].0, 6.0 + 1.25) && near(shown[1].1, 3.3) && near(shown[1].2, 4.85), "{shown:?}");
+    // The cue after "Kavan." is marked where it was said (2.85 s into the
+    // file), and shows wherever a clip plays that moment: in the footage
+    // already there, and in the first placed take.
+    let markers = timeline["markers"].as_array().unwrap();
+    assert_eq!(markers.len(), 1, "{markers:?}");
+    assert_eq!(markers[0]["label"], "wave");
+    assert_eq!(markers[0]["cue"]["number"], 1);
+    assert!(near(markers[0]["at"].as_f64().unwrap(), 2.85));
+    let at: Vec<f64> = markers[0]["timeline"].as_array().unwrap().iter().map(|t| t.as_f64().unwrap()).collect();
+    assert!(at.len() == 2 && near(at[0], 2.85) && near(at[1], 6.0 + 1.05), "{at:?}");
+
+    // Called a beat, the cue keeps a second of silence after "Kavan.": as
+    // much as there is before "This" at 3.5 s, so the two lines run on
+    // in one clip.
+    let id = desk.session.lock().unwrap().changesets()[0].id;
+    desk.session.lock().unwrap().reject_changeset(id).unwrap();
+    let wrong = json!({ "cues": [{ "number": 1, "type": "text", "plan": "Hi", "hold": 1.0 }] });
+    assert!(call(addr, "secret", "set_cues", wrong).await.unwrap_err().contains("only pacing"));
+    let beat = json!({ "cues": [{ "number": 1, "type": "pacing", "plan": "Hold a second", "hold": 1.0 }] });
+    call(addr, "secret", "set_cues", beat).await.unwrap();
+    let read = call(addr, "secret", "read_script", json!({})).await.unwrap();
+    assert_eq!(read["cues"][0]["type"], "pacing", "{read}");
+    assert_eq!(read["cues"][0]["hold"], 1.0);
+    let picks = json!({ "picks": [
+        { "sentence": 0, "take": takes[1]["take"] },
+        { "sentence": 1, "take": sentences[1]["takes"][0]["take"] },
+    ] });
+    call(addr, "secret", "assemble", picks).await.unwrap();
+    let timeline = call(addr, "secret", "get_timeline", json!({})).await.unwrap();
+    let clips = timeline["tracks"][0]["clips"].as_array().unwrap();
+    assert_eq!(clips.len(), 2, "{clips:?}");
+    assert!(near(clips[1]["sourceIn"].as_f64().unwrap(), 1.8) && near(clips[1]["sourceOut"].as_f64().unwrap(), 4.85), "{clips:?}");
+    // Nothing is applied until the user says so.
+    assert!(desk.session.lock().unwrap().project().cues.is_empty());
+
+    // Called a screen recording, the cue wants a shot: assembling the line
+    // again leaves a placeholder for it, on a new track above the footage.
+    let screen = json!({ "cues": [{ "number": 1, "type": "screen", "plan": "Needs a recording from you", "length": 1.0 }] });
+    call(addr, "secret", "set_cues", screen).await.unwrap();
+    let list = call(addr, "secret", "get_shot_list", json!({})).await.unwrap();
+    assert_eq!(list["shots"][0]["placeholders"], json!([]), "{list}");
+    call(addr, "secret", "assemble", json!({ "picks": [{ "sentence": 0, "take": takes[1]["take"] }] })).await.unwrap();
+    let list = call(addr, "secret", "get_shot_list", json!({})).await.unwrap();
+    let shot = &list["shots"][0];
+    assert_eq!((shot["cue"].clone(), shot["type"].clone(), shot["length"].clone()), (json!(1), json!("screen"), json!(1.0)), "{list}");
+    let slots = shot["placeholders"].as_array().unwrap();
+    assert_eq!(slots.len(), 1, "{list}");
+    assert_eq!(slots[0]["filled"], false);
+    let timeline = call(addr, "secret", "get_timeline", json!({})).await.unwrap();
+    assert_eq!(timeline["tracks"][0]["name"], "V2", "{timeline}");
+    // The talking footage can't fill its own placeholder.
+    let own = json!({ "marker": slots[0]["marker"], "media": timeline["media"][0]["id"] });
+    call(addr, "secret", "fill_shot", own).await.unwrap();
+    let list = call(addr, "secret", "get_shot_list", json!({})).await.unwrap();
+    assert_eq!(list["shots"][0]["placeholders"][0]["filled"], false);
+
+    server.stop();
+    transcripts.stop();
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
+#[tokio::test]
+async fn an_agent_lays_a_picture_on_top_and_places_it() {
+    if !ffmpeg_available() {
+        return;
+    }
+    decode::init().unwrap();
+    let path = footage();
+    let logo = path.with_file_name("logo.png");
+    let status = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=white:size=64x64", "-frames:v", "1", "-update", "1"])
+        .arg(&logo)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let desk = Arc::new(TestDesk::default());
+    desk.session.lock().unwrap().import(&[decode::probe(&path).unwrap(), decode::probe(&logo).unwrap()]).unwrap();
+    let callers = Arc::new(Callers::default());
+    callers.allow("secret", "Agent");
+    let server = mcp::serve(desk.clone(), callers, 0).await.unwrap();
+    let addr = server.addr;
+    let timeline = call(addr, "secret", "get_timeline", json!({})).await.unwrap();
+    let still = timeline["media"].as_array().unwrap().iter().find(|m| m["still"] == true).unwrap().clone();
+    assert_eq!(still["aspect"], 1.0, "{still}");
+    let looks = |content: &Value| content["content"][1]["data"].as_str().unwrap().to_string();
+    let bare = looks(&call_raw(addr, "secret", "get_frames", json!({"times": [1.0], "width": 160})).await);
+
+    call(addr, "secret", "place_on_top", json!({"media": still["id"], "at": 0.5, "length": 2.0})).await.unwrap();
+    let timeline = call(addr, "secret", "get_timeline", json!({})).await.unwrap();
+    let clip = timeline["tracks"][0]["clips"][0].clone();
+    assert_eq!((clip["start"].clone(), clip["end"].clone(), clip["picture"].clone()), (json!(0.52), json!(2.52), Value::Null), "{timeline}");
+    let placed = json!({"clips": [clip["id"]], "x": 0.35, "y": -0.3, "scale": 0.25, "crop": {"left": 0.1}});
+    call(addr, "secret", "set_picture", placed).await.unwrap();
+    let timeline = call(addr, "secret", "get_timeline", json!({})).await.unwrap();
+    let picture = &timeline["tracks"][0]["clips"][0]["picture"];
+    assert_eq!((picture["x"].clone(), picture["scale"].clone(), picture["crop"]["left"].clone()), (json!(0.35), json!(0.25), json!(0.1)), "{picture}");
+    // The agent sees the two together.
+    let both = call_raw(addr, "secret", "get_frames", json!({"times": [1.0], "width": 160})).await;
+    assert_ne!(both["isError"], json!(true), "{both}");
+    assert_ne!(looks(&both), bare);
+    // Colour, seen in the picture too.
+    let id = clip["id"].clone();
+    call(addr, "secret", "set_colour", json!({"clips": [id], "exposure": -2.0, "saturation": 0.3})).await.unwrap();
+    call(addr, "secret", "set_colour", json!({"clips": [id], "exposure": -3.0, "reset": true})).await.unwrap();
+    let timeline = call(addr, "secret", "get_timeline", json!({})).await.unwrap();
+    let colour = &timeline["tracks"][0]["clips"][0]["colour"];
+    assert_eq!((colour["exposure"].clone(), colour["saturation"].clone()), (json!(-3.0), json!(0.0)), "{timeline}");
+    assert_ne!(looks(&call_raw(addr, "secret", "get_frames", json!({"times": [1.0], "width": 160})).await), looks(&both));
+    // A clip that isn't there is refused; nothing is applied yet.
+    assert!(call(addr, "secret", "set_picture", json!({"clips": [999], "x": 0.1})).await.is_err());
+    assert_eq!(desk.session.lock().unwrap().project().tracks.iter().filter(|t| t.name.starts_with('V')).count(), 1);
+    server.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_put_words_on_screen() {
+    let desk = Arc::new(TestDesk::default());
+    let callers = Arc::new(Callers::default());
+    callers.allow("secret", "Agent");
+    let server = mcp::serve(desk.clone(), callers, 0).await.unwrap();
+    let addr = server.addr;
+    let asked = json!({"text": "Kavan", "at": 1.0, "style": "lowerThird", "look": {"color": "#ff8800", "align": "right"}});
+    call(addr, "secret", "add_title", asked).await.unwrap();
+    let title_of = |timeline: &Value| timeline["tracks"].as_array().unwrap().iter().flat_map(|t| t["clips"].as_array().unwrap().clone()).find(|c| !c["title"].is_null()).unwrap();
+    let clip = title_of(&call(addr, "secret", "get_timeline", json!({})).await.unwrap());
+    assert_eq!((clip["media"].clone(), clip["start"].clone(), clip["end"].clone()), (Value::Null, json!(1.0), json!(5.0)), "{clip}");
+    let title = &clip["title"];
+    assert_eq!((title["text"].clone(), title["detail"].clone(), title["color"].clone(), title["align"].clone()), (json!("Kavan"), json!(""), json!("#ff8800"), json!("right")));
+
+    call(addr, "secret", "set_title", json!({"clips": [clip["id"]], "detail": "Editor", "look": {"size": 0.08}})).await.unwrap();
+    let title = title_of(&call(addr, "secret", "get_timeline", json!({})).await.unwrap())["title"].clone();
+    assert_eq!((title["text"].clone(), title["detail"].clone(), title["size"].clone()), (json!("Kavan"), json!("Editor"), json!(0.08)));
+    let refused = call(addr, "secret", "set_title", json!({"clips": [clip["id"]], "look": {"color": "orange"}})).await;
+    assert!(refused.is_err(), "{refused:?}");
+    let seen = call_raw(addr, "secret", "get_frames", json!({"times": [2.0], "width": 160})).await;
+    assert_ne!(seen["isError"], json!(true), "{seen}");
+
+    // It fades in, then not.
+    let asked = json!({"clips": [clip["id"]], "edge": "start", "kind": "dissolve", "length": 1.0});
+    call(addr, "secret", "set_transition", asked).await.unwrap();
+    let faded = title_of(&call(addr, "secret", "get_timeline", json!({})).await.unwrap());
+    let expected = json!({"kind": "dissolve", "start": 1.0, "end": 2.0, "betweenClips": false, "direction": null, "color": null});
+    assert_eq!((&faded["transitionIn"], &faded["transitionOut"]), (&expected, &Value::Null));
+    call(addr, "secret", "set_transition", json!({"clips": [clip["id"]], "edge": "start", "kind": "cut"})).await.unwrap();
+    assert_eq!(title_of(&call(addr, "secret", "get_timeline", json!({})).await.unwrap())["transitionIn"], Value::Null);
+    server.stop();
 }

@@ -1,7 +1,10 @@
-//! Renders the timeline to an MP4 file: the same picture the preview shows
-//! (the top video clip at each frame, black in gaps), scaled to the project's
-//! size, and the same sound mix, encoded as H.264 and AAC. Independent of
-//! Tauri, so it is tested headless.
+//! Renders the timeline to a video or sound file: the same picture the
+//! preview shows, at the project's size or another, and the same sound mix.
+//! Independent of Tauri, so it is tested headless.
+//!
+//! A timeline with clips to blend, move or resize is drawn by the preview's
+//! own renderer. One where every frame is a single clip fitted in the frame
+//! only needs scaling, which works without a GPU.
 //!
 //! The file is written under a temporary name next to the destination and
 //! renamed only once it is complete, so a cancelled or failed export never
@@ -19,23 +22,37 @@ use ffmpeg::{ChannelLayout, Dictionary, Packet, Rational, codec, encoder, format
 use crate::preview::audio::AudioSource;
 use crate::preview::timeline_audio::TimelineAudio;
 use crate::preview::timeline_video::TimelineVideo;
-use crate::preview::{VideoFrame, decode};
+use crate::preview::renderer::Compositor;
+use crate::preview::{Picture, VideoFrame, decode};
 use crate::project::time::FLICKS_PER_SECOND;
-use crate::project::Project;
+use crate::project::{Placement, Project, Rate, Time, TrackKind};
 
 const SAMPLE_RATE: u32 = 48_000;
 const CHANNELS: u16 = 2;
 const AUDIO_BIT_RATE: usize = 192_000;
+const MP3_BIT_RATE: usize = 256_000;
+/// The shorter side of the biggest and smallest pictures written.
+const SIDES: std::ops::RangeInclusive<u32> = 16..=4320;
+/// The most pixels on the longer side.
+const LONGEST: u32 = 16_384;
 
 #[derive(Debug)]
 pub enum ExportError {
     /// The timeline has nothing on it.
     Empty,
-    /// No H.264 or AAC encoder in this FFmpeg build.
+    /// Nothing is left between the start and end asked for.
+    EmptyRange,
+    /// Too big or too small a picture.
+    BadSize(u32),
+    /// No encoder for the format in this FFmpeg build.
     NoEncoder(&'static str),
     /// The output is one of the project's own media files.
     WouldOverwriteSource(PathBuf),
     Cancelled,
+    /// A LUT can't be read, and why.
+    Lut(String),
+    /// The layers couldn't be drawn.
+    Draw(String),
     Ffmpeg(ffmpeg::Error),
     Io(std::io::Error),
 }
@@ -44,11 +61,15 @@ impl fmt::Display for ExportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ExportError::Empty => f.write_str("the timeline is empty"),
+            ExportError::EmptyRange => f.write_str("there is nothing on the timeline in that range"),
+            ExportError::BadSize(side) => write!(f, "the picture can't be {side} pixels on its shorter side"),
             ExportError::NoEncoder(what) => write!(f, "FFmpeg has no {what} encoder"),
             ExportError::WouldOverwriteSource(p) => {
                 write!(f, "{} is used in the project, so the export can't replace it", p.display())
             }
             ExportError::Cancelled => f.write_str("export cancelled"),
+            ExportError::Lut(e) => f.write_str(e),
+            ExportError::Draw(e) => write!(f, "couldn't draw the picture: {e}"),
             ExportError::Ffmpeg(e) => write!(f, "FFmpeg: {e}"),
             ExportError::Io(e) => e.fmt(f),
         }
@@ -69,25 +90,156 @@ impl From<std::io::Error> for ExportError {
     }
 }
 
+/// What kind of file to write.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Format {
+    /// H.264 and AAC in an MP4, which plays anywhere.
+    #[default]
+    H264,
+    /// HEVC and AAC in an MP4: smaller, but older players can't open it.
+    Hevc,
+    /// ProRes 422 and uncompressed sound in a MOV, for editing further.
+    ProRes,
+    /// Only the sound: AAC.
+    M4a,
+    Mp3,
+    /// Uncompressed, 24 bits.
+    Wav,
+}
+
+impl Format {
+    const ALL: [Format; 6] = [Format::H264, Format::Hevc, Format::ProRes, Format::M4a, Format::Mp3, Format::Wav];
+
+    /// The formats this FFmpeg build has encoders for.
+    pub fn available() -> Vec<Format> {
+        if decode::init().is_err() {
+            return Vec::new();
+        }
+        let can = |f: &Format| f.sound_encoder().is_some() && (!f.has_picture() || f.picture_encoder().is_some());
+        Self::ALL.into_iter().filter(can).collect()
+    }
+
+    fn has_picture(self) -> bool {
+        matches!(self, Format::H264 | Format::Hevc | Format::ProRes)
+    }
+
+    fn uncompressed_sound(self) -> bool {
+        matches!(self, Format::ProRes | Format::Wav)
+    }
+
+    fn muxer(self) -> &'static str {
+        match self {
+            Format::H264 | Format::Hevc => "mp4",
+            Format::ProRes => "mov",
+            Format::M4a => "ipod",
+            Format::Mp3 => "mp3",
+            Format::Wav => "wav",
+        }
+    }
+
+    fn codec_name(self) -> &'static str {
+        match self {
+            Format::Hevc => "HEVC",
+            Format::ProRes => "ProRes",
+            _ => "H.264",
+        }
+    }
+
+    fn sound_codec_name(self) -> &'static str {
+        match self {
+            Format::Mp3 => "MP3",
+            f if f.uncompressed_sound() => "PCM",
+            _ => "AAC",
+        }
+    }
+
+    fn picture_encoder(self) -> Option<(ffmpeg::Codec, String)> {
+        match self {
+            Format::Hevc => find(&["libx265", "hevc_videotoolbox"], Some(codec::Id::HEVC)),
+            Format::ProRes => find(&["prores_ks"], None),
+            _ => find(&["libx264", "h264_videotoolbox"], Some(codec::Id::H264)),
+        }
+    }
+
+    fn sound_encoder(self) -> Option<(ffmpeg::Codec, String)> {
+        match self {
+            Format::Mp3 => find(&["libmp3lame"], None),
+            f if f.uncompressed_sound() => find(&["pcm_s24le"], None),
+            _ => find(&[], Some(codec::Id::AAC)),
+        }
+    }
+}
+
+/// The first of the `named` encoders there is, or else any for `id`.
+fn find(named: &[&str], id: Option<codec::Id>) -> Option<(ffmpeg::Codec, String)> {
+    let named = named.iter().find_map(|name| encoder::find_by_name(name));
+    named.or_else(|| id.and_then(encoder::find)).map(|c| (c, c.name().to_string()))
+}
+
+/// How good the picture is, against how big the file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Quality {
+    /// Hard to tell from the original.
+    #[default]
+    High,
+    Good,
+    Small,
+}
+
+impl Quality {
+    fn pick<T>(self, high: T, good: T, small: T) -> T {
+        match self {
+            Quality::High => high,
+            Quality::Good => good,
+            Quality::Small => small,
+        }
+    }
+}
+
+/// What to write. The default is the whole timeline at the project's size, as
+/// a high quality MP4.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Options {
+    pub format: Format,
+    pub quality: Quality,
+    /// The picture's shorter side in pixels, such as 1080, keeping its shape;
+    /// the project's own size when not given.
+    pub short_side: Option<u32>,
+    /// Where on the timeline to start and end, in seconds.
+    pub from: Option<f64>,
+    pub to: Option<f64>,
+}
+
 /// What was written.
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Exported {
     pub path: PathBuf,
+    /// Pictures written, and their size; zero for only sound.
     pub frames: u64,
     pub width: u32,
     pub height: u32,
-    /// The H.264 encoder used, e.g. `libx264`.
+    /// The encoder used, e.g. `libx264`.
     pub encoder: String,
 }
 
-/// Renders `project` to `out` as MP4. `progress` gets the fraction done
-/// (0 to 1) after every frame and returns false to cancel.
-pub fn export(project: Arc<Project>, out: &Path, progress: &mut dyn FnMut(f64) -> bool) -> Result<Exported, ExportError> {
+/// Renders `project` to `out` as `options` say. `progress` gets the fraction done
+/// (0 to 1) as it goes and returns false to cancel.
+pub fn export(project: Arc<Project>, out: &Path, options: &Options, progress: &mut dyn FnMut(f64) -> bool) -> Result<Exported, ExportError> {
     decode::init()?;
     let duration = project.duration();
     if duration.0 <= 0 {
         return Err(ExportError::Empty);
+    }
+    if let Some(side) = options.short_side {
+        let (w, h) = (project.settings.width, project.settings.height);
+        let long = f64::from(w.max(h)) / f64::from(w.min(h)) * f64::from(side);
+        if !SIDES.contains(&side) || long > f64::from(LONGEST) {
+            return Err(ExportError::BadSize(side));
+        }
     }
     let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
@@ -96,8 +248,9 @@ pub fn export(project: Arc<Project>, out: &Path, progress: &mut dyn FnMut(f64) -
     if let Some(m) = project.media.values().find(|m| same(&m.path, out)) {
         return Err(ExportError::WouldOverwriteSource(m.path.clone()));
     }
+    crate::preview::lut::check(&project).map_err(ExportError::Lut)?;
     let partial = partial_path(out);
-    let result = write(project, &partial, progress);
+    let result = write(project, &partial, options, progress);
     match result {
         Ok(mut exported) => {
             std::fs::rename(&partial, out)?;
@@ -117,172 +270,385 @@ fn partial_path(out: &Path) -> PathBuf {
     out.with_file_name(format!(".{name}.part"))
 }
 
-fn write(project: Arc<Project>, path: &Path, progress: &mut dyn FnMut(f64) -> bool) -> Result<Exported, ExportError> {
-    let settings = project.settings.clone();
-    // 4:2:0 needs even dimensions.
-    let width = (settings.width & !1).max(2);
-    let height = (settings.height & !1).max(2);
-    let rate = settings.rate;
-    let frame_tb = Rational(rate.den as i32, rate.num as i32);
-    let duration = project.duration();
-    let frames = (duration.0 + rate.frame().0 - 1).div_euclid(rate.frame().0) as u64;
-    let total_samples = (i128::from(duration.0) * i128::from(SAMPLE_RATE) / i128::from(FLICKS_PER_SECOND)) as i64;
-
-    let mut octx = format::output_as(path, "mp4")?;
-    let global_header = octx.format().flags().contains(format::Flags::GLOBAL_HEADER);
-
-    // Picture.
-    let (video_codec, encoder_name) = ["libx264", "h264_videotoolbox"]
-        .into_iter()
-        .find_map(|name| encoder::find_by_name(name).map(|c| (c, name.to_string())))
-        .or_else(|| encoder::find(codec::Id::H264).map(|c| (c, c.name().to_string())))
-        .ok_or(ExportError::NoEncoder("H.264"))?;
-    let video_index = octx.add_stream(video_codec)?.index();
-    let mut video = codec::context::Context::new_with_codec(video_codec).encoder().video()?;
-    video.set_width(width);
-    video.set_height(height);
-    video.set_format(Pixel::YUV420P);
-    video.set_time_base(frame_tb);
-    video.set_frame_rate(Some(Rational(rate.num as i32, rate.den as i32)));
-    video.set_colorspace(ffmpeg::color::Space::BT709);
-    video.set_color_range(ffmpeg::color::Range::MPEG);
-    if global_header {
-        video.set_flags(codec::Flags::GLOBAL_HEADER);
+fn write(mut project: Arc<Project>, path: &Path, options: &Options, progress: &mut dyn FnMut(f64) -> bool) -> Result<Exported, ExportError> {
+    let rate = project.settings.rate;
+    let span = Span::of(&project, options)?;
+    let (width, height) = size(&project, options.short_side);
+    // Drawn at the size it is written, so titles stay sharp.
+    if (width, height) != (project.settings.width, project.settings.height) {
+        let settings = &mut Arc::make_mut(&mut project).settings;
+        (settings.width, settings.height) = (width, height);
     }
-    let mut options = Dictionary::new();
-    if encoder_name == "libx264" {
-        options.set("crf", "18");
-        options.set("preset", "medium");
-    } else {
-        // Hardware encoders take a bit rate: about 0.15 bits per pixel.
-        video.set_bit_rate((f64::from(width * height) * rate.fps() * 0.15) as usize);
-    }
-    let mut video = video.open_with(options)?;
-    octx.stream_mut(video_index).ok_or(ffmpeg::Error::StreamNotFound)?.set_parameters(&video);
 
-    // Sound.
-    let audio_codec = encoder::find(codec::Id::AAC).ok_or(ExportError::NoEncoder("AAC"))?;
-    let audio_index = octx.add_stream(audio_codec)?.index();
-    let mut audio = codec::context::Context::new_with_codec(audio_codec).encoder().audio()?;
-    audio.set_rate(SAMPLE_RATE as i32);
-    audio.set_channel_layout(ChannelLayout::STEREO);
-    audio.set_format(Sample::F32(sample::Type::Planar));
-    audio.set_bit_rate(AUDIO_BIT_RATE);
-    audio.set_time_base(Rational(1, SAMPLE_RATE as i32));
-    if global_header {
-        audio.set_flags(codec::Flags::GLOBAL_HEADER);
-    }
-    let mut audio = audio.open_with(Dictionary::new())?;
-    octx.stream_mut(audio_index).ok_or(ffmpeg::Error::StreamNotFound)?.set_parameters(&audio);
-    let audio_frame_size = (audio.frame_size() as usize).max(1);
-
+    let mut octx = format::output_as(path, options.format.muxer())?;
+    let mut picture = match options.format.has_picture() {
+        true => Some(PictureOut::new(&mut octx, options, width, height, rate)?),
+        false => None,
+    };
+    let mut sound = SoundOut::new(&mut octx, project.clone(), options.format, &span)?;
     let mut header = Dictionary::new();
-    header.set("movflags", "+faststart");
+    if options.format.muxer() != "wav" && options.format.muxer() != "mp3" {
+        header.set("movflags", "+faststart");
+    }
     octx.write_header_with(header)?;
-    let video_stream_tb = octx.stream(video_index).ok_or(ffmpeg::Error::StreamNotFound)?.time_base();
-    let audio_stream_tb = octx.stream(audio_index).ok_or(ffmpeg::Error::StreamNotFound)?.time_base();
 
-    let mut pictures = TimelineVideo::new(project.clone());
-    let mut sound = TimelineAudio::new(project, SAMPLE_RATE, CHANNELS);
-    sound.seek(0.0)?;
-    let mut scaler = Scaler::default();
-    let mut pending: Vec<f32> = Vec::new();
-    let mut samples_written: i64 = 0;
-    let mut sound_ended = false;
-    let mut packet = Packet::empty();
+    let mut index: u64 = 0;
+    // Sound up to the end of the frames so far, level with the picture so
+    // the muxer can interleave without buffering the whole file.
+    let until = |index: u64| (i128::from(index) * i128::from(rate.den) * i128::from(SAMPLE_RATE) / i128::from(rate.num)) as i64;
+    if let Some(picture) = &mut picture {
+        let mut painter = Painter::new(&project, width, height);
+        let mut pictures = TimelineVideo::new(project);
+        // The middle of the frame, clear of rounding.
+        let start = (span.start + Time(rate.frame().0 / 2)).as_secs_f64();
+        let mut shown = pictures.seek(start, &|| false)?;
+        while let Some(s) = shown {
+            if index >= span.frames {
+                break;
+            }
+            painter.paint(s.picture, &mut picture.frame)?;
+            picture.send(index as i64, &mut octx)?;
+            index += 1;
+            sound.encode(until(index), false, &mut octx)?;
+            if !progress(index as f64 / span.frames as f64) {
+                return Err(ExportError::Cancelled);
+            }
+            shown = pictures.next(None)?;
+        }
+    } else {
+        // Every so often is enough to say how far along it is.
+        while index < span.frames {
+            index = (index + 30).min(span.frames);
+            sound.encode(until(index), false, &mut octx)?;
+            if !progress(index as f64 / span.frames as f64) {
+                return Err(ExportError::Cancelled);
+            }
+        }
+    }
+    sound.encode(sound.total, true, &mut octx)?;
+    if let Some(picture) = &mut picture {
+        picture.finish(&mut octx)?;
+    }
+    sound.finish(&mut octx)?;
+    octx.write_trailer()?;
+    let (width, height, frames, encoder) = match picture {
+        Some(p) => (width, height, index, p.name),
+        None => (0, 0, 0, sound.name),
+    };
+    Ok(Exported { path: path.to_path_buf(), frames, width, height, encoder })
+}
 
-    let mut drain_video = |video: &mut encoder::Video, octx: &mut format::context::Output| -> Result<(), ffmpeg::Error> {
-        while video.receive_packet(&mut packet).is_ok() {
+/// The part of the timeline to write.
+struct Span {
+    start: Time,
+    end: Time,
+    frames: u64,
+}
+
+impl Span {
+    fn of(project: &Project, options: &Options) -> Result<Self, ExportError> {
+        let rate = project.settings.rate;
+        let duration = project.duration();
+        // Far past any timeline, and nowhere near overflowing.
+        let frame = |t: f64| Time::from_frames((t.clamp(0.0, 1e6) * rate.fps()).round() as i64, rate);
+        let start = options.from.map_or(Time::ZERO, frame);
+        let end = options.to.map_or(duration, frame).min(duration);
+        if end <= start {
+            return Err(ExportError::EmptyRange);
+        }
+        let frames = ((end - start).0 + rate.frame().0 - 1).div_euclid(rate.frame().0) as u64;
+        Ok(Self { start, end, frames })
+    }
+}
+
+/// The picture's size: the project's, or scaled to `short_side`. 4:2:0 needs
+/// even dimensions.
+fn size(project: &Project, short_side: Option<u32>) -> (u32, u32) {
+    let (w, h) = (project.settings.width, project.settings.height);
+    let scale = short_side.map_or(1.0, |s| f64::from(s) / f64::from(w.min(h)));
+    let even = |v: u32| {
+        if scale == 1.0 { (v & !1).max(2) } else { ((f64::from(v) * scale / 2.0).round() as u32 * 2).max(2) }
+    };
+    (even(w), even(h))
+}
+
+/// The picture on its way into the file.
+struct PictureOut {
+    encoder: encoder::Video,
+    name: String,
+    stream: usize,
+    time_base: Rational,
+    /// What the next picture is drawn into.
+    frame: frame::Video,
+    /// For encoders that take another pixel format.
+    convert: Option<(scaling::Context, frame::Video)>,
+    packet: Packet,
+}
+
+impl PictureOut {
+    fn new(octx: &mut format::context::Output, options: &Options, width: u32, height: u32, rate: Rate) -> Result<Self, ExportError> {
+        let (codec, name) = options.format.picture_encoder().ok_or(ExportError::NoEncoder(options.format.codec_name()))?;
+        let global_header = octx.format().flags().contains(format::Flags::GLOBAL_HEADER);
+        let stream = octx.add_stream(codec)?.index();
+        let time_base = Rational(rate.den as i32, rate.num as i32);
+        let pixel = if options.format == Format::ProRes { Pixel::YUV422P10LE } else { Pixel::YUV420P };
+        let mut encoder = codec::context::Context::new_with_codec(codec).encoder().video()?;
+        encoder.set_width(width);
+        encoder.set_height(height);
+        encoder.set_format(pixel);
+        encoder.set_time_base(time_base);
+        encoder.set_frame_rate(Some(Rational(rate.num as i32, rate.den as i32)));
+        encoder.set_colorspace(ffmpeg::color::Space::BT709);
+        encoder.set_color_range(ffmpeg::color::Range::MPEG);
+        if global_header {
+            encoder.set_flags(codec::Flags::GLOBAL_HEADER);
+        }
+        let mut settings = Dictionary::new();
+        let quality = options.quality;
+        match name.as_str() {
+            "libx264" => {
+                settings.set("crf", quality.pick("18", "22", "27"));
+                settings.set("preset", "medium");
+            }
+            "libx265" => {
+                settings.set("crf", quality.pick("20", "24", "29"));
+                settings.set("preset", "medium");
+                settings.set("x265-params", "log-level=error");
+            }
+            // 422 HQ, 422 and 422 LT.
+            "prores_ks" => settings.set("profile", quality.pick("3", "2", "1")),
+            _ => {
+                // Hardware encoders take a bit rate, in bits per pixel. HEVC
+                // needs fewer for the same picture.
+                let bits = quality.pick(0.15, 0.09, 0.04) * if options.format == Format::Hevc { 0.65 } else { 1.0 };
+                encoder.set_bit_rate((f64::from(width) * f64::from(height) * rate.fps() * bits) as usize);
+            }
+        }
+        let encoder = encoder.open_with(settings)?;
+        let mut out = octx.stream_mut(stream).ok_or(ffmpeg::Error::StreamNotFound)?;
+        out.set_parameters(&encoder);
+        if options.format == Format::Hevc {
+            // Apple's players only open HEVC under this name.
+            // SAFETY: the stream and its parameters belong to `octx`, which
+            // is borrowed for the call.
+            unsafe { (*(*out.as_mut_ptr()).codecpar).codec_tag = u32::from_le_bytes(*b"hvc1") };
+        }
+        let tagged = |pixel| {
+            let mut f = frame::Video::new(pixel, width, height);
+            f.set_color_space(ffmpeg::color::Space::BT709);
+            f.set_color_range(ffmpeg::color::Range::MPEG);
+            f
+        };
+        let convert = match pixel {
+            Pixel::YUV420P => None,
+            _ => Some((scaling::Context::get(Pixel::YUV420P, width, height, pixel, width, height, scaling::Flags::BICUBIC)?, tagged(pixel))),
+        };
+        Ok(Self { encoder, name, stream, time_base, frame: tagged(Pixel::YUV420P), convert, packet: Packet::empty() })
+    }
+
+    /// Encodes `frame` as frame `index` of the file.
+    fn send(&mut self, index: i64, octx: &mut format::context::Output) -> Result<(), ffmpeg::Error> {
+        let frame = match &mut self.convert {
+            Some((scaler, converted)) => {
+                scaler.run(&self.frame, converted)?;
+                converted
+            }
+            None => &mut self.frame,
+        };
+        frame.set_pts(Some(index));
+        self.encoder.send_frame(frame)?;
+        self.drain(octx)
+    }
+
+    fn finish(&mut self, octx: &mut format::context::Output) -> Result<(), ffmpeg::Error> {
+        self.encoder.send_eof()?;
+        self.drain(octx)
+    }
+
+    fn drain(&mut self, octx: &mut format::context::Output) -> Result<(), ffmpeg::Error> {
+        let to = octx.stream(self.stream).ok_or(ffmpeg::Error::StreamNotFound)?.time_base();
+        while self.encoder.receive_packet(&mut self.packet).is_ok() {
             // Encoders leave the duration unset when the frame doesn't carry
             // one; without it the MP4 edit list ends a frame early and
             // players drop the last frame.
-            if packet.duration() <= 0 {
-                packet.set_duration(1);
+            if self.packet.duration() <= 0 {
+                self.packet.set_duration(1);
             }
-            packet.set_stream(video_index);
-            packet.rescale_ts(frame_tb, video_stream_tb);
-            packet.write_interleaved(octx)?;
+            self.packet.set_stream(self.stream);
+            self.packet.rescale_ts(self.time_base, to);
+            self.packet.write_interleaved(octx)?;
         }
         Ok(())
-    };
-    let mut audio_packet = Packet::empty();
-    let mut drain_audio = |audio: &mut encoder::Audio, octx: &mut format::context::Output| -> Result<(), ffmpeg::Error> {
-        while audio.receive_packet(&mut audio_packet).is_ok() {
-            audio_packet.set_stream(audio_index);
-            audio_packet.rescale_ts(Rational(1, SAMPLE_RATE as i32), audio_stream_tb);
-            audio_packet.write_interleaved(octx)?;
-        }
-        Ok(())
-    };
+    }
+}
 
-    // Sound up to `until` (samples): whole encoder frames, and with `last`
-    // whatever remains, silence-padded if the mix ran out early.
-    let mut encode_sound = |until: i64,
-                            last: bool,
-                            audio: &mut encoder::Audio,
-                            octx: &mut format::context::Output|
-     -> Result<(), ExportError> {
-        let until = until.min(total_samples);
+/// The sound on its way into the file.
+struct SoundOut {
+    encoder: encoder::Audio,
+    name: String,
+    stream: usize,
+    mix: TimelineAudio,
+    /// Mixed but not encoded yet, interleaved.
+    pending: Vec<f32>,
+    ended: bool,
+    /// Samples written, of how many there will be.
+    written: i64,
+    total: i64,
+    /// Samples the encoder takes at a time.
+    chunk: usize,
+    packet: Packet,
+}
+
+impl SoundOut {
+    fn new(octx: &mut format::context::Output, project: Arc<Project>, format: Format, span: &Span) -> Result<Self, ExportError> {
+        let (codec, name) = format.sound_encoder().ok_or(ExportError::NoEncoder(format.sound_codec_name()))?;
+        let global_header = octx.format().flags().contains(format::Flags::GLOBAL_HEADER);
+        let stream = octx.add_stream(codec)?.index();
+        let mut encoder = codec::context::Context::new_with_codec(codec).encoder().audio()?;
+        encoder.set_rate(SAMPLE_RATE as i32);
+        encoder.set_channel_layout(ChannelLayout::STEREO);
+        if format.uncompressed_sound() {
+            encoder.set_format(Sample::I32(sample::Type::Packed));
+        } else {
+            encoder.set_format(Sample::F32(sample::Type::Planar));
+            encoder.set_bit_rate(if format == Format::Mp3 { MP3_BIT_RATE } else { AUDIO_BIT_RATE });
+        }
+        encoder.set_time_base(Rational(1, SAMPLE_RATE as i32));
+        if global_header {
+            encoder.set_flags(codec::Flags::GLOBAL_HEADER);
+        }
+        let encoder = encoder.open_with(Dictionary::new())?;
+        octx.stream_mut(stream).ok_or(ffmpeg::Error::StreamNotFound)?.set_parameters(&encoder);
+        // Uncompressed sound comes in any size.
+        let chunk = match encoder.frame_size() as usize {
+            0 => 1024,
+            n => n,
+        };
+        let mut mix = TimelineAudio::new(project, SAMPLE_RATE, CHANNELS);
+        mix.seek(span.start.as_secs_f64())?;
+        let total = (i128::from((span.end - span.start).0) * i128::from(SAMPLE_RATE) / i128::from(FLICKS_PER_SECOND)) as i64;
+        Ok(Self { encoder, name, stream, mix, pending: Vec::new(), ended: false, written: 0, total, chunk, packet: Packet::empty() })
+    }
+
+    /// Encodes up to `until` (samples): whole encoder frames, and with `last`
+    /// whatever remains, silence-padded if the mix ran out early.
+    fn encode(&mut self, until: i64, last: bool, octx: &mut format::context::Output) -> Result<(), ExportError> {
+        let until = until.min(self.total);
         let ch = usize::from(CHANNELS);
-        while samples_written < until {
-            let want = (audio_frame_size as i64).min(total_samples - samples_written) as usize;
-            if !last && (samples_written + want as i64 > until || want < audio_frame_size) {
+        while self.written < until {
+            let want = (self.chunk as i64).min(self.total - self.written) as usize;
+            if !last && (self.written + want as i64 > until || want < self.chunk) {
                 break;
             }
-            while pending.len() < want * ch && !sound_ended {
-                sound_ended = !sound.read(&mut pending)?;
+            while self.pending.len() < want * ch && !self.ended {
+                self.ended = !self.mix.read(&mut self.pending)?;
             }
-            if pending.len() < want * ch {
-                pending.resize(want * ch, 0.0);
+            if self.pending.len() < want * ch {
+                self.pending.resize(want * ch, 0.0);
             }
-            let mut f = frame::Audio::new(Sample::F32(sample::Type::Planar), want, ChannelLayout::STEREO);
+            let mut f = frame::Audio::new(self.encoder.format(), want, ChannelLayout::STEREO);
             f.set_rate(SAMPLE_RATE);
-            for c in 0..ch {
-                let plane = f.plane_mut::<f32>(c);
-                for (i, s) in plane.iter_mut().take(want).enumerate() {
-                    *s = pending[i * ch + c];
+            if f.is_planar() {
+                for c in 0..ch {
+                    for (i, s) in f.plane_mut::<f32>(c).iter_mut().take(want).enumerate() {
+                        *s = self.pending[i * ch + c];
+                    }
+                }
+            } else {
+                for (bytes, s) in f.data_mut(0).as_chunks_mut::<4>().0.iter_mut().zip(&self.pending[..want * ch]) {
+                    // The top 24 bits are what is written.
+                    let v = (f64::from(s.clamp(-1.0, 1.0)) * f64::from((1 << 23) - 1)).round() as i32;
+                    *bytes = (v << 8).to_ne_bytes();
                 }
             }
-            pending.drain(..want * ch);
-            f.set_pts(Some(samples_written));
-            samples_written += want as i64;
-            audio.send_frame(&f)?;
-            drain_audio(audio, octx)?;
+            self.pending.drain(..want * ch);
+            f.set_pts(Some(self.written));
+            self.written += want as i64;
+            self.encoder.send_frame(&f)?;
+            self.drain(octx)?;
         }
         Ok(())
-    };
-
-    let mut out = frame::Video::new(Pixel::YUV420P, width, height);
-    out.set_color_space(ffmpeg::color::Space::BT709);
-    out.set_color_range(ffmpeg::color::Range::MPEG);
-    let mut index: u64 = 0;
-    let mut shown = pictures.seek(0.0, &|| false)?;
-    while let Some(s) = shown {
-        if index >= frames {
-            break;
-        }
-        scaler.render(&s.frame, &mut out)?;
-        out.set_pts(Some(index as i64));
-        video.send_frame(&out)?;
-        drain_video(&mut video, &mut octx)?;
-        index += 1;
-        // Keep the sound level with the picture so the muxer can interleave
-        // without buffering the whole file.
-        let until = (i128::from(index as i64) * i128::from(rate.den) * i128::from(SAMPLE_RATE) / i128::from(rate.num)) as i64;
-        encode_sound(until, false, &mut audio, &mut octx)?;
-        if !progress(index as f64 / frames as f64) {
-            return Err(ExportError::Cancelled);
-        }
-        shown = pictures.next(None)?;
     }
-    encode_sound(total_samples, true, &mut audio, &mut octx)?;
 
-    video.send_eof()?;
-    drain_video(&mut video, &mut octx)?;
-    audio.send_eof()?;
-    drain_audio(&mut audio, &mut octx)?;
-    octx.write_trailer()?;
-    Ok(Exported { path: path.to_path_buf(), frames: index, width, height, encoder: encoder_name })
+    fn finish(&mut self, octx: &mut format::context::Output) -> Result<(), ffmpeg::Error> {
+        self.encoder.send_eof()?;
+        self.drain(octx)
+    }
+
+    fn drain(&mut self, octx: &mut format::context::Output) -> Result<(), ffmpeg::Error> {
+        let to = octx.stream(self.stream).ok_or(ffmpeg::Error::StreamNotFound)?.time_base();
+        while self.encoder.receive_packet(&mut self.packet).is_ok() {
+            self.packet.set_stream(self.stream);
+            self.packet.rescale_ts(Rational(1, SAMPLE_RATE as i32), to);
+            self.packet.write_interleaved(octx)?;
+        }
+        Ok(())
+    }
+}
+
+/// Whether some frame of `project` may take blending, moving or resizing
+/// clips, as far as can be told without decoding them.
+fn needs_compositing(project: &Project) -> bool {
+    let tracks = || project.tracks.iter().filter(|t| t.kind == TrackKind::Video && !t.hidden);
+    let placed = tracks().flat_map(|t| &t.clips).any(|c| c.placement != Placement::default() || !c.grade.is_neutral() || !c.keys.is_empty());
+    let stills = tracks().flat_map(|t| &t.clips).any(|c| project.is_still(c));
+    let passing = tracks().flat_map(|t| &t.clips).any(|c| c.enter.is_some() || c.exit.is_some());
+    let mut spans: Vec<_> = tracks().flat_map(|t| &t.clips).map(|c| (c.start, c.end())).collect();
+    spans.sort();
+    placed || stills || passing || spans.windows(2).any(|w| w[1].0 < w[0].1)
+}
+
+/// Draws the timeline's pictures into the encoder's frames. One way for the
+/// whole file where that can be told ahead, so nothing about the picture
+/// shifts part way through.
+struct Painter {
+    compositor: Option<Compositor>,
+    scaler: Scaler,
+    from_rgb: Option<scaling::Context>,
+    drawn: Option<frame::Video>,
+}
+
+impl Painter {
+    fn new(project: &Project, width: u32, height: u32) -> Self {
+        // Without a GPU, it may still turn out that nothing needs one.
+        let compositor = needs_compositing(project).then(|| Compositor::new(width, height).ok()).flatten();
+        Self { compositor, scaler: Scaler::default(), from_rgb: None, drawn: None }
+    }
+
+    fn paint(&mut self, picture: Arc<Picture>, out: &mut frame::Video) -> Result<(), ExportError> {
+        let (width, height) = (out.width(), out.height());
+        if self.compositor.is_none() {
+            if picture.layers.is_empty() {
+                return Ok(self.scaler.render(&VideoFrame::black(picture.aspect), out)?);
+            }
+            if let Some(frame) = picture.plain() {
+                return Ok(self.scaler.render(frame, out)?);
+            }
+            // A video turned out to have see-through parts.
+            self.compositor = Some(Compositor::new(width, height).map_err(ExportError::Draw)?);
+        }
+        let image = self.compositor.as_mut().expect("made above").draw(picture).map_err(ExportError::Draw)?;
+        let drawn = self.drawn.get_or_insert_with(|| frame::Video::new(Pixel::BGRA, width, height));
+        image.copy_into(drawn);
+        if self.from_rgb.is_none() {
+            self.from_rgb = Some(rgb_scaler((width, height), Pixel::YUV420P, (width, height), true, false)?);
+        }
+        Ok(self.from_rgb.as_mut().expect("set above").run(drawn, out)?)
+    }
+}
+
+/// A scaler from drawn pictures to YUV, with the colours of BT.709 or else
+/// BT.601, in full or limited range.
+pub(crate) fn rgb_scaler(from: (u32, u32), to: Pixel, size: (u32, u32), bt709: bool, full_range: bool) -> Result<scaling::Context, ffmpeg::Error> {
+    let mut scaler = scaling::Context::get(Pixel::BGRA, from.0, from.1, to, size.0, size.1, scaling::Flags::BICUBIC)?;
+    // SAFETY: the context is valid for the call, and the coefficient tables
+    // are FFmpeg's own statics.
+    unsafe {
+        use ffmpeg::ffi::{SWS_CS_ITU601, SWS_CS_ITU709, sws_getCoefficients, sws_setColorspaceDetails};
+        let matrix = sws_getCoefficients(if bt709 { SWS_CS_ITU709 } else { SWS_CS_ITU601 });
+        sws_setColorspaceDetails(scaler.as_mut_ptr(), matrix, 1, matrix, i32::from(full_range), 0, 1 << 16, 1 << 16);
+    }
+    Ok(scaler)
 }
 
 /// Scales each timeline frame into the output frame, keeping its displayed

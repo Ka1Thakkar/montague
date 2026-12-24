@@ -5,6 +5,7 @@
 pub mod descriptions;
 pub mod loudness;
 pub mod models;
+pub mod peaks;
 pub mod shots;
 pub mod stills;
 pub mod transcript;

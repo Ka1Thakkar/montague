@@ -1,6 +1,6 @@
 //! Where the windows go, remembered for each arrangement of displays: the
-//! main window, and the preview's and agent panel's own windows when they
-//! are open. Plugging a display back in brings back the layout last used
+//! main window, and the preview's and panels' own windows when they are
+//! open. Plugging a display back in brings back the layout last used
 //! with it. A layout made for displays that are gone is fitted onto the ones
 //! left, so no window ends up out of reach.
 //!

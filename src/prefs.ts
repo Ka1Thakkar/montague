@@ -1,0 +1,78 @@
+// Preferences kept in localStorage, readable as React state anywhere: a
+// change made in Settings shows at once on the page that uses it, and in the
+// app's other windows.
+
+import { useCallback, useSyncExternalStore } from "react";
+
+const CHANGED = "montague:prefs";
+
+function subscribe(onChange: () => void) {
+  window.addEventListener(CHANGED, onChange);
+  window.addEventListener("storage", onChange);
+  return () => {
+    window.removeEventListener(CHANGED, onChange);
+    window.removeEventListener("storage", onChange);
+  };
+}
+
+function read(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+export function setPref(key: string, value: string | null) {
+  try {
+    if (value === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, value);
+  } catch {
+    // Not remembered, but this window still hears about it below.
+  }
+  window.dispatchEvent(new Event(CHANGED));
+}
+
+/// A stored preference, parsed, with a setter that stores it.
+export function usePref<T>(key: string, parse: (raw: string | null) => T, show: (value: T) => string): [T, (value: T) => void] {
+  const raw = useSyncExternalStore(subscribe, () => read(key));
+  const set = useCallback((value: T) => setPref(key, show(value)), [key, show]);
+  return [parse(raw), set];
+}
+
+// The app's preferences, one place each.
+const onOff = (fallback: boolean) => (raw: string | null) => (raw === null ? fallback : raw === "on" || raw === "1");
+const showOnOff = (on: boolean) => (on ? "on" : "off");
+const wpm = (raw: string | null) => {
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 60 && n <= 300 ? n : 150;
+};
+const view = (raw: string | null): "read" | "markdown" => (raw === "read" ? "read" : "markdown");
+
+export const useVim = () => usePref("montague.script.vim", onOff(false), showOnOff);
+export const useWpm = () => usePref("montague.script.wpm", wpm, String);
+export const useScriptView = () => usePref("montague.script.view", view, (v) => v);
+/// Outline lengths from how fast the user speaks in their takes, once known.
+export const usePaceFromTakes = () => usePref("montague.script.paceFromTakes", onOff(true), showOnOff);
+/// Guides over the preview: safe areas, and the shape a crop would keep.
+export const useSafeAreas = () => usePref("montague.guides.safe", onOff(false), showOnOff);
+const cropGuide = (raw: string | null) => (raw && /^\d+:\d+$/.test(raw) ? raw : null);
+export const useCropGuide = () => usePref("montague.guides.crop", cropGuide, (c) => c ?? "");
+/// Whether the project's files show beside the preview.
+export const useBin = () => usePref("montague.bin", onOff(true), showOnOff);
+/// What the panel of things to add shows.
+export type BinTab = "media" | "titles" | "transitions";
+const binTab = (raw: string | null): BinTab => (raw === "titles" || raw === "transitions" ? raw : "media");
+export const useBinTab = () => usePref("montague.bin.tab", binTab, String);
+/// The inspector's sections that are folded away.
+const names = (raw: string | null): string[] => (raw ? raw.split(",") : []);
+export const useFolded = () => usePref("montague.inspector.folded", names, String);
+/// Which panel is beside the preview.
+export type Side = "inspector" | "agent";
+const side = (raw: string | null): Side => (raw === "agent" ? "agent" : "inspector");
+export const useSide = () => usePref("montague.side", side, String);
+/// How fast Play plays, for reviewing long cuts.
+export const SPEEDS = [1, 1.5, 2];
+const speed = (raw: string | null) => (SPEEDS.includes(Number(raw)) ? Number(raw) : 1);
+export const useSpeed = () => usePref("montague.speed", speed, String);
+export const useProxiesPref = () => usePref("montague.proxies", onOff(true), showOnOff);

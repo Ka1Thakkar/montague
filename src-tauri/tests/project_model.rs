@@ -4,9 +4,9 @@
 
 use std::path::PathBuf;
 
-use montague_lib::project::edit;
+use montague_lib::project::edit::{self, Edge};
 use montague_lib::project::store;
-use montague_lib::project::{ClipId, History, MediaId, Op, Project, Rate, Time, TrackId, TrackKind, Transaction};
+use montague_lib::project::{ClipId, History, MediaId, Op, Project, Rate, Speed, Time, TrackId, TrackKind, Transaction};
 
 struct Rng(u64);
 
@@ -374,6 +374,11 @@ fn loading_rejects_newer_formats_and_inconsistent_files() {
     store::save(&p, &dir).unwrap();
     assert!(matches!(store::load(&dir), Err(store::StoreError::UnsupportedVersion(99))));
 
+    // One from an older version is of this one from then on.
+    p.version = 2;
+    store::save(&p, &dir).unwrap();
+    assert_eq!(store::load(&dir).unwrap().version, montague_lib::project::model::FORMAT_VERSION);
+
     // Two clips overlapping on one track, as a hand-edited file might have.
     let mut p = random_project(&mut Rng(7));
     let track = p.tracks[0].id;
@@ -387,4 +392,86 @@ fn loading_rejects_newer_formats_and_inconsistent_files() {
     store::save(&p, &dir).unwrap();
     assert!(matches!(store::load(&dir), Err(store::StoreError::Invalid(_))));
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn clips_at_any_speed_split_trim_and_restore_without_drifting() {
+    run("speeds", |rng| {
+        let mut p = random_project(rng);
+        let id = {
+            let track = p.tracks.iter().find(|t| t.kind == TrackKind::Video).unwrap().id;
+            let media = media_ids(&p).into_iter().find(|m| p.media[m].has_video).unwrap();
+            let op = edit::append(&p, track, media).unwrap();
+            let Op::AddClip { track, clip } = op else { unreachable!() };
+            let speed = Speed(if rng.below(2) == 0 { 1 } else { -1 } * (100 + rng.below(9901) as i32));
+            let clip = montague_lib::project::Clip { duration: speed.timeline(clip.duration), speed, ..clip };
+            let id = clip.id;
+            apply(&mut p, vec![Op::AddClip { track, clip }]);
+            id
+        };
+        let whole = p.clip(id).unwrap().1.clone();
+        let close = |a: Time, b: Time| (a - b).0.abs() <= 3;
+        for _ in 0..4 {
+            let (_, c) = p.clip(id).unwrap();
+            if c.duration.0 < 10 {
+                break;
+            }
+            let at = Time(c.start.0 + 1 + rng.below((c.duration.0 - 2) as u64) as i64);
+            let ops = edit::split(&p, id, at).unwrap();
+            apply(&mut p, ops);
+            p.validate().unwrap();
+        }
+        let track = p.clip(id).unwrap().0.clone();
+        let pieces: Vec<_> = track.clips.iter().filter(|c| c.start >= whole.start).collect();
+        assert!(pieces.windows(2).all(|w| w[0].runs_into(w[1])), "{pieces:?}");
+        for c in &pieces {
+            for t in [c.start, Time((c.start.0 + c.end().0) / 2), c.end() - Time(1)] {
+                assert!(close(c.media_at(t), whole.media_at(t)), "{} at {t}: {} not {}", whole.speed.0, c.media_at(t), whole.media_at(t));
+            }
+        }
+        // Trimmed right in and back out, it reaches the media's ends again.
+        let last = pieces.last().unwrap().id;
+        for (edge, to) in [(Edge::Start, Time(i64::MAX / 4)), (Edge::Start, Time::ZERO), (Edge::End, Time::ZERO), (Edge::End, Time(i64::MAX / 4))] {
+            if let Some(op) = edit::trim(&p, last, edge, to, Time(1)).unwrap() {
+                apply(&mut p, vec![op]);
+                p.validate().unwrap();
+            }
+        }
+        let c = p.clip(last).unwrap().1;
+        let reached = if c.speed.reversed() { c.source_in } else { p.media[&c.media].duration - c.source_out() };
+        assert!(reached.0 <= i64::from(c.speed.0.abs()) / 1000 + 3, "{reached} left at {}", c.speed.0);
+    });
+}
+
+#[test]
+fn any_clips_can_change_speed_together() {
+    let (done, refused) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+    run("retime", |rng| {
+        let mut p = random_project(rng);
+        let mut picked = std::collections::BTreeMap::new();
+        for c in p.tracks.iter().filter(|t| !t.locked).flat_map(|t| &t.clips) {
+            if rng.below(2) == 0 && !p.is_still(c) && !c.speed.frozen() {
+                let speed = Speed(if rng.below(2) == 0 { 1 } else { -1 } * (100 + rng.below(9901) as i32));
+                picked.insert(c.id, speed);
+            }
+        }
+        let before = p.clone();
+        let frame = p.settings.rate.frame();
+        let Some(ops) = edit::retime(&p, &picked) else {
+            let length = |(&id, speed): (&ClipId, &Speed)| speed.timeline(p.clip(id).unwrap().1.source_out() - p.clip(id).unwrap().1.source_in);
+            assert!(picked.iter().map(length).any(|l| l < frame), "refused though none is too short");
+            refused.set(refused.get() + 1);
+            return;
+        };
+        apply(&mut p, ops);
+        p.validate().unwrap();
+        done.set(done.get() + usize::from(!picked.is_empty()));
+        for (&id, &speed) in &picked {
+            let (old, new) = (before.clip(id).unwrap().1, p.clip(id).expect("a picked clip is never lost").1);
+            assert_eq!(new.speed, speed);
+            let off = speed.timeline(old.source_out() - old.source_in) - new.duration;
+            assert!(off.0.abs() <= 2 * frame.0, "{off} off at {}", speed.0);
+        }
+    });
+    assert!(done.get() > refused.get(), "{} done, {} refused", done.get(), refused.get());
 }

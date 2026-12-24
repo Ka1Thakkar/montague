@@ -3,21 +3,23 @@
 //! applies or rejects here.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::process::Child;
+use std::process::{Child, ChildStdin};
 use std::sync::{Arc, Mutex};
 
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use crate::acp::{self, Acp};
 use crate::adapter::{self, AgentEvent};
+use crate::connections::{self, Cli, Connections};
 use crate::conversations::{Conversations, State as Outcome, Summary};
 
 use crate::index::Index;
 use crate::index::transcript::Transcripts;
 use crate::speech::Speech;
 use crate::mcp::{self, Callers, Changed, Desk};
-use crate::project::session::Session;
+use crate::project::session::{Preview, Session};
 use crate::workspace::Workspace;
 
 /// Where agent apps find Montague, unless something else has the port.
@@ -48,6 +50,14 @@ impl Desk for AppDesk {
     fn transcripts(&self) -> Option<&Transcripts> {
         self.app.try_state::<Speech>().map(|s| &*s.inner().transcripts)
     }
+}
+
+/// How a run's output is read.
+enum Driver {
+    Claude,
+    Codex,
+    /// Antigravity, over the Agent Client Protocol: replies go back on stdin.
+    Acp(Box<Acp<ChildStdin>>),
 }
 
 pub struct Agents {
@@ -175,6 +185,13 @@ pub fn changeset_apply(app: AppHandle, workspace: State<'_, Workspace>, id: u64,
     inner.publish(&app, true)
 }
 
+/// The project as changeset `id`, or one of its proposals, would leave it,
+/// to show on the timeline before applying. Async to stay off the main thread.
+#[tauri::command]
+pub async fn changeset_preview(workspace: State<'_, Workspace>, id: u64, proposal: Option<u64>) -> Result<Preview, String> {
+    workspace.lock().session.preview(id, proposal).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub fn changeset_reject(app: AppHandle, workspace: State<'_, Workspace>, id: u64) -> Result<(), String> {
     let mut inner = workspace.lock();
@@ -182,7 +199,7 @@ pub fn changeset_reject(app: AppHandle, workspace: State<'_, Workspace>, id: u64
     inner.publish(&app, false)
 }
 
-/// Asks Claude Code to do `prompt` in `conversation`, continuing it.
+/// Asks the chosen agent to do `prompt` in `conversation`, continuing it.
 /// Other conversations may be running meanwhile. Events arrive as
 /// `agent://event`; the run ends with a `finished` one.
 #[tauri::command]
@@ -191,22 +208,34 @@ pub fn agent_start(app: AppHandle, agents: State<'_, Agents>, conversation: u64,
     if prompt.is_empty() {
         return Err("say what you'd like done".into());
     }
-    let cli = adapter::find_cli("claude").ok_or("Claude Code isn't installed, or isn't on the PATH (looked for `claude`)")?;
+    let connections = app.state::<Connections>();
+    let connection = match connections.selected() {
+        Some(c) => c,
+        None => {
+            connections.listing(&connections::installed());
+            connections.selected().ok_or("no agent is set up: install Claude Code, Codex or Antigravity, then pick it in Settings")?
+        }
+    };
+    let name = connection.cli.name();
+    let program = connection.cli.program();
+    let cli = adapter::find_cli(program).ok_or_else(|| format!("{name} isn't installed, or isn't on the PATH (looked for `{program}`)"))?;
     let url = lock(&agents.url).clone().ok_or("Montague's MCP server isn't running")?;
-    let (run, author, resume) = lock(&agents.conversations).begin(conversation, &prompt).map_err(|e| e.to_string())?;
+    let (run, author, resume) = lock(&agents.conversations).begin(conversation, &prompt, &connection.id).map_err(|e| e.to_string())?;
     let end = |outcome: Outcome| {
         lock(&app.state::<Agents>().conversations).end(conversation, run, outcome);
         publish_conversations(&app);
     };
 
-    // A token for this run only, in a config only the user can read.
+    // A token for this run only; for Claude Code, in a config only the user can read.
     let prepared = (|| {
         let token = mcp::new_token().map_err(|e| e.to_string())?;
         let dir = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("agents");
         let workdir = dir.join("workdir");
         std::fs::create_dir_all(&workdir).map_err(|e| e.to_string())?;
         let config = dir.join(format!("run-{run}.json"));
-        write_private(&config, adapter::mcp_config(&url, &token).to_string().as_bytes())?;
+        if connection.cli == Cli::Claude {
+            write_private(&config, adapter::mcp_config(&url, &token).to_string().as_bytes())?;
+        }
         Ok::<_, String>((token, workdir, config))
     })();
     let (token, workdir, config) = match prepared {
@@ -225,11 +254,48 @@ pub fn agent_start(app: AppHandle, agents: State<'_, Agents>, conversation: u64,
         }
     };
 
-    let mut child = match adapter::claude_command(&cli, &prompt, &config, resume.as_deref(), &workdir).spawn() {
+    let (mut command, input) = match connection.cli {
+        Cli::Claude => (adapter::claude_command(&cli, &connection, &prompt, &config, resume.as_deref(), &workdir), None),
+        Cli::Codex => {
+            let (mut c, input) = adapter::codex_command(&cli, &connection, &prompt, &url, resume.as_deref(), &workdir);
+            c.env(adapter::CODEX_TOKEN_VAR, &token);
+            (c, Some(input))
+        }
+        Cli::Antigravity => (acp::command(&cli, &connection, &workdir), None),
+    };
+    let started = command.spawn().map_err(|e| format!("could not start {name}: {e}")).and_then(|mut child| {
+        let stdin = child.stdin.take();
+        let driver = match connection.cli {
+            Cli::Claude => Driver::Claude,
+            Cli::Codex => {
+                // Written from a thread, so a full pipe can't hold this one up.
+                if let (Some(mut stdin), Some(input)) = (stdin, input) {
+                    std::thread::spawn(move || {
+                        let _ = stdin.write_all(input.as_bytes());
+                    });
+                }
+                Driver::Codex
+            }
+            Cli::Antigravity => {
+                let Some(stdin) = stdin else {
+                    let _ = child.kill();
+                    return Err(format!("could not talk to {name}"));
+                };
+                let mut acp = Acp::new(stdin, &workdir, &url, &token, resume.clone(), &connection.model, &prompt, mcp::tool_names());
+                if let Err(e) = acp.start() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("could not talk to {name}: {e}"));
+                }
+                Driver::Acp(Box::new(acp))
+            }
+        };
+        Ok((child, driver))
+    });
+    let (mut child, mut driver) = match started {
         Ok(c) => c,
-        Err(e) => {
+        Err(error) => {
             cleanup();
-            let error = format!("could not start Claude Code: {e}");
             end(Outcome::Failed { error: error.clone() });
             return Err(error);
         }
@@ -239,6 +305,7 @@ pub fn agent_start(app: AppHandle, agents: State<'_, Agents>, conversation: u64,
     lock(&agents.children).insert(run, child.clone());
     record(&app, conversation, run, AgentEvent::Prompt { text: prompt });
     publish_conversations(&app);
+    let connection_id = connection.id.clone();
 
     std::thread::Builder::new()
         .name(format!("montague-agent-{run}"))
@@ -255,7 +322,12 @@ pub fn agent_start(app: AppHandle, agents: State<'_, Agents>, conversation: u64,
             let mut failure: Option<String> = None;
             let mut last_text = String::new();
             for line in stdout.map(BufReader::new).into_iter().flat_map(|r| r.lines()).map_while(Result::ok) {
-                for event in adapter::claude_events(&line) {
+                let events = match &mut driver {
+                    Driver::Claude => adapter::claude_events(&line),
+                    Driver::Codex => adapter::codex_events(&line),
+                    Driver::Acp(acp) => acp.on_line(&line),
+                };
+                for event in events {
                     match &event {
                         AgentEvent::Finished { error, .. } => {
                             finished = true;
@@ -266,6 +338,21 @@ pub fn agent_start(app: AppHandle, agents: State<'_, Agents>, conversation: u64,
                     }
                     emit(event);
                 }
+                // An ACP agent keeps running for the next turn; this one is over.
+                if let Driver::Acp(acp) = &driver
+                    && acp.done
+                {
+                    if let Some(c) = lock(&child).as_mut() {
+                        let _ = c.kill();
+                    }
+                    break;
+                }
+            }
+            if let Driver::Acp(acp) = &mut driver
+                && let Some(models) = acp.models.take()
+            {
+                app.state::<Connections>().learn_models(&connection_id, models);
+                connections::publish(&app);
             }
             // Output ends when the process does (or is stopped).
             let status = lock(&child).take().map(|mut c| c.wait());
@@ -277,7 +364,7 @@ pub fn agent_start(app: AppHandle, agents: State<'_, Agents>, conversation: u64,
                 } else {
                     let tail: Vec<&str> = errors.lines().rev().take(5).collect();
                     let tail: Vec<&str> = tail.into_iter().rev().collect();
-                    if tail.is_empty() { "Claude Code ended without an answer".into() } else { tail.join("\n") }
+                    if tail.is_empty() { format!("{name} ended without an answer") } else { tail.join("\n") }
                 };
                 failure = Some(error.clone());
                 emit(AgentEvent::Finished { error: Some(error), cost_usd: None });
@@ -305,7 +392,8 @@ pub fn agent_start(app: AppHandle, agents: State<'_, Agents>, conversation: u64,
 /// (cleared when the window comes back to the front).
 fn tell_away_user(app: &AppHandle, conversation: &str, failure: Option<&str>, last_text: &str) {
     let Some(window) = app.get_webview_window("main") else { return };
-    if window.is_focused().unwrap_or(true) {
+    // Any of its windows will do.
+    if app.webview_windows().values().any(|w| w.is_focused().unwrap_or(true)) {
         return;
     }
     let waiting = app.state::<Workspace>().lock().session.changesets().iter().map(|c| c.proposals.len()).sum::<usize>();
@@ -353,34 +441,6 @@ pub fn stop(agents: &Agents) {
     for child in children {
         kill(&child);
     }
-}
-
-/// The label of the agent panel's own window.
-pub const AGENT_WINDOW: &str = "agent";
-
-/// Opens the agent panel in a window of its own (or brings it forward). The
-/// main window hears `agent-window://opened`, and `agent-window://closed`
-/// when it goes.
-#[tauri::command]
-pub fn agent_detach(app: AppHandle) -> Result<(), String> {
-    if let Some(window) = app.get_webview_window(AGENT_WINDOW) {
-        return window.set_focus().map_err(|e| e.to_string());
-    }
-    tauri::WebviewWindowBuilder::new(&app, AGENT_WINDOW, tauri::WebviewUrl::default())
-        .title("Montague Agent")
-        .inner_size(420.0, 720.0)
-        .min_inner_size(320.0, 360.0)
-        .build()
-        .map_err(|e| e.to_string())?;
-    let _ = app.emit("agent-window://opened", ());
-    Ok(())
-}
-
-/// Whether the agent panel is in its own window, for the main window when
-/// it starts: the window may have been reopened before the page loaded.
-#[tauri::command]
-pub fn agent_detached(app: AppHandle) -> bool {
-    app.get_webview_window(AGENT_WINDOW).is_some()
 }
 
 /// Starts an empty conversation and returns its id.

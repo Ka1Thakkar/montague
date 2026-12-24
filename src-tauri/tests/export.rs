@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
-use montague_lib::export::{ExportError, export};
+use montague_lib::export::{ExportError, Format, Options, Quality, export};
 use montague_lib::preview::audio::AudioDecoder;
 use montague_lib::preview::decode;
 use montague_lib::preview::frames::FrameSource;
@@ -65,7 +65,7 @@ fn project(path: &Path) -> Project {
     p.apply(op).unwrap();
     for (start, source_in, duration) in [(0.0, 1.0, 1.0), (1.0, 3.0, 0.5), (2.0, 0.5, 0.5)] {
         let clip =
-            Clip { id: ClipId(p.new_id()), media, start: secs(start), source_in: secs(source_in), duration: secs(duration), sound: true };
+            Clip { id: ClipId(p.new_id()), media, start: secs(start), source_in: secs(source_in), duration: secs(duration), sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, enter: None, exit: None, speed: Default::default(), keys: Default::default() };
         p.apply(Op::AddClip { track, clip }).unwrap();
     }
     p
@@ -94,7 +94,7 @@ fn export_writes_the_timeline_picture_and_sound() {
     let out = dir().join("timeline.mp4");
     let _ = std::fs::remove_file(&out);
     let mut last = 0.0;
-    let exported = export(Arc::new(project(&source())), &out, &mut |f| {
+    let exported = export(Arc::new(project(&source())), &out, &Options::default(), &mut |f| {
         assert!(f >= last, "progress goes forward");
         last = f;
         true
@@ -143,7 +143,7 @@ fn a_cancelled_export_leaves_nothing_behind() {
     let out = dir().join("cancelled.mp4");
     let _ = std::fs::remove_file(&out);
     let mut calls = 0;
-    let err = export(Arc::new(project(&source())), &out, &mut |_| {
+    let err = export(Arc::new(project(&source())), &out, &Options::default(), &mut |_| {
         calls += 1;
         calls < 10
     })
@@ -156,7 +156,7 @@ fn a_cancelled_export_leaves_nothing_behind() {
 #[test]
 fn an_empty_timeline_is_refused() {
     let out = dir().join("empty.mp4");
-    let err = export(Arc::new(Project::default()), &out, &mut |_| true).unwrap_err();
+    let err = export(Arc::new(Project::default()), &out, &Options::default(), &mut |_| true).unwrap_err();
     assert!(matches!(err, ExportError::Empty), "{err}");
     assert!(!out.exists());
 }
@@ -171,7 +171,7 @@ fn an_export_never_replaces_a_source() {
     let before = std::fs::metadata(&source).unwrap().len();
     // The same file by another spelling of its path.
     let out = source.parent().unwrap().join(".").join(source.file_name().unwrap());
-    let err = export(Arc::new(project(&source)), &out, &mut |_| true).unwrap_err();
+    let err = export(Arc::new(project(&source)), &out, &Options::default(), &mut |_| true).unwrap_err();
     assert!(matches!(err, ExportError::WouldOverwriteSource(_)), "{err}");
     assert_eq!(std::fs::metadata(&source).unwrap().len(), before);
 }
@@ -220,13 +220,204 @@ fn an_sd_source_keeps_its_colours_in_the_bt709_export() {
     let Op::AddTrack { track: ref t, .. } = op else { unreachable!() };
     let track = t.id;
     p.apply(op).unwrap();
-    let clip = Clip { id: ClipId(p.new_id()), media, start: Time::ZERO, source_in: Time::ZERO, duration: secs(0.3), sound: true };
+    let clip = Clip { id: ClipId(p.new_id()), media, start: Time::ZERO, source_in: Time::ZERO, duration: secs(0.3), sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, enter: None, exit: None, speed: Default::default(), keys: Default::default() };
     p.apply(Op::AddClip { track, clip }).unwrap();
 
     let out = dir().join("orange-export.mp4");
-    export(Arc::new(p), &out, &mut |_| true).unwrap();
+    export(Arc::new(p), &out, &Options::default(), &mut |_| true).unwrap();
     let (before, after) = (middle_rgb(&sd, 320, 240), middle_rgb(&out, 320, 240));
     for (a, b) in before.iter().zip(&after) {
         assert!((a - b).abs() <= 6, "{before:?} became {after:?}");
     }
+}
+
+/// Makes a one-frame file of a colour with the `ffmpeg` CLI.
+fn swatch(name: &str, colour: &str, format: &str) -> PathBuf {
+    let path = dir().join(name);
+    let status = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+        .arg(format!("color={colour}:size=640x240:rate=30,format=rgba"))
+        .args(["-frames:v", "1", "-update", "1", "-pix_fmt", format])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    path
+}
+
+#[test]
+fn stills_and_layers_export_as_previewed() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    use montague_lib::project::session::{Edit, PlacementChange, Session};
+    // Colours as stored by three kinds of image, laid over each other.
+    let orange = decode::probe(&swatch("orange.png", "0xff8000", "rgb24")).unwrap();
+    let teal = decode::probe(&swatch("teal.jpg", "0x008080", "yuvj444p")).unwrap();
+    let glass = decode::probe(&swatch("glass.png", "0xffffff@0.5", "rgba")).unwrap();
+    for probe in [&orange, &teal, &glass] {
+        assert!(probe.still && probe.has_video && !probe.has_audio);
+        assert_eq!((probe.width, probe.height, probe.duration), (640, 240, secs(5.0)));
+    }
+    let mut s = Session::default();
+    s.import(&[orange]).unwrap();
+    assert_eq!((s.project().settings.width, s.project().settings.height), (1920, 1080), "a still doesn't set the size");
+    s.import_on_top(&[teal], 0.0).unwrap();
+    s.import_on_top(&[glass], 0.0).unwrap();
+    assert_eq!(s.project().tracks.iter().filter(|t| t.kind == TrackKind::Video).count(), 3);
+    let clips: Vec<ClipId> = s.project().tracks.iter().filter_map(|t| t.clips.first()).map(|c| c.id).collect();
+    let place = |x: f64| PlacementChange { x: Some(x), scale: Some(0.5), ..Default::default() };
+    s.edit(&Edit::Place { clips: vec![clips[1]], change: place(-0.25), reset: false, at: None }).unwrap();
+    s.edit(&Edit::Place { clips: vec![clips[0]], change: place(0.25), reset: false, at: None }).unwrap();
+    let mut p = s.project().clone();
+    p.apply(Op::SetSettings { settings: Settings { width: 640, height: 240, ..p.settings.clone() } }).unwrap();
+    for id in clips {
+        let (track, clip) = p.clip(id).unwrap();
+        let op = Op::SetClip { track: track.id, clip: Clip { duration: secs(0.2), ..clip.clone() } };
+        p.apply(op).unwrap();
+    }
+    let out = dir().join("layers.mp4");
+    let exported = export(Arc::new(p), &out, &Options::default(), &mut |_| true).unwrap();
+    assert_eq!((exported.frames, exported.width, exported.height), (6, 640, 240));
+
+    // Limited-range BT.709, as the file is tagged.
+    let yuv = |r: f64, g: f64, b: f64| {
+        let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        [16.0 + 219.0 * y, 128.0 + 224.0 * (b - y) / 1.8556, 128.0 + 224.0 * (r - y) / 1.5748]
+    };
+    let (mut frames, _) = FrameSource::open(&out).unwrap();
+    let frame = frames.seek(0.1).unwrap().unwrap().frame;
+    let check = |x: u32, y: u32, want: [f64; 3], what: &str| {
+        for (i, plane) in frame.planes.iter().enumerate() {
+            let shift = u32::from(i > 0);
+            let got = f64::from(plane.data[((y >> shift) * plane.stride + (x >> shift)) as usize]);
+            assert!((got - want[i]).abs() <= 3.0, "{what}: plane {i} is {got}, want {:.1}", want[i]);
+        }
+    };
+    check(320, 20, yuv(1.0, 0.502, 0.0), "the orange still");
+    check(160, 120, yuv(0.0, 0.502, 0.502), "the teal still, small on the left");
+    check(480, 120, yuv(1.0, 0.75, 0.5), "half white over orange on the right");
+}
+
+#[test]
+fn shades_of_grey_in_images_come_through() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    decode::init().unwrap();
+    for format in ["gray", "gray16be", "ya8", "monob", "pal8", "rgb24"] {
+        for (colour, want) in [("white", 1.0), ("black", 0.0)] {
+            let frame = decode::still(&swatch(&format!("{format}-{colour}.png"), colour, format)).unwrap();
+            let y = f64::from(frame.planes[0].data[1000]);
+            let got = if frame.full_range { y / 255.0 } else { (y - 16.0) / 219.0 };
+            assert!((got - want).abs() < 0.02, "{format} {colour} is {got} (luma {y}, full range {})", frame.full_range);
+        }
+    }
+}
+
+#[test]
+fn a_part_of_the_timeline_exports_in_every_format_and_size() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let project = Arc::new(project(&source()));
+    // From half way through the silent first clip to the end of the tone.
+    let part = Options { from: Some(0.5), to: Some(1.5), short_side: Some(120), quality: Quality::Small, ..Options::default() };
+    for format in Format::available() {
+        let (ext, picture) = match format {
+            Format::H264 | Format::Hevc => ("mp4", true),
+            Format::ProRes => ("mov", true),
+            Format::M4a => ("m4a", false),
+            Format::Mp3 => ("mp3", false),
+            Format::Wav => ("wav", false),
+        };
+        let out = dir().join(format!("part-{format:?}.{ext}"));
+        let mut last = 0.0;
+        let done = export(project.clone(), &out, &Options { format, ..part.clone() }, &mut |f| {
+            last = f;
+            true
+        })
+        .unwrap_or_else(|e| panic!("{format:?}: {e}"));
+        assert!((last - 1.0).abs() < 1e-9);
+        assert_eq!((done.frames, done.width, done.height), if picture { (30, 320, 120) } else { (0, 0, 0) }, "{format:?}");
+        if picture {
+            let (mut frames, info) = FrameSource::open(&out).unwrap();
+            assert_eq!((info.width, info.height), (320, 120));
+            let mut count = u32::from(frames.seek(0.0).unwrap().is_some());
+            while frames.next(None).unwrap().is_some() {
+                count += 1;
+            }
+            assert_eq!(count, 30, "{format:?}");
+        }
+        let (mut sound, _) = AudioDecoder::open_aligned(&out, RATE, 2).unwrap().expect("the file has sound");
+        let mut mix = Vec::new();
+        while sound.read(&mut mix).unwrap() {}
+        let peak = |a: f64, b: f64| {
+            let (i, j) = ((a * f64::from(RATE)) as usize * 2, (b * f64::from(RATE)) as usize * 2);
+            mix[i..j.min(mix.len())].iter().fold(0.0f32, |m, s| m.max(s.abs()))
+        };
+        assert!(peak(0.05, 0.4) < 0.05, "{format:?}: silent before the tone: {}", peak(0.05, 0.4));
+        assert!((0.4..1.0).contains(&peak(0.6, 0.9)), "{format:?}: the tone: {}", peak(0.6, 0.9));
+        assert!((mix.len() as f64 / 2.0 / f64::from(RATE) - 1.0).abs() < 0.06, "{format:?}: {} samples", mix.len() / 2);
+    }
+}
+
+#[test]
+fn an_impossible_range_or_size_is_refused() {
+    let mut p = Project::default();
+    let op = edit::add_media(&p, "/nowhere.mp4".into(), secs(4.0), true, true);
+    let Op::AddMedia { media: ref m } = op else { unreachable!() };
+    let media = m.id;
+    p.apply(op).unwrap();
+    let op = edit::add_track(&p, TrackKind::Video, "V1", 0);
+    let Op::AddTrack { track: ref t, .. } = op else { unreachable!() };
+    let track = t.id;
+    p.apply(op).unwrap();
+    p.apply(edit::append(&p, track, media).unwrap()).unwrap();
+    let p = Arc::new(p);
+    let out = dir().join("refused.mp4");
+    let refused = |options: Options| export(p.clone(), &out, &options, &mut |_| true).unwrap_err();
+    assert!(matches!(refused(Options { from: Some(3.0), to: Some(2.0), ..Options::default() }), ExportError::EmptyRange));
+    assert!(matches!(refused(Options { from: Some(9.0), ..Options::default() }), ExportError::EmptyRange));
+    assert!(matches!(refused(Options { from: Some(f64::NAN), to: Some(f64::NAN), ..Options::default() }), ExportError::EmptyRange));
+    assert!(matches!(refused(Options { short_side: Some(100_000), ..Options::default() }), ExportError::BadSize(_)));
+    let mut p = Project::clone(&p);
+    p.settings = Settings { width: 16, height: 8192, ..p.settings };
+    let sliver = export(Arc::new(p), &out, &Options { short_side: Some(4320), ..Options::default() }, &mut |_| true).unwrap_err();
+    assert!(matches!(sliver, ExportError::BadSize(_)), "{sliver}");
+}
+
+#[test]
+fn colour_is_exported_and_a_lut_must_be_there() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    use montague_lib::project::session::{Edit, Session};
+    use montague_lib::project::{GradeChange, Lut};
+    let mut s = Session::default();
+    s.import(&[decode::probe(&swatch("grey.png", "0x808080", "rgb24")).unwrap()]).unwrap();
+    let clip = s.project().tracks.iter().find_map(|t| t.clips.first()).unwrap().id;
+    let lut = dir().join("negative.cube");
+    std::fs::write(&lut, "LUT_3D_SIZE 2\n1 1 1\n0 1 1\n1 0 1\n0 0 1\n1 1 0\n0 1 0\n1 0 0\n0 0 0\n").unwrap();
+    let change = GradeChange { exposure: Some(1.0), lut: Some(Some(Lut { path: lut.clone(), amount: 1.0 })), ..Default::default() };
+    s.edit(&Edit::Grade { clips: vec![clip], change, reset: false, at: None }).unwrap();
+    let out = dir().join("graded.mp4");
+    let options = Options { to: Some(0.2), ..Default::default() };
+    export(Arc::new(s.project().clone()), &out, &options, &mut |_| true).unwrap();
+    let (mut frames, _) = FrameSource::open(&out).unwrap();
+    let frame = frames.seek(0.1).unwrap().unwrap().frame;
+    let middle = &frame.planes[0];
+    let y = f64::from(middle.data[(middle.height / 2 * middle.stride + middle.width / 2) as usize]);
+    let want = 16.0 + 219.0 * (127.0 / 255.0) * 2f64.powf(1.0 / 2.4);
+    assert!((y - want).abs() <= 3.0, "{y}, want {want:.1}");
+
+    std::fs::remove_file(&lut).unwrap();
+    std::fs::remove_file(&out).unwrap();
+    let missing = export(Arc::new(s.project().clone()), &out, &options, &mut |_| true).unwrap_err().to_string();
+    assert!(missing.contains("negative.cube isn't where it was"), "{missing}");
+    assert!(!out.exists());
 }
