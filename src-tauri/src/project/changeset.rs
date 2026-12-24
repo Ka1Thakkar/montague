@@ -173,10 +173,11 @@ fn named_clips(edit: &Edit) -> Vec<ClipId> {
         Edit::Split { clips, .. } | Edit::Delete { clips, .. } | Edit::DetachSound { clips } | Edit::Move { clips, .. } => {
             clips.clone()
         }
-        Edit::Trim { clip, .. } | Edit::MoveKeys { clip, .. } => vec![*clip],
-        Edit::SetLevel { clips, .. } | Edit::Place { clips, .. } | Edit::Grade { clips, .. } | Edit::SetTitle { clips, .. } | Edit::SetTransition { clips, .. } | Edit::SetSpeed { clips, .. } | Edit::Key { clips, .. } | Edit::Unkey { clips, .. } | Edit::Ease { clips, .. } | Edit::Animate { clips, .. } => clips.clone(),
+        Edit::Trim { clip, .. } | Edit::MoveKeys { clip, .. } | Edit::SplitSubtitle { clip, .. } => vec![*clip],
+        Edit::SetLevel { clips, .. } | Edit::Place { clips, .. } | Edit::Grade { clips, .. } | Edit::SetTitle { clips, .. } | Edit::SetTransition { clips, .. } | Edit::SetSpeed { clips, .. } | Edit::Key { clips, .. } | Edit::Unkey { clips, .. } | Edit::Ease { clips, .. } | Edit::Animate { clips, .. } | Edit::JoinSubtitles { clips } => clips.clone(),
+        Edit::WordSubtitles { lines } => lines.iter().map(|(id, _)| *id).collect(),
         Edit::Freeze { clip, .. } => clip.iter().copied().collect(),
-        Edit::Restore { .. } | Edit::Paste { .. } | Edit::Overlay { .. } | Edit::PlaceMedia { .. } | Edit::RemoveMedia { .. } | Edit::SetFormat { .. } | Edit::AddTitle { .. } | Edit::AddTrack { .. } | Edit::RemoveTrack { .. } | Edit::SetTrack { .. } => Vec::new(),
+        Edit::Subtitles { .. } | Edit::Restore { .. } | Edit::Paste { .. } | Edit::Overlay { .. } | Edit::PlaceMedia { .. } | Edit::RemoveMedia { .. } | Edit::SetFormat { .. } | Edit::AddTitle { .. } | Edit::AddTrack { .. } | Edit::RemoveTrack { .. } | Edit::SetTrack { .. } => Vec::new(),
     }
 }
 
@@ -216,7 +217,7 @@ fn fill(project: &Project, marker: MarkerId, media: MediaId, from: f64) -> Resul
     let length = slot.length.ok_or(SessionError::Nothing("that marker isn't a placeholder"))?;
     let at = *project.marker_times(slot).first().ok_or(SessionError::Nothing("that placeholder isn't on the timeline"))?;
     let m = project.media.get(&media).ok_or(EditError::UnknownMedia(media))?;
-    let video: Vec<_> = project.tracks.iter().filter(|t| t.kind == TrackKind::Video).collect();
+    let video: Vec<_> = project.tracks.iter().filter(|t| t.kind == TrackKind::Video && t.subtitles.is_none()).collect();
     if video.len() < 2 {
         return Err(SessionError::Nothing("there's no video track above the footage to put it on"));
     }
@@ -226,7 +227,7 @@ fn fill(project: &Project, marker: MarkerId, media: MediaId, from: f64) -> Resul
     if duration <= Time::ZERO {
         return Err(SessionError::Nothing("the file ends before then"));
     }
-    let clip = Clip { id: ClipId(project.new_id()), media, start: at, source_in, duration, sound: false, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, enter: None, exit: None, speed: Default::default(), keys: Default::default() };
+    let clip = Clip { id: ClipId(project.new_id()), media, start: at, source_in, duration, sound: false, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, enter: None, exit: None, speed: Default::default(), keys: Default::default(), spoken: None };
     Ok(vec![Op::AddClip { track: video[0].id, clip }])
 }
 
@@ -267,7 +268,7 @@ fn place(project: &Project, media: MediaId, ranges: &[(f64, f64)], marks: &[Mark
                 Op::SetClip { track, clip: Clip { duration: to - c.source_in, ..c } }
             }
             _ => {
-                let clip = Clip { id: ClipId(scratch.new_id()), media, start: at, source_in: from, duration: to - from, sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, enter: None, exit: None, speed: Default::default(), keys: Default::default() };
+                let clip = Clip { id: ClipId(scratch.new_id()), media, start: at, source_in: from, duration: to - from, sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, enter: None, exit: None, speed: Default::default(), keys: Default::default(), spoken: None };
                 at += to - from;
                 Op::AddClip { track, clip }
             }
@@ -276,8 +277,8 @@ fn place(project: &Project, media: MediaId, ranges: &[(f64, f64)], marks: &[Mark
         ops.push(op);
     }
     // Placeholders go on a video track above the footage.
-    if marks.iter().any(|k| k.length.is_some()) && scratch.tracks.iter().filter(|t| t.kind == TrackKind::Video).count() < 2 {
-        let op = edit::add_track(&scratch, TrackKind::Video, "V2", 0);
+    if marks.iter().any(|k| k.length.is_some()) && scratch.tracks.iter().filter(|t| t.kind == TrackKind::Video && t.subtitles.is_none()).count() < 2 {
+        let op = edit::add_track(&scratch, TrackKind::Video, "V2", edit::top(&scratch));
         scratch.apply(op.clone())?;
         ops.push(op);
     }

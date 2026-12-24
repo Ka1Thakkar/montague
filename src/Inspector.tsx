@@ -135,8 +135,11 @@ function Clips({ project, picked: kept, tried, onTry, onPlace, onTryGrade, onGra
     toggle: over ? (props: Prop[], on: boolean) => onEdit({ kind: "key", clips: ids(clips), props, at: position().time, on }) : null,
   };
   const media = project.media[String(first.media)];
-  const titles = clips.filter((c) => c.title);
-  const pictures = picked.filter(({ track }) => track.kind === "video").map(({ clip }) => clip);
+  // Subtitles all look the same, so theirs is a section of its own.
+  const lines = picked.filter(({ track }) => track.subtitles).map(({ clip }) => clip);
+  const others = picked.filter(({ track }) => !track.subtitles);
+  const titles = others.map(({ clip }) => clip).filter((c) => c.title);
+  const pictures = others.filter(({ track }) => track.kind === "video").map(({ clip }) => clip);
   const footage = pictures.filter((c) => !c.title);
   const heard = clips.filter((c) => c.sound && project.media[String(c.media)]?.hasAudio);
   const moving = clips.filter((c) => !c.title && c.speed !== 0 && !project.media[String(c.media)]?.still);
@@ -161,6 +164,7 @@ function Clips({ project, picked: kept, tried, onTry, onPlace, onTryGrade, onGra
         </div>
       </div>
       {first.keys && <Keyframes {...{ clip: first, clips, time, fps, over, onEdit, onSeek }} />}
+      {lines.length > 0 && <Lines {...{ project, lines, tried, onTry, onPlace, onEdit }} />}
       {titles.length > 0 && (
         <Section name="Title" note={of(titles, clips)}>
           <TitleLook title={titles[0].title!} count={titles.length} onChange={(change) => onEdit({ kind: "setTitle", clips: ids(titles), change })} />
@@ -170,9 +174,36 @@ function Clips({ project, picked: kept, tried, onTry, onPlace, onTryGrade, onGra
       {footage.length > 0 && <Colour clips={footage} note={of(footage, clips)} onTry={onTryGrade} onGrade={onGrade} />}
       {moving.length > 0 && <Speed clips={moving} onEdit={onEdit} />}
       {heard.length > 0 && <Sound clips={heard} onEdit={onEdit} />}
-      <Transitions {...{ picked, onEdit, asked }} />
+      {others.length > 0 && <Transitions {...{ picked: others, onEdit, asked }} />}
     </Several.Provider>
     </Keying.Provider>
+  );
+}
+
+/// How the subtitles look, all of them, and the words of the one selected.
+function Lines({ project, lines, tried, onTry, onPlace, onEdit }: { project: Project; lines: Clip[] } & Pick<Props, "tried" | "onTry" | "onPlace" | "onEdit">) {
+  const [line] = lines;
+  const { width, height } = project.settings;
+  /// Height is tried on the line that can be seen.
+  const seen = usePlayback((p) => {
+    const at = p.time * FLICKS_PER_SECOND;
+    return project.tracks.find((t) => t.subtitles)?.clips.find((c) => at >= c.start - 1 && at < c.start + c.duration - 1)?.id ?? line.id;
+  });
+  return (
+    <Section name="Subtitles look" note="all lines">
+      <TitleLook
+        title={line.title!}
+        count={lines.length}
+        subtitles={{
+          placement: line.placement,
+          shown: (tried?.clip === seen && tried.placement) || line.placement,
+          home: width / height < 0.8 ? 25 : 11,
+          onTry: (y) => onTry(seen, y === null ? null : { ...line.placement, y }),
+          onSet: (y) => onPlace([seen], { y }),
+        }}
+        onChange={(change) => onEdit({ kind: "setTitle", clips: ids(lines), change })}
+      />
+    </Section>
   );
 }
 

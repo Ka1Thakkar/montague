@@ -211,6 +211,26 @@ pub struct Options {
     /// Where on the timeline to start and end, in seconds.
     pub from: Option<f64>,
     pub to: Option<f64>,
+    pub subtitles: SubtitlesOut,
+}
+
+/// Where the subtitles go.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SubtitlesOut {
+    /// Into the picture, unless their track is hidden.
+    #[default]
+    AsShown,
+    Off,
+    /// Into the picture, for everyone to see.
+    Picture,
+    /// Into an `.srt` file beside the video, for viewers to turn on.
+    File,
+}
+
+/// The subtitles file that goes with the video `out`.
+pub fn subtitles_path(out: &Path) -> PathBuf {
+    out.with_extension("srt")
 }
 
 /// What was written.
@@ -218,6 +238,8 @@ pub struct Options {
 #[serde(rename_all = "camelCase")]
 pub struct Exported {
     pub path: PathBuf,
+    /// The subtitles file beside it, if any.
+    pub subtitles: Option<PathBuf>,
     /// Pictures written, and their size; zero for only sound.
     pub frames: u64,
     pub width: u32,
@@ -228,7 +250,7 @@ pub struct Exported {
 
 /// Renders `project` to `out` as `options` say. `progress` gets the fraction done
 /// (0 to 1) as it goes and returns false to cancel.
-pub fn export(project: Arc<Project>, out: &Path, options: &Options, progress: &mut dyn FnMut(f64) -> bool) -> Result<Exported, ExportError> {
+pub fn export(mut project: Arc<Project>, out: &Path, options: &Options, progress: &mut dyn FnMut(f64) -> bool) -> Result<Exported, ExportError> {
     decode::init()?;
     let duration = project.duration();
     if duration.0 <= 0 {
@@ -249,10 +271,26 @@ pub fn export(project: Arc<Project>, out: &Path, options: &Options, progress: &m
         return Err(ExportError::WouldOverwriteSource(m.path.clone()));
     }
     crate::preview::lut::check(&project).map_err(ExportError::Lut)?;
+    let mut subtitles = None;
+    if options.subtitles == SubtitlesOut::File {
+        let span = Span::of(&project, options)?;
+        subtitles = Some(crate::project::subtitles::srt(&project, span.start, span.end)).filter(|s| !s.is_empty());
+    }
+    if options.subtitles != SubtitlesOut::AsShown && project.subtitles().is_some() {
+        for t in Arc::make_mut(&mut project).tracks.iter_mut().filter(|t| t.subtitles.is_some()) {
+            t.hidden = options.subtitles != SubtitlesOut::Picture;
+        }
+    }
     let partial = partial_path(out);
     let result = write(project, &partial, options, progress);
     match result {
         Ok(mut exported) => {
+            if let Some(text) = subtitles {
+                let path = subtitles_path(out);
+                let partial = partial_path(&path);
+                std::fs::write(&partial, text).and_then(|()| std::fs::rename(&partial, &path))?;
+                exported.subtitles = Some(path);
+            }
             std::fs::rename(&partial, out)?;
             exported.path = out.to_path_buf();
             Ok(exported)
@@ -335,7 +373,7 @@ fn write(mut project: Arc<Project>, path: &Path, options: &Options, progress: &m
         Some(p) => (width, height, index, p.name),
         None => (0, 0, 0, sound.name),
     };
-    Ok(Exported { path: path.to_path_buf(), frames, width, height, encoder })
+    Ok(Exported { path: path.to_path_buf(), subtitles: None, frames, width, height, encoder })
 }
 
 /// The part of the timeline to write.

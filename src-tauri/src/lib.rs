@@ -17,6 +17,7 @@ mod recovery;
 pub mod script;
 mod scripts;
 mod speech;
+mod subtitles;
 mod windows;
 mod workspace;
 
@@ -107,6 +108,9 @@ pub fn run() {
             workspace::media_found,
             workspace::media_relink,
             workspace::project_edit,
+            subtitles::subtitles_status,
+            subtitles::subtitles_update,
+            subtitles::subtitle_split,
             workspace::project_undo,
             workspace::project_redo,
             workspace::project_export,

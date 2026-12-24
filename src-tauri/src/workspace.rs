@@ -358,6 +358,12 @@ pub fn project_export(
     if !replace && path.exists() {
         return Err(format!("{} already exists; pick another name", path.display()));
     }
+    let subtitles = export::subtitles_path(&path);
+    // Agreeing to replace the video is agreeing to replace what goes with it;
+    // for a new one, nobody was asked about the file.
+    if !(replace && path.exists()) && options.subtitles == export::SubtitlesOut::File && subtitles.exists() {
+        return Err(format!("{} already exists; pick another name", subtitles.display()));
+    }
     let mut running = exports.lock();
     if running.is_some() {
         return Err("an export is already running".into());

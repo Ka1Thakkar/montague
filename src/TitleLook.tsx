@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Amount, Check, Choices, Row, Slide } from "./controls";
-import type { Align, Title, TitleChange } from "./project";
+import type { Align, Placement, Title, TitleChange } from "./project";
 
 const WEIGHTS = [
   [300, "Light"],
@@ -20,19 +20,63 @@ const ALIGNS: [Align, string][] = [
   ["right", "Right"],
 ];
 
+/// The usual ways subtitles stand out from the picture.
+const CLEAR = "#00000000";
+const STYLES = [
+  ["boxed", "Boxed"],
+  ["outline", "Outline"],
+  ["shadow", "Shadow"],
+] as const;
+type Style = (typeof STYLES)[number][0];
+const LOOKS: Record<Style, TitleChange> = {
+  boxed: { background: "#000000a6", outlineWidth: 0, shadow: 0 },
+  outline: { background: CLEAR, outline: "#000000", outlineWidth: 0.08, shadow: 0 },
+  shadow: { background: CLEAR, outlineWidth: 0, shadow: 0.8 },
+};
+const styleOf = (t: Title): Style | null => (alphaOf(t.background) > 0 ? "boxed" : t.outlineWidth > 0 ? "outline" : t.shadow > 0 ? "shadow" : null);
+
+/// How high up the frame the middle of the subtitles is, in percent, and
+/// where new ones are (see `Subtitles::new`).
+export type Height = { placement: Placement; shown: Placement; home: number; onTry: (y: number | null) => void; onSet: (y: number) => void };
+const height = (y: number) => (0.5 - y) * 100;
+
 /// With several selected it starts from the first, and changes only what is
 /// touched.
-export function TitleLook({ title, count, onChange }: { title: Title; count: number; onChange: (change: TitleChange) => void }) {
+export function TitleLook({ title, count, subtitles, onChange }: { title: Title; count: number; subtitles?: Height; onChange: (change: TitleChange) => void }) {
   const fonts = useFonts();
   // A font from another computer is still what the title asks for.
   const missing = title.font !== "" && fonts !== null && !fonts.includes(title.font);
   const boxed = alphaOf(title.background) > 0;
+  const size = (
+    <Slide label="Size" unit="%" digits={1} min={1} max={100} from={(v) => 10 ** v} to={Math.log10} home={title.size * 100} step={0.1} value={title.size * 100} onSet={(v) => onChange({ size: v / 100 })} />
+  );
   return (
     <>
       {count === 1 && (
         <>
           <LiveText label="Text" rows={2} value={title.text} onChange={(text) => onChange({ text })} />
-          <LiveText label="Second line" rows={1} value={title.detail} onChange={(detail) => onChange({ detail })} />
+          {!subtitles && <LiveText label="Second line" rows={1} value={title.detail} onChange={(detail) => onChange({ detail })} />}
+        </>
+      )}
+      {subtitles && (
+        <>
+          <Row label="Style">
+            <Choices label="Style" options={STYLES} value={styleOf(title)} onPick={(style) => onChange(LOOKS[style])} />
+          </Row>
+          {size}
+          <Slide
+            label="Height"
+            unit="%"
+            digits={1}
+            min={3}
+            max={97}
+            step={0.5}
+            home={subtitles.home}
+            value={height(subtitles.placement.y)}
+            tried={height(subtitles.shown.y)}
+            onTry={(v) => subtitles.onTry(v === null ? null : 0.5 - v / 100)}
+            onSet={(v) => subtitles.onSet(0.5 - v / 100)}
+          />
         </>
       )}
       <Row label="Font">
@@ -69,10 +113,10 @@ export function TitleLook({ title, count, onChange }: { title: Title; count: num
           </button>
         </div>
       </Row>
-      <Slide label="Size" unit="%" digits={1} min={1} max={100} from={(v) => 10 ** v} to={Math.log10} home={title.size * 100} step={0.1} value={title.size * 100} onSet={(v) => onChange({ size: v / 100 })} />
+      {!subtitles && size}
       <Colour label="Colour" value={title.color} onChange={(color) => onChange({ color })} />
       <Colour label="Behind" value={title.background} onChange={(background) => onChange({ background })} />
-      {boxed && <Check label="Cover the whole frame" checked={title.fill} onChange={(fill) => onChange({ fill })} />}
+      {boxed && !subtitles && <Check label="Cover the whole frame" checked={title.fill} onChange={(fill) => onChange({ fill })} />}
       <Slide label="Shadow" unit="%" min={0} max={100} home={0} step={1} value={title.shadow * 100} onSet={(v) => onChange({ shadow: v / 100 })} />
       <Slide label="Outline" unit="%" min={0} max={100} home={0} step={1} value={title.outlineWidth * 500} onSet={(v) => onChange({ outlineWidth: v / 500 })} />
       {title.outlineWidth > 0 && <Colour label="Its colour" value={title.outline} onChange={(outline) => onChange({ outline })} />}
@@ -104,8 +148,8 @@ function useFonts() {
   return fonts;
 }
 
-/// Text sent as it is typed.
-function LiveText({ label, rows, value, onChange }: { label: string; rows: number; value: string; onChange: (text: string) => void }) {
+/// Text sent as it is typed: what the field shows, and how to change it.
+export function useLive(value: string, onChange: (text: string) => void): [string, (text: string) => void] {
   const [draft, setDraft] = useState(value);
   /// Sent, and not yet back as the project's: older text coming back must
   /// not replace what was typed since.
@@ -120,6 +164,16 @@ function LiveText({ label, rows, value, onChange }: { label: string; rows: numbe
     sent.current = [];
     setDraft(value);
   }, [value]);
+  const write = (text: string) => {
+    sent.current.push(text);
+    setDraft(text);
+    onChange(text);
+  };
+  return [draft, write];
+}
+
+function LiveText({ label, rows, value, onChange }: { label: string; rows: number; value: string; onChange: (text: string) => void }) {
+  const [draft, write] = useLive(value, onChange);
   return (
     <textarea
       aria-label={label}
@@ -127,12 +181,7 @@ function LiveText({ label, rows, value, onChange }: { label: string; rows: numbe
       rows={rows}
       maxLength={2000}
       value={draft}
-      onChange={(e) => {
-        const text = e.currentTarget.value;
-        sent.current.push(text);
-        setDraft(text);
-        onChange(text);
-      }}
+      onChange={(e) => write(e.currentTarget.value)}
     />
   );
 }

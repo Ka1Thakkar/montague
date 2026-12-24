@@ -61,8 +61,8 @@ export const useCropGuide = () => usePref("montague.guides.crop", cropGuide, (c)
 /// Whether the project's files show beside the preview.
 export const useBin = () => usePref("montague.bin", onOff(true), showOnOff);
 /// What the panel of things to add shows.
-export type BinTab = "media" | "titles" | "transitions";
-const binTab = (raw: string | null): BinTab => (raw === "titles" || raw === "transitions" ? raw : "media");
+export type BinTab = "media" | "titles" | "transitions" | "subtitles";
+const binTab = (raw: string | null): BinTab => (raw === "titles" || raw === "transitions" || raw === "subtitles" ? raw : "media");
 export const useBinTab = () => usePref("montague.bin.tab", binTab, String);
 /// The inspector's sections that are folded away.
 const names = (raw: string | null): string[] => (raw ? raw.split(",") : []);

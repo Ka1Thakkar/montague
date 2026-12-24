@@ -65,7 +65,7 @@ fn project(path: &Path) -> Project {
     p.apply(op).unwrap();
     for (start, source_in, duration) in [(0.0, 1.0, 1.0), (1.0, 3.0, 0.5), (2.0, 0.5, 0.5)] {
         let clip =
-            Clip { id: ClipId(p.new_id()), media, start: secs(start), source_in: secs(source_in), duration: secs(duration), sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, enter: None, exit: None, speed: Default::default(), keys: Default::default() };
+            Clip { id: ClipId(p.new_id()), media, start: secs(start), source_in: secs(source_in), duration: secs(duration), sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, enter: None, exit: None, speed: Default::default(), keys: Default::default(), spoken: None };
         p.apply(Op::AddClip { track, clip }).unwrap();
     }
     p
@@ -220,7 +220,7 @@ fn an_sd_source_keeps_its_colours_in_the_bt709_export() {
     let Op::AddTrack { track: ref t, .. } = op else { unreachable!() };
     let track = t.id;
     p.apply(op).unwrap();
-    let clip = Clip { id: ClipId(p.new_id()), media, start: Time::ZERO, source_in: Time::ZERO, duration: secs(0.3), sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, enter: None, exit: None, speed: Default::default(), keys: Default::default() };
+    let clip = Clip { id: ClipId(p.new_id()), media, start: Time::ZERO, source_in: Time::ZERO, duration: secs(0.3), sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, enter: None, exit: None, speed: Default::default(), keys: Default::default(), spoken: None };
     p.apply(Op::AddClip { track, clip }).unwrap();
 
     let out = dir().join("orange-export.mp4");
@@ -420,4 +420,48 @@ fn colour_is_exported_and_a_lut_must_be_there() {
     let missing = export(Arc::new(s.project().clone()), &out, &options, &mut |_| true).unwrap_err().to_string();
     assert!(missing.contains("negative.cube isn't where it was"), "{missing}");
     assert!(!out.exists());
+}
+
+#[test]
+fn subtitles_go_in_the_picture_or_a_file_beside_it() {
+    use montague_lib::export::SubtitlesOut;
+    use montague_lib::project::session::{Edit, Session};
+    use montague_lib::project::subtitles::NewLine;
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let mut session = Session::default();
+    session.import(&[decode::probe(&source()).unwrap()]).unwrap();
+    let line = NewLine { start: 0.2, end: 1.2, text: "MMMM\nMMMM".into(), spoken: None };
+    session.edit(&Edit::Subtitles { add: vec![line], remove: vec![], ends: vec![], skip: vec![], fresh: false }).unwrap();
+    let project = Arc::new(session.project().clone());
+
+    let write = |name: &str, subtitles, from| {
+        let out = dir().join(name);
+        for old in [out.clone(), out.with_extension("srt")] {
+            let _ = std::fs::remove_file(old);
+        }
+        let options = Options { subtitles, from, to: Some(1.0), ..Options::default() };
+        let exported = export(project.clone(), &out, &options, &mut |_| true).unwrap();
+        let shown = FrameSource::open(&out).unwrap().0.seek(0.5).unwrap().unwrap().frame;
+        (exported, shown)
+    };
+    let (burned, with) = write("burned.mp4", SubtitlesOut::Picture, None);
+    let (off, without) = write("off.mp4", SubtitlesOut::Off, None);
+    let (filed, clean) = write("filed.mp4", SubtitlesOut::File, Some(0.4));
+    assert_eq!((burned.subtitles, off.subtitles), (None, None));
+
+    // The words are there or they aren't.
+    let differ = |a: &montague_lib::preview::VideoFrame, b: &montague_lib::preview::VideoFrame| {
+        a.planes[0].data.iter().zip(&b.planes[0].data).filter(|(a, b)| a.abs_diff(**b) > 60).count()
+    };
+    assert!(differ(&with, &without) > 200, "{}", differ(&with, &without));
+    assert_eq!(clean.planes[0].width, without.planes[0].width);
+
+    // From the start of the part that is exported.
+    let file = filed.subtitles.unwrap();
+    assert_eq!(file, dir().join("filed.srt"));
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "1\n00:00:00,000 --> 00:00:00,600\nMMMM\nMMMM\n\n");
+    assert!(!dir().join(".filed.srt.part").exists());
 }

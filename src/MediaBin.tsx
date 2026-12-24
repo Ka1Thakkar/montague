@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type ReactNode } from "react";
 import { onMedia, picture, want, wantNothing } from "./clipMedia";
 import { Icon } from "./Icon";
 import type { Carried } from "./carry";
@@ -11,6 +11,7 @@ const TABS: [BinTab, string][] = [
   ["media", "Media"],
   ["titles", "Titles"],
   ["transitions", "Transitions"],
+  ["subtitles", "Subtitles"],
 ];
 
 const length = (t: number) => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, "0")}`;
@@ -61,6 +62,7 @@ export function MediaBin({
   onPlace,
   onRelink,
   onCarry,
+  subtitles,
   onDetach,
   onClose,
 }: {
@@ -79,6 +81,7 @@ export function MediaBin({
   onRelink: (media: Media) => void;
   /// A file was pressed, and may be dragged to the timeline.
   onCarry: (e: React.PointerEvent, item: Carried) => void;
+  subtitles: ReactNode;
   /// Both missing when it is in a window of its own.
   onDetach?: () => void;
   onClose?: () => void;
@@ -157,6 +160,7 @@ export function MediaBin({
           )}
         </>
       )}
+      {tab === "subtitles" && subtitles}
       {tab === "media" && (<>
       <div className="bin-find">
         <label>

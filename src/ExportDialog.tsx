@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Dialog } from "./Dialog";
-import { EXPORT_FORMATS, type ExportFormat, type ExportOptions, type ExportQuality, useExportPrefs } from "./exports";
+import { EXPORT_FORMATS, type ExportFormat, type ExportOptions, type ExportQuality, type ExportSubtitles, useExportPrefs } from "./exports";
 import { formatTime, type Settings } from "./project";
 
 const QUALITIES: { id: ExportQuality; name: string }[] = [
@@ -9,6 +9,11 @@ const QUALITIES: { id: ExportQuality; name: string }[] = [
   { id: "good", name: "Good" },
   { id: "small", name: "Small file" },
 ];
+const SUBTITLES: Record<ExportSubtitles, { name: string; about: string }> = {
+  off: { name: "Off", about: "The video has none, and no file is saved." },
+  picture: { name: "In the picture", about: "Always visible. Best for shorts, which many people watch without sound." },
+  file: { name: ".srt file", about: "Saved beside the video, to upload to YouTube, where viewers can turn them on or off." },
+};
 const SIDES = [2160, 1440, 1080, 720, 480];
 const even = (v: number) => 2 * Math.round(v / 2);
 
@@ -18,6 +23,7 @@ export function ExportDialog({
   fps,
   duration,
   marks,
+  subtitles,
   onExport,
   onClose,
 }: {
@@ -25,6 +31,8 @@ export function ExportDialog({
   fps: number;
   duration: number;
   marks: { in: number | null; out: number | null };
+  /// Whether there are any.
+  subtitles: boolean;
   onExport: (options: ExportOptions) => void;
   onClose: () => void;
 }) {
@@ -93,6 +101,21 @@ export function ExportDialog({
               ))}
             </span>
           </div>
+          {subtitles && (
+            <div className="setrow">
+              <span>
+                Subtitles
+                <div className="help">{SUBTITLES[prefs.subtitles].about}</div>
+              </span>
+              <span className="segments" role="group" aria-label="Subtitles">
+                {(Object.keys(SUBTITLES) as ExportSubtitles[]).map((s) => (
+                  <button key={s} type="button" aria-pressed={prefs.subtitles === s} onClick={() => setPrefs({ ...prefs, subtitles: s })}>
+                    {SUBTITLES[s].name}
+                  </button>
+                ))}
+              </span>
+            </div>
+          )}
         </>
       )}
       <div className="setrow">
@@ -117,7 +140,7 @@ export function ExportDialog({
           className="primary"
           disabled={!formats?.length}
           onClick={() =>
-            onExport({ format, quality: prefs.quality, shortSide: picture ? side : null, from: ranged ? from : null, to: ranged ? to : null })
+            onExport({ format, quality: prefs.quality, shortSide: picture ? side : null, from: ranged ? from : null, to: ranged ? to : null, subtitles: picture && subtitles ? prefs.subtitles : "off" })
           }
         >
           Choose where…

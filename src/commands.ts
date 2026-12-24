@@ -14,6 +14,7 @@ export const COMMANDS: [string, string, IconName, string?, string?][] = [
   ["next_keyframe", "Go to the next keyframe", "forward", "⌥→", "animate"],
   ["previous_keyframe", "Go to the previous keyframe", "back", "⌥←", "animate"],
   ["add_title", "Add a title", "text", "⌘T", "text words"],
+  ["make_subtitles", "Make or update the subtitles", "speech", undefined, "captions transcript words srt"],
   ["copy", "Copy", "tracks", "⌘C"],
   ["cut", "Cut", "tracks", "⌘X"],
   ["paste", "Paste at the playhead", "tracks", "⌘V"],

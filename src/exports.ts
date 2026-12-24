@@ -4,6 +4,8 @@ import { usePref } from "./prefs";
 
 export type ExportFormat = "h264" | "hevc" | "proRes" | "m4a" | "mp3" | "wav";
 export type ExportQuality = "high" | "good" | "small";
+/// Not in the video, in its picture, or in an `.srt` file beside it.
+export type ExportSubtitles = "off" | "picture" | "file";
 export type ExportOptions = {
   format: ExportFormat;
   quality: ExportQuality;
@@ -12,6 +14,7 @@ export type ExportOptions = {
   /// Seconds on the timeline; null is its start and end.
   from: number | null;
   to: number | null;
+  subtitles: ExportSubtitles;
 };
 
 export const EXPORT_FORMATS: Record<ExportFormat, { name: string; extension: string; picture: boolean; about: string }> = {
@@ -23,13 +26,14 @@ export const EXPORT_FORMATS: Record<ExportFormat, { name: string; extension: str
   wav: { name: "WAV", extension: "wav", picture: false, about: "Uncompressed, 24 bits." },
 };
 
-type Prefs = { format: ExportFormat; quality: ExportQuality };
+type Prefs = { format: ExportFormat; quality: ExportQuality; subtitles: ExportSubtitles };
 const parse = (raw: string | null): Prefs => {
-  const [format, quality] = (raw ?? "").split(" ");
+  const [format, quality, subtitles] = (raw ?? "").split(" ");
   return {
     format: format in EXPORT_FORMATS ? (format as ExportFormat) : "h264",
     quality: quality === "good" || quality === "small" ? quality : "high",
+    subtitles: subtitles === "off" || subtitles === "file" ? subtitles : "picture",
   };
 };
-const show = (p: Prefs) => `${p.format} ${p.quality}`;
+const show = (p: Prefs) => `${p.format} ${p.quality} ${p.subtitles}`;
 export const useExportPrefs = () => usePref("montague.export", parse, show);

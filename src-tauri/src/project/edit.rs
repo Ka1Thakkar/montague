@@ -29,14 +29,19 @@ pub fn append(project: &Project, track: TrackId, media: MediaId) -> Result<Op, E
     let start = project.track(track).ok_or(EditError::UnknownTrack(track))?.end();
     let duration = project.media.get(&media).ok_or(EditError::UnknownMedia(media))?.duration;
     let id = ClipId(project.new_id());
-    Ok(Op::AddClip { track, clip: Clip { id, media, start, source_in: Time::ZERO, duration, sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, enter: None, exit: None, speed: Default::default(), keys: Default::default() } })
+    Ok(Op::AddClip { track, clip: Clip { id, media, start, source_in: Time::ZERO, duration, sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, enter: None, exit: None, speed: Default::default(), keys: Default::default(), spoken: None } })
 }
 
 /// The track new footage or sound goes on: the lowest unlocked video track,
 /// with the others laid over it, or the first unlocked audio track.
 pub(super) fn main_track(project: &Project, kind: TrackKind) -> Option<&Track> {
-    let mut open = project.tracks.iter().filter(|t| t.kind == kind && !t.locked);
+    let mut open = project.tracks.iter().filter(|t| t.kind == kind && !t.locked && t.subtitles.is_none());
     if kind == TrackKind::Video { open.next_back() } else { open.next() }
+}
+
+/// Where a new video track goes to be over the others: below the subtitles.
+pub(super) fn top(project: &Project) -> usize {
+    project.tracks.iter().take_while(|t| t.subtitles.is_some()).count()
 }
 
 /// `c` as two clips meeting at `at`, which is inside it. The first keeps its
@@ -71,6 +76,8 @@ fn clear(project: &Project, track: &Track, start: Time, end: Time) -> Vec<Op> {
             (false, false) => removes.push(Op::RemoveClip { id: c.id }),
             (true, false) => trims.push(set(halves(project, c, start).0)),
             (false, true) => trims.push(set(Clip { id: c.id, ..halves(project, c, end).1 })),
+            // Its words would be there twice.
+            (true, true) if track.subtitles.is_some() => trims.push(set(halves(project, c, start).0)),
             (true, true) => {
                 trims.push(set(halves(project, c, start).0));
                 trims.push(Op::AddClip { track: track_id, clip: halves(project, c, end).1 });
@@ -114,12 +121,18 @@ pub fn ripple_delete(project: &Project, start: Time, end: Time) -> Result<Vec<Op
         let moved = shift(track, &cleared, end, start - end);
         ops.extend(cleared);
         ops.extend(moved);
+        // A subtitle goes on over the join, as one line.
+        if track.subtitles.is_some()
+            && let Some(c) = track.clips.iter().find(|c| c.start < start && c.end() > end)
+        {
+            ops.push(Op::SetClip { track: track.id, clip: c.with_end(c.end() - (end - start)) });
+        }
     }
     Ok(ops)
 }
 
 /// Opens a gap of `len` at `at` on every unlocked track, splitting clips
-/// that lie across it.
+/// that lie across it, but for subtitles, which stay whole.
 pub fn make_room(project: &Project, at: Time, len: Time) -> Vec<Op> {
     open_gap(project, at, len, &|_| true)
 }
@@ -133,7 +146,7 @@ fn open_gap(project: &Project, at: Time, len: Time, splits: &dyn Fn(&Clip) -> bo
         let split: Vec<Op> = track
             .clips
             .iter()
-            .filter(|c| c.start < at && c.end() > at && splits(c))
+            .filter(|c| c.start < at && c.end() > at && track.subtitles.is_none() && splits(c))
             .flat_map(|c| {
                 let (head, tail) = halves(project, c, at);
                 [Op::SetClip { track: track.id, clip: head }, Op::AddClip { track: track.id, clip: tail }]
@@ -403,7 +416,7 @@ pub fn restore(project: &Project, cut: &Cut, from: Time, to: Time) -> Vec<Op> {
         for c in track.clips.iter().filter(|_| ripple) {
             if c.start >= at && Some(c.id) != join_after.map(|a| a.id) {
                 shifts.push((c.start, Op::SetClip { track: track.id, clip: Clip { start: c.start + len, ..c.clone() } }));
-            } else if c.start < at && c.end() > at {
+            } else if c.start < at && c.end() > at && track.subtitles.is_none() {
                 // Lies across the cut: what follows it moves with the rest.
                 let (head, tail) = halves(project, c, at);
                 places.push(Op::SetClip { track: track.id, clip: head });
@@ -428,7 +441,7 @@ pub fn restore(project: &Project, cut: &Cut, from: Time, to: Time) -> Vec<Op> {
                 let level = Level { gain, fade_in: Time::ZERO, fade_out: join_after.map_or(Time::ZERO, |a| a.level.fade_out) };
                 // Before the clip after, it's that clip that must not move.
                 let source_in = join_after.map_or(from, |a| a.source_out() - speed.media(duration));
-                let clip = Clip { id: ClipId(project.new_id()), media, start: at, source_in, duration, sound, level, placement, grade, title: None, enter: join_after.and_then(|a| a.enter), exit, speed, keys };
+                let clip = Clip { id: ClipId(project.new_id()), media, start: at, source_in, duration, sound, level, placement, grade, title: None, enter: join_after.and_then(|a| a.enter), exit, speed, keys, spoken: None };
                 Op::AddClip { track: track.id, clip }
             }
         });
