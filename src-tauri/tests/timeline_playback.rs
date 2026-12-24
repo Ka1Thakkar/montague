@@ -94,6 +94,7 @@ impl Fixture {
             placement: Default::default(),
             grade: Default::default(),
             title: None,
+            card: None,
             enter: None,
             exit: None,
             speed: Default::default(),

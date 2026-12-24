@@ -172,14 +172,14 @@ export function useLive(value: string, onChange: (text: string) => void): [strin
   return [draft, write];
 }
 
-function LiveText({ label, rows, value, onChange }: { label: string; rows: number; value: string; onChange: (text: string) => void }) {
+export function LiveText({ label, rows, longest = 2000, value, onChange }: { label: string; rows: number; longest?: number; value: string; onChange: (text: string) => void }) {
   const [draft, write] = useLive(value, onChange);
   return (
     <textarea
       aria-label={label}
       placeholder={label}
       rows={rows}
-      maxLength={2000}
+      maxLength={longest}
       value={draft}
       onChange={(e) => write(e.currentTarget.value)}
     />

@@ -88,8 +88,8 @@ impl Prop {
         match self {
             Prop::Gain => c.sound,
             _ if Prop::PICTURE.contains(&self) => kind == TrackKind::Video,
-            // Titles have colours of their own.
-            _ => kind == TrackKind::Video && c.title.is_none(),
+            // Titles and cards have colours of their own.
+            _ => kind == TrackKind::Video && !c.is_drawn(),
         }
     }
 }

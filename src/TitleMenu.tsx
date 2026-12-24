@@ -1,10 +1,9 @@
 import { Icon } from "./Icon";
 import { Menu } from "./Menu";
-import { TITLES } from "./Library";
-import type { TitleStyle } from "./project";
+import { WORDS, type WordsKind } from "./Library";
 
-/// Adds titles at the playhead.
-export function TitleMenu({ disabled, onAdd }: { disabled: boolean; onAdd: (style: TitleStyle) => void }) {
+/// Adds titles and cards at the playhead.
+export function TitleMenu({ disabled, onAdd }: { disabled: boolean; onAdd: (style: WordsKind) => void }) {
   return (
     <Menu
       label={
@@ -12,12 +11,12 @@ export function TitleMenu({ disabled, onAdd }: { disabled: boolean; onAdd: (styl
           <Icon name="text" /> Text
         </>
       }
-      title="Add a title at the playhead"
+      title="Add a title or a card at the playhead"
       disabled={disabled}
       align="left"
     >
       {(close) =>
-        TITLES.map(([style, name, what]) => (
+        WORDS.map(([style, name, what]) => (
           <button
             key={style}
             role="menuitem"

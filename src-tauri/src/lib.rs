@@ -98,6 +98,7 @@ pub fn run() {
             preview::lut::lut_check,
             preview::title_fonts,
             preview::title_size,
+            preview::card_place,
             workspace::project_snapshot,
             workspace::project_play,
             workspace::project_new,

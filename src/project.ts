@@ -20,7 +20,7 @@ export type Media = {
 };
 export type Clip = {
   id: number;
-  /// 0 for a title, which has no media.
+  /// 0 for a title or a card, which have no media.
   media: number;
   start: number;
   sourceIn: number;
@@ -34,6 +34,7 @@ export type Clip = {
   /// Left out when it is as shot.
   grade?: Grade;
   title?: Title;
+  card?: Card;
   /// How it comes on, from the clip before it when they meet, and goes off.
   enter?: Transition;
   exit?: Transition;
@@ -68,6 +69,12 @@ export type Title = {
   shadow: number;
 };
 export type TitleChange = Partial<Title>;
+/// A graphic from a template, which comes on and goes off by itself (see
+/// card.rs).
+export type Template = "text" | "name";
+export type Motion = "calm" | "snappy" | "none";
+export type Card = { template: Template; text: string; detail: string; motion: Motion };
+export type CardChange = Partial<Omit<Card, "template">>;
 /// What a new title starts as.
 export type TitleStyle = "title" | "card" | "lowerThird" | "caption";
 /// Where a clip's picture is drawn: its middle's distance from the frame's in
@@ -202,6 +209,8 @@ export type Edit =
   /// What is left out of `change` stays as it is. For a subtitle, all but
   /// the words changes on every line.
   | { kind: "setTitle"; clips: number[]; change: TitleChange }
+  | { kind: "addCard"; at: number; template: Template }
+  | { kind: "setCard"; clips: number[]; change: CardChange }
   | { kind: "joinSubtitles"; clips: number[] }
   /// Null is a plain cut. `length` is in seconds.
   | { kind: "setTransition"; clips: number[]; edge: "start" | "end"; transition: Partial<Omit<Transition, "kind">> & Pick<Transition, "kind"> | null }
@@ -251,12 +260,17 @@ export function duration(project: Project) {
 
 export const baseName = (path: string) => path.split(/[\\/]/).pop() ?? path;
 
-/// What a clip is called: its file, or a title's first line. Mirrors
-/// `Title::name`.
+/// Whether Montague draws a clip's picture, rather than it coming from a
+/// file. Mirrors `Clip::is_drawn`.
+export const isDrawn = (clip: Clip) => clip.title !== undefined || clip.card !== undefined;
+
+/// What a clip is called: its file, or the first line of a title or a card.
+/// Mirrors `Title::name`.
 export function clipName(project: Project, clip: Clip) {
-  if (clip.title) {
-    const lines = `${clip.title.text}\n${clip.title.detail}`.split("\n");
-    return lines.map((l) => l.trim()).find(Boolean) ?? "Title";
+  const words = clip.title ?? clip.card;
+  if (words) {
+    const lines = `${words.text}\n${words.detail}`.split("\n");
+    return lines.map((l) => l.trim()).find(Boolean) ?? (clip.title ? "Title" : "Card");
   }
   const media = project.media[String(clip.media)];
   return media ? baseName(media.path) : "missing";
@@ -304,7 +318,7 @@ export function markerTimes(project: Project, marker: Marker): number[] {
 }
 
 /// Whether another file's picture covers placeholder `marker` wherever it
-/// shows. Titles over it don't count. Mirrors `Project::filled`.
+/// shows. Titles and cards over it don't count. Mirrors `Project::filled`.
 export function filled(project: Project, marker: Marker): boolean {
   if (marker.length == null) return false;
   const times = markerTimes(project, marker);
@@ -316,7 +330,7 @@ export function filled(project: Project, marker: Marker): boolean {
       const spans = project.tracks
         .filter((t) => t.kind === "video")
         .flatMap((t) => t.clips)
-        .filter((c) => !c.title && c.media !== marker.media && c.start + c.duration > start && c.start < end)
+        .filter((c) => !isDrawn(c) && c.media !== marker.media && c.start + c.duration > start && c.start < end)
         .map((c) => [c.start, c.start + c.duration] as const)
         .sort((a, b) => a[0] - b[0]);
       let covered = start;

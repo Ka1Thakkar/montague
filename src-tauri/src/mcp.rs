@@ -1019,8 +1019,9 @@ fn describe(project: &Project) -> serde_json::Value {
             "subtitles": t.subtitles.as_ref().map(|s| json!({ "lines": t.clips.len(), "look": s.title, "picture": s.placement })),
             "clips": t.clips.iter().enumerate().filter(|_| t.subtitles.is_none()).map(|(i, c)| json!({
                 "id": c.id.0,
-                "media": c.title.is_none().then_some(c.media.0),
+                "media": (!c.is_drawn()).then_some(c.media.0),
                 "title": c.title,
+                "card": c.card,
                 "start": secs(c.start),
                 "end": secs(c.end()),
                 "sourceIn": secs(c.source_in),

@@ -3,6 +3,7 @@
 //! change is an [`Op`] with an inverse. Independent of Tauri, so it is tested
 //! headless.
 
+pub mod card;
 pub mod changeset;
 pub mod edit;
 pub mod grade;
@@ -18,6 +19,7 @@ pub mod title;
 pub mod transition;
 
 pub use model::{Clip, ClipId, CueClass, CueEntry, CueKey, CueKind, CueRef, Crop, EditError, History, Level, Marker, MarkerId, Media, MediaId, Op, Placement, Project, ScriptDoc, ScriptId, Settings, Track, TrackId, TrackKind, Transaction};
+pub use card::{Card, CardChange, Motion, OnScreen, Template};
 pub use grade::{Grade, GradeChange, Lut};
 pub use keys::{Ease, Key, Keys, Prop};
 pub use speed::Speed;

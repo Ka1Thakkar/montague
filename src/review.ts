@@ -6,7 +6,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { emit } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useShared } from "./shared";
-import { duration, FLICKS_PER_SECOND, secs, shownAt, sourceOut, speedOf, type Changeset, type Clip, type Project } from "./project";
+import { duration, isDrawn, FLICKS_PER_SECOND, secs, shownAt, sourceOut, speedOf, type Changeset, type Clip, type Project } from "./project";
 
 /// A stretch of a track (timeline seconds) that only one side has.
 export type Span = { track: number; start: number; end: number };
@@ -19,14 +19,14 @@ export type Focus = { changeset: number; proposal: number | null };
 export const SHOW_PROPOSAL = "review://show";
 export const showProposal = (focus: Focus) => emit(SHOW_PROPOSAL, focus);
 
-/// Whether two clips show the same thing: the same media, or for titles,
-/// which have none, the same title. A split gives the later part an id of
+/// Whether two clips show the same thing: the same media, or for titles
+/// and cards, which have none, the same words. A split gives the later part an id of
 /// its own, starting further into the same words.
 function sameSource(a: Clip, b: Clip): boolean {
   const held = (c: Clip) => speedOf(c) === 0;
   if (held(a) || held(b)) return held(a) && held(b) && a.media === b.media && a.sourceIn === b.sourceIn;
-  if (!a.title || !b.title) return a.media === b.media;
-  return a.id === b.id || (a.sourceIn !== b.sourceIn && JSON.stringify(a.title) === JSON.stringify(b.title));
+  if (!isDrawn(a) || !isDrawn(b)) return a.media === b.media;
+  return a.id === b.id || (a.sourceIn !== b.sourceIn && JSON.stringify([a.title, a.card]) === JSON.stringify([b.title, b.card]));
 }
 
 /// The part of its media a clip plays. A freeze frame plays none, so all of
@@ -85,11 +85,11 @@ export type Review = {
   withEarlier: boolean;
 };
 
-const layout = (p: Project) => JSON.stringify(p.tracks.map((t) => [t.id, t.clips.map((c) => [c.title ? c.id : c.media, c.start, c.sourceIn, c.duration, c.speed, c.sound])]));
+const layout = (p: Project) => JSON.stringify(p.tracks.map((t) => [t.id, t.clips.map((c) => [isDrawn(c) ? c.id : c.media, c.start, c.sourceIn, c.duration, c.speed, c.sound])]));
 
 /// How many clips in both look or sound different.
 function adjustments(a: Project, b: Project) {
-  const looks = (p: Project) => new Map(p.tracks.flatMap((t) => t.clips.map((c) => [c.id, JSON.stringify([c.placement, c.grade, c.level, c.title, c.enter, c.exit, c.keys])])));
+  const looks = (p: Project) => new Map(p.tracks.flatMap((t) => t.clips.map((c) => [c.id, JSON.stringify([c.placement, c.grade, c.level, c.title, c.card, c.enter, c.exit, c.keys])])));
   const after = looks(b);
   return [...looks(a)].filter(([id, look]) => after.has(id) && after.get(id) !== look).length;
 }

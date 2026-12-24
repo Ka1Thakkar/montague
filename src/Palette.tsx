@@ -6,7 +6,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Icon, type IconName } from "./Icon";
 import { usePref } from "./prefs";
-import { formatTime, secs, shownAt, sourceOut, FLICKS_PER_SECOND, type Project } from "./project";
+import { isDrawn, formatTime, secs, shownAt, sourceOut, FLICKS_PER_SECOND, type Project } from "./project";
 import { parseTimecode } from "./Timecode";
 import { position } from "./playback";
 
@@ -85,7 +85,7 @@ export function Palette({
     if (typed.length < 3 || !files.length) return setSaid({ phrase: typed, places: [] });
     let current = true;
     const done = (places: Said[]) => current && setSaid({ phrase: typed, places });
-    const clips = (project?.tracks ?? []).flatMap((t) => t.clips).filter((c) => c.sound && !c.title);
+    const clips = (project?.tracks ?? []).flatMap((t) => t.clips).filter((c) => c.sound && !isDrawn(c));
     const media = files.map((m) => ({ path: m.path, used: clips.filter((c) => c.media === m.id).map((c) => [secs(c.sourceIn), secs(sourceOut(c))]) }));
     const timer = setTimeout(() => {
       invoke<Said[]>("transcript_search", { phrase: typed, media, limit: 40 })

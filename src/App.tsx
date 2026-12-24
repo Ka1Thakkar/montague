@@ -5,7 +5,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow, Window } from "@tauri-apps/api/window";
 import { ask, open, save } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
-import { duration as projectDuration, formatTime, FLICKS_PER_SECOND, fps as rateFps, baseName, projectName, secs, Snapshot, type Copied, type Edit, type Media, type Project, type ScriptDoc, type Transition, markerTimes, clipName, type TitleStyle } from "./project";
+import { duration as projectDuration, formatTime, isDrawn, FLICKS_PER_SECOND, fps as rateFps, baseName, projectName, secs, Snapshot, type Copied, type Edit, type Media, type Project, type ScriptDoc, type Transition, markerTimes, clipName, type TitleStyle } from "./project";
 import { Timeline, type Drop } from "./Timeline";
 import { ReviewBar } from "./ReviewBar";
 import { CARRIES, useAway, useCarryIn, type Carry, type Panel } from "./panels";
@@ -13,7 +13,7 @@ import { SHOW_PROPOSAL, sameMoment, useNewSession, useReview, type Focus } from 
 import { followShared, useShared } from "./shared";
 import { carriedName, type Carried } from "./carry";
 import { COMMANDS } from "./commands";
-import { TITLES, TRANSITIONS } from "./Library";
+import { templateOf, TRANSITIONS, WORDS, type WordsKind } from "./Library";
 import { Palette, type Found } from "./Palette";
 import { joined, nearestJoin, suits, type Join } from "./transitions";
 import { AgentPanel } from "./AgentPanel";
@@ -39,7 +39,7 @@ import { ProjectSettings } from "./ProjectSettings";
 import { MediaBin } from "./MediaBin";
 import { Subtitles } from "./Subtitles";
 import { Inspector, type ClipEdge } from "./Inspector";
-import { shapeOf, sizeIn, usePlacing, useTitleSize } from "./placement";
+import { shapeOf, sizeIn, useOwnBox, usePlacing } from "./placement";
 import { ScriptPage, type ScriptPlace } from "./ScriptPage";
 import { editorUndo, flushScript } from "./ScriptEditor";
 import { Icon } from "./Icon";
@@ -678,12 +678,14 @@ function App({ panel }: { panel?: Panel }) {
     const tracks = latest.current.snapshot?.project.tracks ?? [];
     setSelection(new Set(tracks.filter((t) => !t.locked).flatMap((t) => t.clips.map((c) => c.id))));
   };
-  /// The titles there were when one was added, to select the new one.
+  /// The titles and cards there were when one was added, to select the new
+  /// one.
   const adding = useRef<Set<number> | null>(null);
-  const titleIds = (p: Project | undefined) => (p?.tracks ?? []).flatMap((t) => t.clips.filter((c) => c.title).map((c) => c.id));
-  const addTitle = (style: TitleStyle = "title", at = position().time) => {
+  const titleIds = (p: Project | undefined) => (p?.tracks ?? []).flatMap((t) => t.clips.filter(isDrawn).map((c) => c.id));
+  const addTitle = (style: WordsKind = "title", at = position().time) => {
     if (!latest.current.proposedShown) adding.current = new Set(titleIds(latest.current.snapshot?.project));
-    edit({ kind: "addTitle", at, style });
+    const template = templateOf(style);
+    edit(template ? { kind: "addCard", at, template } : { kind: "addTitle", at, style: style as TitleStyle });
   };
   const addTransition = (kind: Transition["kind"], { clip, edge }: Pick<Join, "clip" | "edge">) => {
     if (proposedShown) return void showCurrent();
@@ -708,6 +710,9 @@ function App({ panel }: { panel?: Panel }) {
     if (!added?.length) return;
     adding.current = null;
     setSelection(new Set(added));
+    // A card is still coming on where it starts, with little to see.
+    const card = project!.tracks.flatMap((t) => t.clips).find((c) => c.card && added.includes(c.id));
+    if (card && !position().playing) latest.current.seekTo(secs(card.start + card.duration / 2));
     // To write in it.
     openSide("inspector");
   }, [project, openSide]);
@@ -724,7 +729,7 @@ function App({ panel }: { panel?: Panel }) {
     const p = position();
     const at = Math.round(p.time * FLICKS_PER_SECOND);
     const clip = s?.project.tracks.filter((t) => t.kind === "video").flatMap((t) => t.clips).find((c) => ids.has(c.id) && c.start <= at && at < c.start + c.duration);
-    const moves = clip && !clip.title && clip.speed !== 0 && !s!.project.media[String(clip.media)]?.still;
+    const moves = clip && !isDrawn(clip) && clip.speed !== 0 && !s!.project.media[String(clip.media)]?.still;
     edit({ kind: "freeze", at: p.time, clip: moves ? clip.id : null });
   };
   const selectedClips = () => (latest.current.snapshot?.project.tracks ?? []).flatMap((t) => t.clips.filter((c) => latest.current.selection.has(c.id)).map((clip) => ({ clip, kind: t.kind })));
@@ -1151,7 +1156,7 @@ function App({ panel }: { panel?: Panel }) {
   const placedAt = usePlayback((p) => (onScreen && only?.keys ? p.time : 0));
   const placing = onScreen && only ? posed(only, placedAt, fps) : null;
 
-  const titleSize = useTitleSize(placing?.title, project?.settings);
+  const ownBox = useOwnBox(placing, project?.settings);
 
   /// Opens the agent panel, wherever it is.
   const openAgent = () => (agentDetached ? openPanel("agent") : openSide("agent"));
@@ -1200,7 +1205,7 @@ function App({ panel }: { panel?: Panel }) {
     };
     return [
       ...COMMANDS.filter(([id]) => usable[id] !== false).map(([id, name, icon, keys, words]) => does(id, name, icon, act(id), { keys, words })),
-      ...TITLES.filter(([style]) => style !== "title").map(([style, name, what]) => does(`title-${style}`, `Add a ${name.toLowerCase()}`, "text", onEdit(() => addTitle(style)), { words: `title text ${what}` })),
+      ...WORDS.filter(([style]) => style !== "title").map(([style, name, what]) => does(`title-${style}`, `Add a ${name.toLowerCase()}`, "text", onEdit(() => addTitle(style)), { words: `title text ${what}` })),
       ...(hasClips ? TRANSITIONS : []).flatMap(([kind, name]) => [
         does(`transition-${kind}`, `${name} at the nearest cut`, "transition", onEdit(() => transitionAtPlayhead(kind)), { words: "add transition fade" }),
         does(`transitions-${kind}`, `${name} at ${selection.size ? "the selected clips' cuts" : "every cut"}`, "transition", onEdit(() => transitionEverywhere(kind)), { words: "add transitions all fade" }),
@@ -1216,7 +1221,7 @@ function App({ panel }: { panel?: Panel }) {
             group: "On the timeline",
             name: clipName(project, c),
             note: `${t.name}, ${formatTime(secs(c.start), fps)}`,
-            icon: c.title ? "text" : t.kind === "audio" ? "sound" : "picture",
+            icon: isDrawn(c) ? "text" : t.kind === "audio" ? "sound" : "picture",
             run: () => {
               // What shows the clip, unless it's there already.
               const now = position().time * FLICKS_PER_SECOND;
@@ -1617,11 +1622,12 @@ function App({ panel }: { panel?: Panel }) {
                 {playable && previewHost === "main" && project && (
                   <Guides width={project.settings.width} height={project.settings.height} view={view} />
                 )}
-                {placing && previewHost === "main" && project && (!placing.title || titleSize) && (
+                {placing && previewHost === "main" && project && (!isDrawn(placing) || ownBox) && (
                   <Placer
                     key={placing.id}
                     frame={project.settings}
-                    size={titleSize ?? sizeIn(1, shapeOf(project, placing), project.settings.width / project.settings.height)}
+                    home={ownBox ?? undefined}
+                    size={ownBox ?? sizeIn(1, shapeOf(project, placing), project.settings.width / project.settings.height)}
                     view={view}
                     placement={(tried?.clip === placing.id && tried.placement) || placing.placement}
                     turns={!!placing.keys?.rotation}
