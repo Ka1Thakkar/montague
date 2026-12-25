@@ -35,10 +35,10 @@ use crate::index::transcript::{Status as TranscriptStatus, Transcripts};
 use crate::project::changeset::{Intent, Mark};
 use crate::project::edit::Edge;
 use crate::project::grade::GradeChange;
-use crate::project::subtitles;
-use crate::project::session::{Animation, CropChange, Edit, NewKey, NewTransition, PlacementChange, Session};
+use crate::project::{beats, subtitles};
+use crate::project::session::{Animation, CropChange, Edit, NewKey, NewTransition, PlacementChange, Session, TITLE_SECS};
 use crate::project::{
-    Align, ClipId, CueClass, CueEntry, CueKey, CueKind, CueRef, Direction, Ease, MediaId, Passage, Placement, Project, Prop, TitleChange, TitleStyle, TrackId, TrackKind, TransitionKind,
+    Align, Card, CardChange, CardLookChange, CardStyle, ClipId, CueClass, CueEntry, CueKey, CueKind, CueRef, Direction, Ease, MediaId, Motion, Passage, Placement, Project, Prop, Template, TitleChange, TitleStyle, TrackId, TrackKind, TransitionKind,
 };
 
 /// What a call to [`Desk::with_session`] changed, so the app can tell the UI.
@@ -731,6 +731,157 @@ pub struct SetTitle {
 
 #[derive(Clone, Copy, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
+pub enum TemplateParam {
+    Text,
+    Name,
+    Link,
+    Callout,
+    Quote,
+    List,
+    Photo,
+}
+
+impl TemplateParam {
+    const ALL: [Self; 7] = [Self::Text, Self::Name, Self::Link, Self::Callout, Self::Quote, Self::List, Self::Photo];
+
+    fn template(self) -> Template {
+        match self {
+            Self::Text => Template::Text,
+            Self::Name => Template::Name,
+            Self::Link => Template::Link,
+            Self::Callout => Template::Callout,
+            Self::Quote => Template::Quote,
+            Self::List => Template::List,
+            Self::Photo => Template::Photo,
+        }
+    }
+
+    /// What it is for, what its text and its detail are, and what of it comes
+    /// on as it is said.
+    fn about(self) -> (&'static str, &'static str, Option<&'static str>, Option<&'static str>) {
+        match self {
+            Self::Text => ("Large words over the whole frame, hiding the picture: a line to land, a title, an end card.", "A few words. The second half is in the accent colour: what follows the first line break, or else half of the words.", None, Some("words")),
+            Self::Name => ("Who is talking, low on the left over the picture.", "The name.", Some("What they do."), None),
+            Self::Link => ("Where to go, low in the middle over the picture.", "The address, without https://.", Some("A smaller line above it, such as Try it free."), None),
+            Self::Callout => ("A ring round something in the picture, and what it is. The ring is in the middle of the frame: look with get_frames, then set_picture moves it to the thing and sizes it.", "What it is, in a few words.", None, None),
+            Self::Quote => ("What someone said, on a panel, lighting up word by word.", "The words, without quotation marks.", Some("Who said it, without a dash."), Some("words")),
+            Self::List => ("Points on a panel at the side, numbered, one coming on after the other.", "The points, one on each line, without numbers.", Some("A heading."), Some("points")),
+            Self::Photo => ("A photo filling the frame, slowly growing.", "A caption; empty for none.", None, None),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum MotionParam {
+    Calm,
+    /// Quicker, with a little bounce.
+    Snappy,
+    /// There all at once.
+    None,
+}
+
+/// What brings on the words of a text or a quote, and the points of a list.
+#[derive(Clone, Copy, Default, PartialEq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum TimingParam {
+    /// Each comes on as it is said, wherever that is while the card is on
+    /// screen. Those not said are spaced between the others.
+    #[default]
+    Speech,
+    /// They follow each other at the card's own pace.
+    Own,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct AddCard {
+    /// Which card; list_templates says what each is for.
+    template: TemplateParam,
+    text: String,
+    /// The smaller line, for a template that has one.
+    detail: Option<String>,
+    /// The number of the script's cue it is for, from read_script. The card
+    /// then starts where the cue falls in the cut, and the cue sheet shows
+    /// the cue as made.
+    cue: Option<usize>,
+    /// The script's id, for a cue. Default the first script.
+    script: Option<u64>,
+    /// Timeline seconds where it starts. Needed without a cue, or for one
+    /// that isn't in the cut.
+    at: Option<f64>,
+    /// How many seconds it shows for. When not given, 4, or until just after
+    /// the last of its parts is said.
+    length: Option<f64>,
+    motion: Option<MotionParam>,
+    /// For a photo card: the media id of a still image, from get_timeline.
+    picture: Option<u64>,
+    #[serde(default)]
+    timing: TimingParam,
+    /// Timeline seconds at which each point of a list, or each word, comes
+    /// on, one for every one, in order. For when what is said isn't what the
+    /// card says, so it can't be matched.
+    beats: Option<Vec<f64>>,
+    label: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SetCard {
+    clips: Vec<u64>,
+    text: Option<String>,
+    /// The smaller line; empty for none.
+    detail: Option<String>,
+    motion: Option<MotionParam>,
+    /// The media id of a photo card's image; 0 takes it off.
+    picture: Option<u64>,
+    /// Matches one card's parts to what is said again, or stops them following
+    /// it. Parts that stay the same keep their times when not given.
+    timing: Option<TimingParam>,
+    /// As for add_card, for one card.
+    beats: Option<Vec<f64>>,
+    label: Option<String>,
+}
+
+#[derive(Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum CardStyleParam {
+    /// Light words on a dark panel.
+    Clean,
+    /// Dark words on a light panel, in a font with serifs.
+    Paper,
+    /// Heavy dark words on a panel in the accent colour.
+    Bold,
+    /// Words straight on the picture.
+    Plain,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SetLook {
+    /// Only these cards, which then keep a look of their own. Leave out for
+    /// the look all the project's cards share.
+    #[serde(default)]
+    clips: Vec<u64>,
+    /// Has the clips look like the project's other cards again.
+    #[serde(default)]
+    shared: bool,
+    /// Starts everything else over as the style has it, but for what is given
+    /// with it.
+    style: Option<CardStyleParam>,
+    /// A font family on the user's computer; empty for the style's own.
+    font: Option<String>,
+    /// What stands out, and a bold card's panel, as #rrggbb.
+    accent: Option<String>,
+    /// The words, as #rrggbb.
+    words: Option<String>,
+    /// Behind the words, as #rrggbb, or #rrggbbaa to be see-through.
+    panel: Option<String>,
+    /// How round the panel's corners are, as a part of the frame's shorter
+    /// side: 0 to 0.1.
+    corner: Option<f64>,
+    label: Option<String>,
+}
+
+#[derive(Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
 pub enum TransitionParam {
     /// None: straight from one to the next.
     Cut,
@@ -839,6 +990,51 @@ fn refuse(message: impl Into<String>) -> Result<CallToolResult, ErrorData> {
 /// Seconds, to the microsecond.
 fn secs(t: crate::project::Time) -> f64 {
     (t.as_secs_f64() * 1e6).round() / 1e6
+}
+
+/// How far past its start a card with no length given is listened for,
+/// seconds, and how long it stays after the last of it is said.
+const LISTEN_SECS: f64 = 20.0;
+const AFTER_SAID_SECS: f64 = 2.0;
+
+/// `result`, saying `more` as well, if it isn't an error.
+fn with(mut result: CallToolResult, more: serde_json::Value) -> CallToolResult {
+    if result.is_error == Some(true) {
+        return result;
+    }
+    let mut value = result.structured_content.take().unwrap_or_else(|| json!({}));
+    if let (Some(value), serde_json::Value::Object(more)) = (value.as_object_mut(), more) {
+        value.extend(more);
+    }
+    CallToolResult::structured(value)
+}
+
+fn card_change(text: Option<String>, detail: Option<String>, motion: Option<MotionParam>, picture: Option<u64>) -> Result<CardChange, String> {
+    if [&text, &detail].into_iter().flatten().any(|s| s.chars().count() > Card::LONGEST) {
+        return Err(format!("a card's texts have at most {} characters each", Card::LONGEST));
+    }
+    let motion = motion.map(|m| match m {
+        MotionParam::Calm => Motion::Calm,
+        MotionParam::Snappy => Motion::Snappy,
+        MotionParam::None => Motion::None,
+    });
+    Ok(CardChange { text, detail, motion, picture: picture.map(MediaId), beats: None })
+}
+
+/// Cue `number` of `script` (default the first), and where on the timeline it
+/// falls, seconds, earliest first: nowhere when it isn't in the cut.
+fn cue_place(project: &Project, script: Option<u64>, number: usize) -> Result<(CueKey, Vec<f64>), String> {
+    let doc = match script {
+        Some(id) => project.scripts.iter().find(|d| d.id.0 == id).ok_or_else(|| format!("no script {id}; list_scripts lists them"))?,
+        None => project.scripts.first().ok_or("this project has no scripts yet")?,
+    };
+    let parsed = crate::script::parse(&doc.source);
+    let i = parsed.cues.iter().position(|c| c.number == number).ok_or_else(|| format!("the script has no cue {number}; it has {}", parsed.cues.len()))?;
+    // The words too: cues are renumbered as the script changes.
+    let marks = project.markers.iter().filter(|m| m.cue == Some(CueRef { script: doc.id, number }) && m.label == parsed.cues[i].text);
+    let mut at: Vec<_> = marks.flat_map(|m| project.marker_times(m)).collect();
+    at.sort();
+    Ok((cue_key(doc.id, &parsed, i), at.into_iter().map(secs).collect()))
 }
 
 fn caller(context: &rmcp::service::RequestContext<rmcp::RoleServer>) -> Caller {
@@ -952,7 +1148,8 @@ fn describe_script(doc: &crate::project::ScriptDoc, with_words: bool, project: &
             "spoken": spoken(s.words.clone()),
         })).collect::<Vec<_>>(),
         "cues": script.cues.iter().enumerate().map(|(i, c)| {
-            let class = project.cue_class(&cue_key(doc.id, &script, i));
+            let key = cue_key(doc.id, &script, i);
+            let class = project.cue_class(&key);
             json!({
                 "number": c.number,
                 "text": c.text,
@@ -963,6 +1160,7 @@ fn describe_script(doc: &crate::project::ScriptDoc, with_words: bool, project: &
                 "type": class.map(|k| kind_name(k.kind)),
                 "plan": class.map(|k| &k.plan),
                 "hold": class.and_then(|k| k.hold),
+                "cards": project.made_for(&key).map(|c| c.id.0).collect::<Vec<_>>(),
             })
         }).collect::<Vec<_>>(),
         "notes": script.notes.iter().map(|n| json!({
@@ -976,12 +1174,29 @@ fn describe_script(doc: &crate::project::ScriptDoc, with_words: bool, project: &
     })
 }
 
+/// The number the cue `key` has in its script now, if it is still there.
+fn cue_number(project: &Project, key: &CueKey) -> Option<usize> {
+    let parsed = crate::script::parse(&project.script(key.script)?.source);
+    (0..parsed.cues.len()).find(|&i| cue_key(key.script, &parsed, i) == *key).map(|i| parsed.cues[i].number)
+}
+
+/// A card as an agent reads it: with when its parts come on, on the timeline.
+fn describe_card(project: &Project, track: &crate::project::Track, clip: &crate::project::Clip, card: &Card) -> serde_json::Value {
+    let mut value = json!(Card { beats: Vec::new(), ..card.clone() });
+    if !card.beats.is_empty() {
+        let start = track.card_run(clip).map_or(clip.start, |run| track.clips[*run.start()].start).as_secs_f64();
+        let beats: Vec<_> = project.beat_times(track, clip).into_iter().map(|b| b.map(|b| ((start + b) * 1e3).round() / 1e3)).collect();
+        value["beats"] = json!(beats);
+    }
+    value
+}
+
 fn describe(project: &Project) -> serde_json::Value {
     let fps = f64::from(project.settings.rate.num) / f64::from(project.settings.rate.den);
     let mut media: Vec<_> = project.media.values().collect();
     media.sort_by_key(|m| m.path.clone());
     json!({
-        "settings": { "width": project.settings.width, "height": project.settings.height, "fps": fps },
+        "settings": { "width": project.settings.width, "height": project.settings.height, "fps": fps, "cardLook": project.look },
         "duration": secs(project.duration()),
         "media": media.iter().map(|m| json!({
             "id": m.id.0,
@@ -1021,7 +1236,8 @@ fn describe(project: &Project) -> serde_json::Value {
                 "id": c.id.0,
                 "media": (!c.is_drawn()).then_some(c.media.0),
                 "title": c.title,
-                "card": c.card,
+                "card": c.card.as_ref().map(|card| describe_card(project, t, c, card)),
+                "cue": c.cue.as_ref().and_then(|key| cue_number(project, key)).map(|number| json!({ "script": c.cue.as_ref().map(|k| k.script.0), "number": number })),
                 "start": secs(c.start),
                 "end": secs(c.end()),
                 "sourceIn": secs(c.source_in),
@@ -1088,6 +1304,48 @@ impl Tools {
             Changed::Nothing
         });
         project
+    }
+
+    /// The beats of `card` as asked for, on screen from `from` to `to`: at the
+    /// times given, or else as its parts are said. Also when the last of it is
+    /// said, and what to tell the agent.
+    fn beats(&self, project: &Project, card: &Card, timing: TimingParam, given: Option<&[f64]>, from: f64, to: f64) -> Result<(beats::Said, serde_json::Value), String> {
+        let parts = card.parts();
+        if let Some(given) = given {
+            if given.len() != parts.len() {
+                return Err(format!("the card has {} parts that come on by themselves, and {} beats were given", parts.len(), given.len()));
+            }
+            if !given.is_sorted() || given.iter().any(|t| !t.is_finite() || *t < 0.0) {
+                return Err("beats are timeline seconds, each no earlier than the one before".into());
+            }
+            let beat = |&t: &f64| project.beat_at(t).map(Some).ok_or_else(|| format!("no footage plays at {t} for a beat to be in"));
+            let found = given.iter().map(beat).collect::<Result<Vec<_>, _>>()?;
+            return Ok((beats::Said { beats: found, until: given.last().copied().unwrap_or(from) }, json!("as given")));
+        }
+        if timing == TimingParam::Own || parts.is_empty() {
+            return Ok((beats::Said { until: from, ..Default::default() }, json!("at its own pace")));
+        }
+        let mut transcripts = subtitles::Transcripts::new();
+        let mut pending = Vec::new();
+        for id in subtitles::media_heard(project) {
+            let Some(m) = project.media.get(&id) else { continue };
+            match self.transcript(&m.path) {
+                Ok(t) => {
+                    transcripts.insert(id, t);
+                }
+                Err(why) => pending.push(format!("{}: {why}", m.path.file_name().unwrap_or(m.path.as_os_str()).to_string_lossy())),
+            }
+        }
+        let said = beats::listen(project, &transcripts, card, from, to);
+        let missing: Vec<&str> = parts.iter().enumerate().filter(|(i, _)| !matches!(said.beats.get(*i), Some(Some(_)))).map(|(_, p)| *p).collect();
+        let note = if missing.len() < parts.len() {
+            json!({ "asSaid": parts.len() - missing.len(), "notHeard": missing })
+        } else if pending.is_empty() {
+            json!("at its own pace: none of it is said while it is on screen")
+        } else {
+            json!(format!("at its own pace: what is said isn't transcribed. {}", pending.join("; ")))
+        };
+        Ok((said, note))
     }
 
     fn propose_edit(&self, context: &rmcp::service::RequestContext<rmcp::RoleServer>, label: Option<String>, default: &str, edit: Edit) -> Result<CallToolResult, ErrorData> {
@@ -1820,6 +2078,116 @@ impl Tools {
         }
     }
 
+    #[tool(description = "The cards there are, for add_card: what each is for, what its text and its smaller line are, and what of it comes on as it is said. Reading only.")]
+    fn list_templates(&self) -> Result<CallToolResult, ErrorData> {
+        let templates = TemplateParam::ALL.map(|t| {
+            let (purpose, text, detail, parts) = t.about();
+            json!({ "template": t.template(), "for": purpose, "text": text, "detail": detail, "comesOnAsSaid": parts })
+        });
+        ok(json!({ "templates": templates, "longest": Card::LONGEST }))
+    }
+
+    #[tool(description = "Propose adding a card: words, a name, a link, a callout, a quote, a list or a photo from a template (see list_templates), which comes on and goes off by itself, on a track above what is there. For a script's cue, give its number: the card starts where the cue falls, and each point of a list or word of a text comes on as it is said. The result says which were heard, and `cueAlsoAt` where else the cue falls when its footage is in the timeline more than once; give `beats` for the others if it matters. Cards all share the project's look (set_look). get_timeline shows it as a clip with a card and no media. Check it with get_frames a second or two after it starts, and at its last beat.")]
+    fn add_card(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<AddCard>) -> Result<CallToolResult, ErrorData> {
+        let Some(project) = self.staged(&context) else { return refuse("there is no project open") };
+        let (mut key, mut at, mut elsewhere) = (None, p.at, Vec::new());
+        if let Some(number) = p.cue {
+            match cue_place(&project, p.script, number) {
+                Ok((k, mut places)) => {
+                    if let Some(made) = project.made_for(&k).next() {
+                        return refuse(format!("cue {number} already has a card, clip {}; change it with set_card", made.id.0));
+                    }
+                    at = at.or(places.first().copied());
+                    places.retain(|t| Some(*t) != at);
+                    elsewhere = places;
+                    key = Some(k);
+                }
+                Err(why) => return refuse(why),
+            }
+            if at.is_none() {
+                return refuse(format!("cue {number} isn't in the cut; give `at`, the timeline seconds to start at"));
+            }
+        }
+        let Some(at) = at else { return refuse("say where it goes: a cue, or `at` in timeline seconds") };
+        if [Some(at), p.length].into_iter().flatten().any(|v| !v.is_finite() || v < 0.0) {
+            return refuse("times are timeline seconds, from 0");
+        }
+        // Never the template's stand-in words.
+        let mut change = match card_change(Some(p.text), Some(p.detail.unwrap_or_default()), p.motion, p.picture) {
+            Ok(change) => change,
+            Err(why) => return refuse(why),
+        };
+        let template = p.template.template();
+        let card = change.of(Card::new(template));
+        let to = at + p.length.unwrap_or(LISTEN_SECS);
+        let (said, timing) = match self.beats(&project, &card, p.timing, p.beats.as_deref(), at, to) {
+            Ok(found) => found,
+            Err(why) => return refuse(why),
+        };
+        let length = p.length.unwrap_or_else(|| (said.until + AFTER_SAID_SECS - at).max(TITLE_SECS));
+        change.beats = Some(said.beats);
+        let default = p.cue.map_or_else(|| "Add a card".into(), |n| format!("Card for cue {n}"));
+        let edit = Edit::AddCard { at, length: Some(length), template, card: change, cue: key };
+        let result = self.propose_edit(&context, p.label, &default, edit)?;
+        Ok(with(result, json!({ "at": at, "length": length, "partsComeOn": timing, "cueAlsoAt": elsewhere })))
+    }
+
+    #[tool(description = "Propose changing what cards say, how they move, or when their parts come on. What isn't given stays as it is. trim_clip changes how long one shows, and set_picture moves, sizes or fades it.")]
+    fn set_card(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<SetCard>) -> Result<CallToolResult, ErrorData> {
+        let mut change = match card_change(p.text, p.detail, p.motion, p.picture) {
+            Ok(change) => change,
+            Err(why) => return refuse(why),
+        };
+        let mut clips: Vec<ClipId> = p.clips.into_iter().map(ClipId).collect();
+        let mut timing = None;
+        if p.timing.is_some() || p.beats.is_some() {
+            let Some(project) = self.staged(&context) else { return refuse("there is no project open") };
+            let [clip] = clips[..] else { return refuse("time one card at a time") };
+            let found = project.clip(clip).and_then(|(track, c)| Some((track, c.card.as_ref()?, track.card_run(c)?)));
+            let Some((track, card, run)) = found else { return refuse(format!("clip {} isn't a card", clip.0)) };
+            // A card that was split is still one card.
+            let run = &track.clips[run];
+            let (from, to) = (run[0].start.as_secs_f64(), run[run.len() - 1].end().as_secs_f64());
+            match self.beats(&project, &change.of(card.clone()), p.timing.unwrap_or_default(), p.beats.as_deref(), from, to) {
+                Ok((said, note)) => {
+                    change.beats = Some(said.beats);
+                    timing = Some(note);
+                }
+                Err(why) => return refuse(why),
+            }
+            clips = run.iter().map(|c| c.id).collect();
+        }
+        let result = self.propose_edit(&context, p.label, "Change a card", Edit::SetCard { clips, change })?;
+        Ok(match timing {
+            Some(timing) => with(result, json!({ "partsComeOn": timing })),
+            None => result,
+        })
+    }
+
+    #[tool(description = "Propose changing how cards look: their style, font, colours and corners. It is the project's look, shared by all its cards, so that they belong together; give clips only when one should stand apart. get_timeline shows it as cardLook in the settings.")]
+    fn set_look(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<SetLook>) -> Result<CallToolResult, ErrorData> {
+        if p.shared && p.clips.is_empty() {
+            return refuse("say which clips are to look like the others again");
+        }
+        let color = |c: Option<String>| c.map(|c| c.parse()).transpose();
+        let (accent, ink, panel) = match (color(p.accent), color(p.words), color(p.panel)) {
+            (Ok(accent), Ok(ink), Ok(panel)) => (accent, ink, panel),
+            (Err(why), ..) | (_, Err(why), _) | (.., Err(why)) => return refuse(why),
+        };
+        let style = p.style.map(|s| match s {
+            CardStyleParam::Clean => CardStyle::Clean,
+            CardStyleParam::Paper => CardStyle::Paper,
+            CardStyleParam::Bold => CardStyle::Bold,
+            CardStyleParam::Plain => CardStyle::Plain,
+        });
+        let change = CardLookChange { style, font: p.font, accent, ink, panel, corner: p.corner };
+        if !p.shared && change == CardLookChange::default() {
+            return refuse("say what to change about the look");
+        }
+        let clips = p.clips.into_iter().map(ClipId).collect();
+        self.propose_edit(&context, p.label, "Change the look of cards", Edit::SetLook { clips, change, shared: p.shared })
+    }
+
     #[tool(description = "Propose subtitles for everything said on the timeline, from the transcripts; or when there are some, bring them up to date after changes to the cut, leaving lines it didn't touch as they are. Make them once the cut is settled. Then read them with get_subtitles and put names and misheard words right with fix_subtitles.")]
     fn make_subtitles(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<MakeSubtitles>) -> Result<CallToolResult, ErrorData> {
         let Some(project) = self.staged(&context) else { return refuse("there is no project open") };
@@ -1954,7 +2322,8 @@ impl ServerHandler for Tools {
                  Screen and asset cues leave placeholders: get_shot_list says what the user must supply, and fill_shot places the files they bring. \
                  Lay pictures over others with place_on_top, and place, size and crop them with set_picture. \
                  Fix or match shots' colours with set_colour. \
-                 Put words on screen with add_title, such as for a script's text and card cues. \
+                 Make a card for each of a script's text and card cues with add_card, giving the cue's number: list_templates says what cards there are, and set_look how they all look. \
+                 Put other words on screen with add_title. \
                  Subtitle what is said with make_subtitles once the cut is settled, and correct misheard words with fix_subtitles. \
                  Soften a change of subject with set_transition. \
                  Changes you ask for are proposals: they go into your changeset, which the user reviews and applies in \

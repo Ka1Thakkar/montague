@@ -552,3 +552,97 @@ async fn agents_put_words_on_screen() {
     assert_eq!(title_of(&call(addr, "secret", "get_timeline", json!({})).await.unwrap())["transitionIn"], Value::Null);
     server.stop();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_makes_the_cards_a_script_asks_for() {
+    if !ffmpeg_available() {
+        return;
+    }
+    decode::init().unwrap();
+    let path = footage();
+    let cache = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("montague-mcp-cards-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache);
+    std::fs::create_dir_all(&cache).unwrap();
+    let said = "Here is how. One question. One single line. Nothing else.";
+    let words: Vec<Word> = said.split_whitespace().enumerate().map(|(i, w)| word(i as f64 * 0.5, i as f64 * 0.5 + 0.4, &format!(" {w}"))).collect();
+    let transcript = Transcript { language: "en".into(), model: "cached".into(), segments: vec![Segment { start: 0.0, end: 5.0, text: said.into(), words }] };
+    let key = montague_lib::index::cache_key(&path).unwrap();
+    std::fs::write(cache.join(format!("{key}.cached.json")), serde_json::to_vec(&Some(&transcript)).unwrap()).unwrap();
+    let transcripts = Transcripts::start(cache.clone(), |_| {});
+    transcripts.set_model(Some(("cached".into(), "/nowhere/model.bin".into())));
+
+    let desk = Arc::new(TestDesk { transcripts: Some(transcripts.clone()), ..TestDesk::default() });
+    let callers = Arc::new(Callers::default());
+    callers.allow("secret", "Agent");
+    let server = mcp::serve(desk.clone(), callers, 0).await.unwrap();
+    let addr = server.addr;
+    let ask = |tool: &'static str, args: Value| call(addr, "secret", tool, args);
+    {
+        let mut session = desk.session.lock().unwrap();
+        session.add_script("Launch", "Here is how. _{list: the steps}_ One question. One single line. Nothing else.\n\n_{end card}_").unwrap();
+        session.import(&[decode::probe(&path).unwrap()]).unwrap();
+    }
+    transcripts.request(&path);
+    assert_eq!(transcripts.wait(&path, std::time::Duration::from_secs(10)), Some(Status::Ready));
+
+    let templates = ask("list_templates", json!({})).await.unwrap();
+    assert_eq!(templates["templates"].as_array().unwrap().len(), 7);
+
+    // A cue that isn't in the cut has no place of its own.
+    let steps = json!({ "template": "list", "text": "One question\nOne single line\nNothing else", "detail": "How", "cue": 1 });
+    assert!(ask("add_card", steps.clone()).await.unwrap_err().contains("isn't in the cut"));
+    let aligned = ask("align_script", json!({})).await.unwrap();
+    let picks: Vec<Value> = (0..4).map(|i| json!({ "sentence": i, "take": aligned["sentences"][i]["best"] })).collect();
+    ask("assemble", json!({ "picks": picks })).await.unwrap();
+
+    let made = ask("add_card", steps.clone()).await.unwrap();
+    assert_eq!(made["partsComeOn"], json!({ "asSaid": 3, "notHeard": [] }), "{made}");
+    assert!((made["at"].as_f64().unwrap() - 1.45).abs() < 0.06, "after “how”: {made}");
+    assert!(made["length"].as_f64().unwrap() > 5.0, "until after the last is said: {made}");
+    assert_eq!(made["cueAlsoAt"].as_array().unwrap().len(), 1, "the footage is there twice: {made}");
+    let card_of = |timeline: &Value| timeline["tracks"].as_array().unwrap().iter().flat_map(|t| t["clips"].as_array().unwrap().clone()).find(|c| !c["card"].is_null()).unwrap();
+    let clip = card_of(&ask("get_timeline", json!({})).await.unwrap());
+    assert_eq!((&clip["card"]["beats"], &clip["cue"]["number"]), (&json!([1.5, 2.5, 4.0]), &json!(1)), "{clip}");
+    // Made once.
+    assert!(ask("add_card", steps).await.unwrap_err().contains("already has a card"));
+    let read = ask("read_script", json!({})).await.unwrap();
+    assert_eq!((&read["cues"][0]["cards"], &read["cues"][1]["cards"]), (&json!([clip["id"]]), &json!([])));
+
+    // Changed, and timed by hand or not at all.
+    let id = clip["id"].clone();
+    let set = |change: Value| {
+        let mut args = json!({ "clips": [id] });
+        args.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+        ask("set_card", args)
+    };
+    set(json!({ "motion": "snappy", "beats": [2.0, 3.0, 4.5] })).await.unwrap();
+    let card = card_of(&ask("get_timeline", json!({})).await.unwrap())["card"].clone();
+    assert_eq!((&card["motion"], &card["beats"]), (&json!("snappy"), &json!([2.0, 3.0, 4.5])));
+    assert!(set(json!({ "beats": [2.0, 3.0] })).await.unwrap_err().contains("3 parts"));
+    assert!(set(json!({ "beats": [2.0, 1.0, 3.0] })).await.unwrap_err().contains("no earlier"));
+    set(json!({ "timing": "own" })).await.unwrap();
+    assert_eq!(card_of(&ask("get_timeline", json!({})).await.unwrap())["card"]["beats"], Value::Null);
+    assert!(set(json!({ "text": "x".repeat(301) })).await.unwrap_err().contains("300"));
+
+    // Anything else says where it goes, and what isn't said has its own pace.
+    let end = json!({ "template": "text", "text": "Leaflogue\nOut now", "at": 5.0 });
+    let made = ask("add_card", end).await.unwrap();
+    assert!(made["partsComeOn"].as_str().unwrap().contains("none of it is said"), "{made}");
+    assert!(ask("add_card", json!({ "template": "text", "text": "Hi" })).await.is_err());
+    assert!(ask("add_card", json!({ "template": "text", "text": "Hi", "cue": 9 })).await.unwrap_err().contains("no cue 9"));
+
+    ask("set_look", json!({ "style": "paper", "accent": "#aa3311" })).await.unwrap();
+    assert!(ask("set_look", json!({})).await.is_err());
+    let look = ask("get_timeline", json!({})).await.unwrap()["settings"]["cardLook"].clone();
+    assert_eq!((&look["style"], &look["accent"]), (&json!("paper"), &json!("#aa3311")));
+    // All of it waits for the user, and applies.
+    assert!(desk.session.lock().unwrap().project().tracks.iter().all(|t| t.clips.iter().all(|c| c.card.is_none())));
+    let mut session = desk.session.lock().unwrap();
+    let change = session.changesets()[0].id;
+    session.apply_changeset(change, None).unwrap();
+    assert_eq!(session.project().tracks.iter().flat_map(|t| &t.clips).filter(|c| c.card.is_some()).count(), 2);
+    drop(session);
+    server.stop();
+    transcripts.stop();
+    let _ = std::fs::remove_dir_all(&cache);
+}

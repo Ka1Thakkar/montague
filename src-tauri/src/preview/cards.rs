@@ -18,6 +18,9 @@ use crate::project::{Card, CardLook, CardStyle, Color, Crop, Motion, OnScreen, P
 
 const SHADOW: Color = Color::new(0, 0, 0, 0x66);
 const EDGE: Color = Color::new(0, 0, 0, 0x50);
+/// By when, seconds, all that has no beat has started coming on, but for who
+/// said a quote.
+const HEADING_BY: f64 = 0.12;
 /// How solid the smaller line is.
 const DETAIL: f64 = 0.82;
 
@@ -35,6 +38,8 @@ const UNLIT: f64 = 0.2;
 /// last at most.
 const POINT_SECS: f64 = 0.45;
 const POINTS_SECS: f64 = 3.0;
+/// When the line of a callout grows out of its ring, seconds.
+const LINE_DELAY: f64 = 0.2;
 /// How much a photo grows while it is on screen.
 const GROWS: f64 = 0.1;
 
@@ -114,6 +119,8 @@ pub struct Laid {
     groups: Vec<Group>,
     look: CardLook,
     motion: Motion,
+    /// Some of it comes on at beats.
+    timed: bool,
 }
 
 /// A moment of a card's time on screen. The same one draws the same picture.
@@ -197,17 +204,48 @@ fn weight(look: &CardLook, weight: f32) -> f32 {
 
 /// `look` is how the project's cards look, for one with no look of its own.
 pub fn lay_out(card: &Card, look: &CardLook, frame: (u32, u32)) -> Laid {
+    lay_out_timed(card, look, &[], frame)
+}
+
+/// The same, with its parts coming on at `beats`, seconds from its start (see
+/// [`crate::project::Project::beat_times`]).
+pub fn lay_out_timed(card: &Card, look: &CardLook, beats: &[Option<f64>], frame: (u32, u32)) -> Laid {
     let look = card.look.as_deref().unwrap_or(look);
     let frame = (f64::from(frame.0.max(1)), f64::from(frame.1.max(1)));
-    match card.template {
-        Template::Text => text(card, look, frame),
+    let laid = match card.template {
+        Template::Text => text(card, look, beats, frame),
         Template::Name => name(card, look, frame),
         Template::Link => link(card, look, frame),
         Template::Callout => callout(card, look, frame),
-        Template::Quote => quote(card, look, frame),
-        Template::List => list(card, look, frame),
+        Template::Quote => quote(card, look, beats, frame),
+        Template::List => list(card, look, beats, frame),
         Template::Photo => photo(card, look, frame),
-    }
+    };
+    Laid { timed: beats.iter().any(Option::is_some), ..laid }
+}
+
+/// When each of `count` parts comes on: the ones with beats at theirs, and
+/// the others evenly between those. With no beats the first comes on at
+/// `first`, and the rest `step` after each other.
+fn delays(count: usize, first: f64, step: f64, beats: &[Option<f64>]) -> Vec<f64> {
+    let known: Vec<(usize, f64)> = beats.iter().take(count).enumerate().filter_map(|(i, b)| Some((i, (*b)?))).collect();
+    let delay = |i: usize| {
+        let after = known.partition_point(|&(k, _)| k <= i);
+        let (before, after) = (after.checked_sub(1).map(|k| known[k]), known.get(after).copied());
+        match (before, after) {
+            (None, None) => first + i as f64 * step,
+            (Some((k, t)), None) => t + (i - k) as f64 * step,
+            (None, Some((k, t))) => first.min(t) + (t - first.min(t)) * i as f64 / k as f64,
+            (Some((a, from)), Some((b, to))) => from + (to - from) * (i - a) as f64 / (b - a) as f64,
+        }
+    };
+    (0..count).map(delay).collect()
+}
+
+/// `delay`, but nothing for a card that is there all at once, for what of it
+/// has no beats.
+fn unless_at_once(card: &Card, delay: f64) -> f64 {
+    if card.motion == Motion::None { 0.0 } else { delay }
 }
 
 /// Where each word of `said` is, with the space after it.
@@ -316,7 +354,7 @@ impl<'a> Stack<'a> {
     }
 }
 
-fn text(card: &Card, look: &CardLook, frame: (f64, f64)) -> Laid {
+fn text(card: &Card, look: &CardLook, beats: &[Option<f64>], frame: (f64, f64)) -> Laid {
     let (w, h) = frame;
     let said = card.text.trim();
     let ranges = each_word(said);
@@ -328,7 +366,8 @@ fn text(card: &Card, look: &CardLook, frame: (f64, f64)) -> Laid {
         None => count.div_ceil(2),
     };
     let step = (WORDS_SECS / count.max(1) as f64).min(0.09);
-    let parts = (0..count).map(|i| Part::new(0.15 + i as f64 * step, if i >= half { mark(look) } else { look.ink })).collect();
+    let delays = delays(count, 0.15, step, beats).into_iter().enumerate();
+    let parts = delays.map(|(i, delay)| Part::new(delay, if i >= half { mark(look) } else { look.ink })).collect();
 
     let room = 0.84 * w;
     let make = |by: f64| lay(look, said, 0.12 * w.min(h) * by, 600.0, Alignment::Center, room, &ranges);
@@ -436,7 +475,7 @@ fn callout(card: &Card, look: &CardLook, frame: (f64, f64)) -> Laid {
     })
 }
 
-fn quote(card: &Card, look: &CardLook, frame: (f64, f64)) -> Laid {
+fn quote(card: &Card, look: &CardLook, beats: &[Option<f64>], frame: (f64, f64)) -> Laid {
     let (w, h) = frame;
     let short = w.min(h);
     let tall = is_tall(frame);
@@ -467,7 +506,8 @@ fn quote(card: &Card, look: &CardLook, frame: (f64, f64)) -> Laid {
     let inner = (width + 2.0 * pad, height + 2.0 * pad);
 
     let step = (QUOTE_SECS / ranges.len().max(1) as f64).min(0.11);
-    let last = 0.3 + ranges.len() as f64 * step;
+    let delays = delays(ranges.len(), 0.3, step, beats);
+    let last = delays.last().map_or(0.3, |d| d + step);
     Laid::part(card, look, frame, inner, (0.0, 0.0), |x, y| {
         let panel = Panel { rect: Rect::new(x, y, x + inner.0, y + inner.1), radius: look.corner * short, edge: 0.0, from: Vec2::new(0.0, 0.05 * short) };
         let mut group = Group { panel: Some(panel), ..Default::default() };
@@ -476,9 +516,9 @@ fn quote(card: &Card, look: &CardLook, frame: (f64, f64)) -> Laid {
             // The mark is only at the top of its letter's height.
             let line = sign.lines().next().map_or(0.0, |l| f64::from(l.metrics().baseline));
             let top = down - line + 0.72 * 0.2 * short;
-            group.words.push(Words { layout: sign, at: (x, top), parts: vec![Part::new(0.1, mark(look))], rise: 0.0 });
+            group.words.push(Words { layout: sign, at: (x, top), parts: vec![Part::new(unless_at_once(card, 0.1), mark(look))], rise: 0.0 });
             down += marked;
-            let parts = (0..ranges.len()).map(|i| Part { unlit: UNLIT, ..Part::new(0.3 + i as f64 * step, look.ink) }).collect();
+            let parts = delays.iter().map(|&delay| Part { unlit: UNLIT, ..Part::new(delay, look.ink) }).collect();
             let height = f64::from(words.height());
             group.words.push(Words { layout: words, at: (x, down), parts, rise: 0.0 });
             down += height + gap;
@@ -490,7 +530,7 @@ fn quote(card: &Card, look: &CardLook, frame: (f64, f64)) -> Laid {
     })
 }
 
-fn list(card: &Card, look: &CardLook, frame: (f64, f64)) -> Laid {
+fn list(card: &Card, look: &CardLook, beats: &[Option<f64>], frame: (f64, f64)) -> Laid {
     let (w, h) = frame;
     let short = w.min(h);
     let tall = is_tall(frame);
@@ -529,6 +569,7 @@ fn list(card: &Card, look: &CardLook, frame: (f64, f64)) -> Laid {
     let home = if tall { (0.0, h / 2.0 - from_bottom(tall) * h - inner.1 / 2.0) } else { (w / 2.0 - 0.06 * w - inner.0 / 2.0, 0.0) };
     let from = if tall { Vec2::new(0.0, 0.08 * short) } else { Vec2::new(0.08 * short, 0.0) };
     let step = (POINTS_SECS / points.len().max(1) as f64).min(POINT_SECS);
+    let delays = delays(points.len(), 0.4, step, beats);
     Laid::part(card, look, frame, inner, home, |x, y| {
         let panel = Panel { rect: Rect::new(x, y, x + inner.0, y + inner.1), radius: look.corner * short, edge: 0.0, from };
         let (x, mut down) = (x + pad, y + pad);
@@ -537,10 +578,9 @@ fn list(card: &Card, look: &CardLook, frame: (f64, f64)) -> Laid {
         if let Some(layout) = laid.heading {
             let at = (x, down);
             down += f64::from(layout.height()) + laid.gap;
-            words.push(Words { layout, at, parts: vec![Part::new(0.12, mark(look))], rise });
+            words.push(Words { layout, at, parts: vec![Part::new(unless_at_once(card, 0.12), mark(look))], rise });
         }
-        for (i, (number, point)) in laid.rows.into_iter().enumerate() {
-            let delay = 0.4 + i as f64 * step;
+        for ((number, point), delay) in laid.rows.into_iter().zip(delays) {
             let height = f64::from(point.height());
             words.push(Words { layout: number, at: (x, down), parts: vec![Part::new(delay, mark(look))], rise });
             words.push(Words { layout: point, at: (x + laid.indent, down), parts: vec![Part::new(delay, look.ink)], rise });
@@ -568,7 +608,7 @@ fn photo(card: &Card, look: &CardLook, frame: (f64, f64)) -> Laid {
 impl Laid {
     /// A card over the whole frame.
     fn whole(card: &Card, look: &CardLook, frame: (f64, f64), groups: Vec<Group>) -> Self {
-        Self { frame, whole: frame, inner: frame, home: (0.0, 0.0), groups, look: look.clone(), motion: card.motion }
+        Self { frame, whole: frame, inner: frame, home: (0.0, 0.0), groups, look: look.clone(), motion: card.motion, timed: false }
     }
 
     /// A card of the size `inner`, with its middle at `home`. `make` is told
@@ -578,7 +618,7 @@ impl Laid {
         let around = 0.14 * frame.0.min(frame.1);
         let whole = (even(inner.0 + 2.0 * around), even(inner.1 + 2.0 * around));
         let groups = make((whole.0 - inner.0) / 2.0, (whole.1 - inner.1) / 2.0);
-        Self { frame, whole, inner, home, groups, look: look.clone(), motion: card.motion }
+        Self { frame, whole, inner, home, groups, look: look.clone(), motion: card.motion, timed: false }
     }
 
     /// Where a photo card's photo goes, of the shape `aspect`, when the card
@@ -611,21 +651,44 @@ impl Laid {
     }
 
     fn delays(&self) -> impl Iterator<Item = f64> {
-        self.groups.iter().flat_map(|g| std::iter::once(g.delay).chain(g.words.iter().flat_map(|w| &w.parts).map(|p| p.delay)))
+        let ring = |g: &Group| g.ring.is_some().then_some(LINE_DELAY);
+        self.groups.iter().flat_map(move |g| std::iter::once(g.delay).chain(ring(g)).chain(g.words.iter().flat_map(|w| &w.parts).map(|p| p.delay)))
     }
 
     /// How it is at a moment. On screen for less than coming on and going
-    /// off take, it does both quicker.
+    /// off take, it does both quicker, but for what comes on at a beat.
     pub fn pose(&self, on: OnScreen) -> Pose {
         let (part, off) = lengths(self.motion);
-        let last = if self.motion == Motion::None { 0.0 } else { self.delays().fold(0.0, f64::max) };
+        let last = if self.motion == Motion::None && !self.timed { 0.0 } else { self.delays().fold(0.0, f64::max) };
         let whole = last + part;
+        if self.timed {
+            // A transition brings it on whole, but for what waits for its
+            // beat.
+            let into = if on.comes { on.since } else { on.since.max(HEADING_BY + part) };
+            let left = if on.goes && off > 0.0 { (on.until / off).clamp(0.0, 1.0) } else { 1.0 };
+            return Pose { into: self.settled(into.min(whole)), left };
+        }
         let takes = if on.comes { whole } else { 0.0 } + if on.goes { off } else { 0.0 };
         let pace = if takes > 0.0 { ((on.since + on.until) / takes).clamp(1e-3, 1.0) } else { 1.0 };
         Pose {
-            into: if on.comes { (on.since / pace).min(whole) } else { whole },
+            into: self.settled(if on.comes { (on.since / pace).min(whole) } else { whole }),
             left: if on.goes && off > 0.0 { (on.until / (off * pace)).clamp(0.0, 1.0) } else { 1.0 },
         }
+    }
+
+    /// The earliest moment that looks like `into` does: while nothing is
+    /// coming on, between two beats, that is when the last thing had. So it
+    /// is only drawn again when something moves.
+    fn settled(&self, into: f64) -> f64 {
+        let (part, _) = lengths(self.motion);
+        let mut from = 0.0f64;
+        for delay in self.delays().filter(|&d| d <= into) {
+            if delay + part > into {
+                return into;
+            }
+            from = from.max(delay + part);
+        }
+        from
     }
 
     /// How solid something that comes on after `delay` is, and how much of its
@@ -633,7 +696,8 @@ impl Laid {
     fn come(&self, pose: Pose, delay: f64) -> (f64, f64) {
         let (length, _) = lengths(self.motion);
         if length == 0.0 {
-            return (1.0, 1.0);
+            let there = if !self.timed || pose.into + 1e-9 >= delay { 1.0 } else { 0.0 };
+            return (there, there);
         }
         // Forgiving of rounding, so that all of it arrives.
         let on = ((pose.into - delay) / length + 1e-9).clamp(0.0, 1.0);
@@ -671,7 +735,7 @@ impl Laid {
                 ctx.fill_rect(&Rect::new(0.0, 0.0, w, h));
             }
             if let Some(ring) = &group.ring {
-                self.ring(&mut ctx, ring, moved, self.come(pose, 0.2).1);
+                self.ring(&mut ctx, ring, moved, self.come(pose, LINE_DELAY).1);
             }
             if let Some(p) = &group.panel {
                 let short = self.frame.0.min(self.frame.1);

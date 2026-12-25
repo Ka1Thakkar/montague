@@ -191,16 +191,16 @@ impl Update {
 }
 
 /// Which word: its media, and which of its transcript's.
-type Which = (MediaId, usize);
+pub(super) type Which = (MediaId, usize);
 
 /// A word where it is heard, in timeline seconds.
 #[derive(Clone, Debug)]
-struct Heard {
-    which: Which,
-    start: f64,
-    end: f64,
+pub(super) struct Heard {
+    pub(super) which: Which,
+    pub(super) start: f64,
+    pub(super) end: f64,
     /// Where it is in the media.
-    from: Time,
+    pub(super) from: Time,
     to: Time,
 }
 
@@ -230,17 +230,17 @@ fn speech(t: &Transcript) -> Vec<(usize, &Word)> {
 }
 
 /// The transcripts' words, to look up.
-struct Words<'a> {
+pub(super) struct Words<'a> {
     all: HashMap<MediaId, Vec<&'a Word>>,
     speech: HashMap<MediaId, Vec<(usize, &'a Word)>>,
 }
 
 impl<'a> Words<'a> {
-    fn new(transcripts: &'a Transcripts) -> Self {
+    pub(super) fn new(transcripts: &'a Transcripts) -> Self {
         Self { all: transcripts.iter().map(|(&id, t)| (id, t.words().collect())).collect(), speech: transcripts.iter().map(|(&id, t)| (id, speech(t))).collect() }
     }
 
-    fn text(&self, (media, i): Which) -> &'a str {
+    pub(super) fn text(&self, (media, i): Which) -> &'a str {
         self.all.get(&media).and_then(|w| w.get(i)).map_or("", |w| w.text.as_str())
     }
 
@@ -266,7 +266,7 @@ impl<'a> Words<'a> {
 }
 
 /// Whether what is said in `c` can be made out.
-fn speaks(project: &Project, t: &Track, c: &Clip) -> bool {
+pub(super) fn speaks(project: &Project, t: &Track, c: &Clip) -> bool {
     !t.muted && (t.kind == TrackKind::Audio || c.sound) && project.has_sound(c) && !c.speed.reversed() && (c.keys.has(Prop::Gain) || c.level.gain > Level::SILENT)
 }
 
@@ -277,7 +277,7 @@ pub fn media_heard(project: &Project) -> BTreeSet<MediaId> {
 
 /// The words heard from each track, the track with the most first: that is
 /// who is talking, when others play at the same time.
-fn heard(project: &Project, words: &Words) -> Vec<Vec<Heard>> {
+pub(super) fn heard(project: &Project, words: &Words) -> Vec<Vec<Heard>> {
     let mut voices: Vec<Vec<Heard>> = Vec::new();
     for track in &project.tracks {
         let mut voice = Vec::new();

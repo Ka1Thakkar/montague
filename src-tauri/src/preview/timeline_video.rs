@@ -113,6 +113,8 @@ struct KeptCard {
     card: Card,
     /// How the project's cards looked.
     look: CardLook,
+    /// When its parts came on.
+    beats: Vec<Option<f64>>,
     laid: Arc<Laid>,
     last: Option<(Pose, f64, Arc<VideoFrame>)>,
 }
@@ -132,6 +134,9 @@ pub struct TimelineVideo {
     stills: HashMap<MediaId, (PathBuf, Arc<VideoFrame>)>,
     titles: HashMap<ClipId, Kept>,
     cards: HashMap<ClipId, KeptCard>,
+    /// When the parts of the cards that have beats come on (see
+    /// [`Project::beat_times`]).
+    beats: HashMap<ClipId, Vec<Option<f64>>>,
     shapes: HashMap<MediaId, Shape>,
     paths: Option<MediaPaths>,
     tick: u64,
@@ -161,6 +166,8 @@ struct Cut {
     frame: (u32, u32),
     /// How the project's cards look.
     look: CardLook,
+    /// When the parts of a card come on.
+    beats: Vec<Option<f64>>,
 }
 
 enum Ready {
@@ -202,7 +209,7 @@ impl Preparer {
                             Some(Ready::Title(Arc::new(titles::draw(title, cut.frame, titles::density(cut.clip.placement.scale)))))
                         } else if let Some(card) = &cut.clip.card {
                             let photo = (!cut.path.as_os_str().is_empty()).then(|| decode::still(&cut.path).ok().map(Arc::new)).flatten();
-                            Some(Ready::Card(Arc::new(cards::lay_out(card, &cut.look, cut.frame)), photo))
+                            Some(Ready::Card(Arc::new(cards::lay_out_timed(card, &cut.look, &cut.beats, cut.frame)), photo))
                         } else if cut.still {
                             decode::still(&cut.path).ok().map(|f| Ready::Still(Arc::new(f)))
                         } else {
@@ -271,6 +278,8 @@ impl TimelineVideo {
             let path = |p: &Project, id: &MediaId| p.media.get(id).map(|m| m.path.clone());
             shapes.retain(|id, _| path(&project, id).is_some_and(|now| path(&previous.project, id) == Some(now)));
         }
+        let timed = |c: &&Clip| c.card.as_ref().is_some_and(|card| !card.beats.is_empty());
+        let beats = project.tracks.iter().flat_map(|t| t.clips.iter().filter(timed).map(|c| (c.id, project.beat_times(t, c)))).collect();
         Self {
             project,
             rate,
@@ -279,6 +288,7 @@ impl TimelineVideo {
             stills,
             titles: drawn,
             cards: laid,
+            beats,
             shapes,
             paths,
             tick: 0,
@@ -533,7 +543,7 @@ impl TimelineVideo {
                     let kept = clip.photo().is_some_and(|p| self.stills.contains_key(&p));
                     let path = if kept { PathBuf::new() } else { self.path_of(&clip).ok()? };
                     let source_time = self.source_time(&clip, t);
-                    Some(Cut { index: at, still: self.project.is_still(&clip), clip, path, source_time, frame: frame_size(&self.project), look: self.project.look.clone() })
+                    Some(Cut { index: at, still: self.project.is_still(&clip), beats: self.beats_of(clip.id).to_vec(), clip, path, source_time, frame: frame_size(&self.project), look: self.project.look.clone() })
                 })
                 .collect();
         }
@@ -679,7 +689,11 @@ impl TimelineVideo {
 
     /// `clip`'s card as last laid out, if it still says the same.
     fn kept_card(&self, clip: &Clip) -> Option<&KeptCard> {
-        self.cards.get(&clip.id).filter(|k| clip.card.as_ref() == Some(&k.card) && k.look == self.project.look)
+        self.cards.get(&clip.id).filter(|k| clip.card.as_ref() == Some(&k.card) && k.look == self.project.look && k.beats == self.beats_of(clip.id))
+    }
+
+    fn beats_of(&self, clip: ClipId) -> &[Option<f64>] {
+        self.beats.get(&clip).map_or(&[], Vec::as_slice)
     }
 
     /// `clip`'s card as it is `on` screen, with its photo kept if it has one.
@@ -693,11 +707,11 @@ impl TimelineVideo {
                     photo = ready;
                     laid
                 }
-                _ => Arc::new(cards::lay_out(card, &self.project.look, frame_size(&self.project))),
+                _ => Arc::new(cards::lay_out_timed(card, &self.project.look, self.beats_of(clip.id), frame_size(&self.project))),
             };
             // Laying one out again is quick; the pictures are large.
             self.cards.retain(|id, _| on_screen.iter().any(|c| c.id == *id));
-            self.cards.insert(clip.id, KeptCard { card: card.clone(), look: self.project.look.clone(), laid, last: None });
+            self.cards.insert(clip.id, KeptCard { card: card.clone(), look: self.project.look.clone(), beats: self.beats_of(clip.id).to_vec(), laid, last: None });
         }
         if let Some(media) = card.picture {
             self.still(media, photo, on_screen)?;
