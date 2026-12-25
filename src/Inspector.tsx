@@ -5,10 +5,11 @@ import { Colour } from "./Colour";
 import { Amount, Check, Choices, Keying, Row, Section, Several, Slide } from "./controls";
 import { Icon } from "./Icon";
 import { animated, easeAt, EASES, into, keyed, keyTimes, PICTURE_PROPS, posed, slack, type Ease, type Prop } from "./keys";
+import { CARDS } from "./Library";
 import { Thumb } from "./MediaBin";
 import { FILLING, fillScale, LARGEST, samePlacement, shapeOf, SMALLEST, type Tried } from "./placement";
 import { position, usePlayback } from "./playback";
-import { clipName, isDrawn, FLICKS_PER_SECOND, formatTime, fps as rateFps, secs, speedOf, type CardChange, type Clip, type Edit, type Grade, type GradeChange, type Motion, type Placement, type PlacementChange, type Project, type Track, type Transition } from "./project";
+import { baseName, clipName, isDrawn, FLICKS_PER_SECOND, formatTime, fps as rateFps, secs, speedOf, type CardChange, type Clip, type Edit, type Grade, type GradeChange, type Motion, type Placement, type PlacementChange, type Project, type Template, type Track, type Transition } from "./project";
 import { useFolded } from "./prefs";
 import { LiveText, TitleLook } from "./TitleLook";
 import { transitionAt } from "./transitions";
@@ -171,7 +172,7 @@ function Clips({ project, picked: kept, tried, onTry, onPlace, onTryGrade, onGra
           <TitleLook title={titles[0].title!} count={titles.length} onChange={(change) => onEdit({ kind: "setTitle", clips: ids(titles), change })} />
         </Section>
       )}
-      {cards.length > 0 && <CardLook cards={cards} note={of(cards, clips)} onChange={(change) => onEdit({ kind: "setCard", clips: ids(cards), change })} />}
+      {cards.length > 0 && <CardLook project={project} cards={cards} note={of(cards, clips)} onChange={(change) => onEdit({ kind: "setCard", clips: ids(cards), change })} />}
       {pictures.length > 0 && <Picture {...{ project, clips: pictures, note: of(pictures, clips), tried, onTry, onPlace }} />}
       {footage.length > 0 && <Colour clips={footage} note={of(footage, clips)} onTry={onTryGrade} onGrade={onGrade} />}
       {moving.length > 0 && <Speed clips={moving} onEdit={onEdit} />}
@@ -188,16 +189,40 @@ const MOTIONS = [
   ["none", "None", "There all at once"],
 ] as const satisfies readonly (readonly [Motion, string, string])[];
 
+/// What the text of each kind of card is, how many lines its field has, and
+/// what its smaller line is if it has one.
+const CARD_FIELDS: Record<Template, [text: string, rows: number, detail?: string]> = {
+  text: ["Text", 3],
+  name: ["Name", 1, "What they do"],
+  link: ["Link", 1, "Line above it"],
+  callout: ["What it is", 2],
+  quote: ["Quote", 3, "Who said it"],
+  list: ["Points, one on each line", 4, "Heading"],
+  photo: ["Caption", 1],
+};
+
 /// What the selected cards say, and how they move.
-function CardLook({ cards, note, onChange }: { cards: Clip[]; note: string | null; onChange: (change: CardChange) => void }) {
+function CardLook({ project, cards, note, onChange }: { project: Project; cards: Clip[]; note: string | null; onChange: (change: CardChange) => void }) {
   const card = cards[0].card!;
+  const [text, rows, detail] = CARD_FIELDS[card.template];
+  const photos = Object.values(project.media).filter((m) => m.still);
+  const words = <LiveText key="text" label={text} rows={rows} longest={300} value={card.text} onChange={(text) => onChange({ text })} />;
+  const smaller = detail && <LiveText key="detail" label={detail} rows={1} longest={300} value={card.detail} onChange={(detail) => onChange({ detail })} />;
   return (
-    <Section name={card.template === "name" ? "Name card" : "Text card"} note={note}>
-      {cards.length === 1 && (
-        <>
-          <LiveText label={card.template === "name" ? "Name" : "Text"} rows={card.template === "name" ? 1 : 3} longest={300} value={card.text} onChange={(text) => onChange({ text })} />
-          {card.template === "name" && <LiveText label="What they do" rows={1} longest={300} value={card.detail} onChange={(detail) => onChange({ detail })} />}
-        </>
+    <Section name={CARDS.find(([kind]) => kind === `${card.template}Card`)![1]} note={note}>
+      {/* A list's heading comes first, as it does on the card. */}
+      {cards.length === 1 && (card.template === "list" ? [smaller, words] : [words, smaller])}
+      {cards.length === 1 && card.template === "photo" && (
+        <Row label="Photo">
+          <select aria-label="Photo" value={card.picture ?? 0} onChange={(e) => onChange({ picture: Number(e.currentTarget.value) })}>
+            <option value={0}>{photos.length ? "None" : "Add an image to Media first"}</option>
+            {photos.map((m) => (
+              <option key={m.id} value={m.id}>
+                {baseName(m.path)}
+              </option>
+            ))}
+          </select>
+        </Row>
       )}
       <Row label="Motion">
         <Choices label="Motion" options={MOTIONS} value={cards.every((c) => c.card!.motion === card.motion) ? card.motion : null} onPick={(motion) => onChange({ motion })} />

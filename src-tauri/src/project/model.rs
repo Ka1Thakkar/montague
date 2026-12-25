@@ -20,8 +20,9 @@ use super::title::Title;
 use super::transition::Transition;
 
 /// 2 added scripts, 3 titles, whose clips have no media, 4 transitions,
-/// 5 speeds, 6 colour, 7 keyframes, 8 subtitles, and 9 cards.
-pub const FORMAT_VERSION: u32 = 9;
+/// 5 speeds, 6 colour, 7 keyframes, 8 subtitles, 9 cards, and
+/// 10 more kinds of them.
+pub const FORMAT_VERSION: u32 = 10;
 
 /// Ids fit in 53 bits so they survive a round trip through JavaScript
 /// numbers in the UI.
@@ -413,6 +414,16 @@ impl Clip {
         self.title.is_some() || self.card.is_some()
     }
 
+    /// The photo in it, for a photo card that has one.
+    pub fn photo(&self) -> Option<MediaId> {
+        self.card.as_ref().and_then(|c| c.picture)
+    }
+
+    /// Whether it shows or plays anything of the file `media`.
+    pub fn uses(&self, media: MediaId) -> bool {
+        self.media == media || self.photo() == Some(media)
+    }
+
     /// The media time shown at timeline time `t`, if the clip covers it.
     pub fn source_at(&self, t: Time) -> Option<Time> {
         (self.start <= t && t < self.end()).then(|| self.media_at(t))
@@ -524,7 +535,7 @@ impl Op {
     /// The op with every id it mentions passed through `f`.
     pub fn map_ids(self, f: &dyn Fn(u64) -> u64) -> Op {
         let media = |id: MediaId| MediaId(f(id.0));
-        let clip = |c: Clip| Clip { id: ClipId(f(c.id.0)), media: media(c.media), spoken: c.spoken.map(|s| s.map_media(&media)), ..c };
+        let clip = |c: Clip| Clip { id: ClipId(f(c.id.0)), media: media(c.media), spoken: c.spoken.map(|s| s.map_media(&media)), card: c.card.map(|c| Card { picture: c.picture.map(media), ..c }), ..c };
         let subtitles = |s: Option<Subtitles>| s.map(|s| s.map_media(&media));
         match self {
             Op::AddMedia { media } => Op::AddMedia { media: Media { id: MediaId(f(media.id.0)), ..media } },
@@ -757,6 +768,12 @@ impl Project {
                 if title.is_some() || clip.media != MediaId::NONE || clip.sound || !card.valid() {
                     return Err(EditError::BadCard(clip.id));
                 }
+                if let Some(id) = card.picture {
+                    let photo = self.media.get(&id).ok_or(EditError::UnknownMedia(id))?;
+                    if !photo.still || !photo.has_video {
+                        return Err(EditError::BadCard(clip.id));
+                    }
+                }
                 (true, false, None)
             }
             (None, None) => {
@@ -805,7 +822,7 @@ impl Project {
                 Ok(Op::RemoveMedia { id })
             }
             Op::RemoveMedia { id } => {
-                if self.tracks.iter().any(|t| t.clips.iter().any(|c| c.media == id)) || self.markers.iter().any(|m| m.media == id) {
+                if self.tracks.iter().any(|t| t.clips.iter().any(|c| c.uses(id))) || self.markers.iter().any(|m| m.media == id) {
                     return Err(EditError::MediaInUse(id));
                 }
                 let media = self.media.remove(&id).ok_or(EditError::UnknownMedia(id))?;
@@ -815,7 +832,7 @@ impl Project {
                 check_media(&media)?;
                 let id = media.id;
                 let old = self.media.insert(id, media).ok_or(EditError::UnknownMedia(id));
-                let clips = self.tracks.iter().flat_map(|t| t.clips.iter().filter(|c| c.media == id).map(move |c| (t, c)));
+                let clips = self.tracks.iter().flat_map(|t| t.clips.iter().filter(|c| c.uses(id)).map(move |c| (t, c)));
                 let fits = old.as_ref().map_err(Clone::clone).and_then(|_| clips.into_iter().try_for_each(|(t, c)| self.check_clip(c, t)))
                     .and_then(|()| self.markers.iter().filter(|m| m.media == id).try_for_each(|m| self.check_marker(m)));
                 match (old, fits) {

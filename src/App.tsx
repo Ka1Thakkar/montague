@@ -170,7 +170,7 @@ function App({ panel }: { panel?: Panel }) {
   const root = useRef<HTMLDivElement>(null);
   const { layout, resize, arrange } = useLayout(root);
   const [, setBinTab] = useBinTab();
-  const [, setBinPicked] = useShared<number | null>("bin.picked", null);
+  const [binPicked, setBinPicked] = useShared<number | null>("bin.picked", null);
   /// A line of a script to show, wherever the Script page is.
   const [scriptPlace, setScriptPlace] = useShared<ScriptPlace | null>("script.place", null);
   const went = useCallback(() => setScriptPlace(null), [setScriptPlace]);
@@ -685,7 +685,9 @@ function App({ panel }: { panel?: Panel }) {
   const addTitle = (style: WordsKind = "title", at = position().time) => {
     if (!latest.current.proposedShown) adding.current = new Set(titleIds(latest.current.snapshot?.project));
     const template = templateOf(style);
-    edit(template ? { kind: "addCard", at, template } : { kind: "addTitle", at, style: style as TitleStyle });
+    // The photo picked in the media, if one is.
+    const photo = template === "photo" && binPicked !== null && latest.current.snapshot?.project.media[String(binPicked)]?.still ? binPicked : null;
+    edit(template ? { kind: "addCard", at, template, ...(photo !== null && { card: { picture: photo } }) } : { kind: "addTitle", at, style: style as TitleStyle });
   };
   const addTransition = (kind: Transition["kind"], { clip, edge }: Pick<Join, "clip" | "edge">) => {
     if (proposedShown) return void showCurrent();

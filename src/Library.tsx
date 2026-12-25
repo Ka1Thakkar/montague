@@ -15,6 +15,11 @@ export type CardKind = `${Template}Card`;
 export const CARDS: [CardKind, string, string][] = [
   ["textCard", "Text card", "Large words that come on one by one, over the whole frame"],
   ["nameCard", "Name card", "A name and what they do, that slides in low on the left"],
+  ["linkCard", "Link card", "Where to go, such as a web address, low in the middle"],
+  ["calloutCard", "Callout card", "A ring round something in the picture, and what it is"],
+  ["quoteCard", "Quote card", "What someone said, lighting up word by word"],
+  ["listCard", "List card", "Points under a heading, one after the other"],
+  ["photoCard", "Photo card", "A photo that fills the frame and slowly grows, and a caption"],
 ];
 /// All there is to add with words on it.
 export type WordsKind = TitleStyle | CardKind;

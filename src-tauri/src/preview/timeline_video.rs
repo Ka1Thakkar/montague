@@ -163,7 +163,8 @@ enum Ready {
     Video(Prepared),
     Still(Arc<VideoFrame>),
     Title(Arc<Drawn>),
-    Card(Arc<Laid>),
+    /// Laid out, and its photo if it has one that isn't kept yet.
+    Card(Arc<Laid>, Option<Arc<VideoFrame>>),
 }
 
 /// A thread that opens and positions upcoming clips. Only the latest request
@@ -196,7 +197,8 @@ impl Preparer {
                         let made = if let Some(title) = &cut.clip.title {
                             Some(Ready::Title(Arc::new(titles::draw(title, cut.frame, titles::density(cut.clip.placement.scale)))))
                         } else if let Some(card) = &cut.clip.card {
-                            Some(Ready::Card(Arc::new(cards::lay_out(card, cut.frame))))
+                            let photo = (!cut.path.as_os_str().is_empty()).then(|| decode::still(&cut.path).ok().map(Arc::new)).flatten();
+                            Some(Ready::Card(Arc::new(cards::lay_out(card, cut.frame)), photo))
                         } else if cut.still {
                             decode::still(&cut.path).ok().map(|f| Ready::Still(Arc::new(f)))
                         } else {
@@ -416,12 +418,17 @@ impl TimelineVideo {
         }
     }
 
-    /// The file `clip` is decoded from; none for a title or a card.
+    /// The file `clip` is decoded from; none for a title or a card, but for
+    /// a photo card's photo.
     fn path_of(&self, clip: &Clip) -> Result<PathBuf, Error> {
-        if clip.is_drawn() {
-            return Ok(PathBuf::new());
+        match clip.photo() {
+            None if clip.is_drawn() => Ok(PathBuf::new()),
+            photo => self.file(photo.unwrap_or(clip.media)),
         }
-        let original = &self.project.media.get(&clip.media).ok_or(Error::StreamNotFound)?.path;
+    }
+
+    fn file(&self, media: MediaId) -> Result<PathBuf, Error> {
+        let original = &self.project.media.get(&media).ok_or(Error::StreamNotFound)?.path;
         Ok(decode_path(self.paths.as_ref(), original))
     }
 
@@ -519,7 +526,8 @@ impl TimelineVideo {
             return coming
                 .into_iter()
                 .filter_map(|clip| {
-                    let path = self.path_of(&clip).ok()?;
+                    let kept = clip.photo().is_some_and(|p| self.stills.contains_key(&p));
+                    let path = if kept { PathBuf::new() } else { self.path_of(&clip).ok()? };
                     let source_time = self.source_time(&clip, t);
                     Some(Cut { index: at, still: self.project.is_still(&clip), clip, path, source_time, frame: frame_size(&self.project) })
                 })
@@ -551,12 +559,17 @@ impl TimelineVideo {
             let was = before.iter().position(|p| p.clip == clip.id).map(|i| before.swap_remove(i));
             let mut own_size = None;
             let mut placement = shot.placement;
+            let mut photo = None;
             let got = if let Some(title) = &clip.title {
                 let (got, size) = self.title_frame(clip, title, index, &clips);
                 own_size = Some(size);
                 got
             } else if let (Some(card), Some(on)) = (&clip.card, shot.on) {
-                let (got, laid) = self.card_frame(clip, card, on, index, &on_screen);
+                let (got, laid) = self.card_frame(clip, card, on, index, &clips)?;
+                if let Some(media) = card.picture {
+                    let frame = self.still(media, None, &clips)?;
+                    photo = Some((laid.photo(on, placement, frame.display_aspect), frame));
+                }
                 own_size = Some(laid.size());
                 // Moving a card moves it from its own place.
                 let place = laid.place();
@@ -584,6 +597,10 @@ impl TimelineVideo {
             }
             let look = self.look(clip);
             layers.push(Layer { frame, placement, own_size, look, effect: shot.effect });
+            // Below what its card says.
+            if let Some((placement, frame)) = photo {
+                layers.push(Layer { frame, placement, own_size: None, look: Look::default(), effect: shot.effect });
+            }
             // Now known for sure.
             if self.likely_covers(shot) {
                 break;
@@ -661,21 +678,25 @@ impl TimelineVideo {
         self.cards.get(&clip.id).filter(|k| clip.card.as_ref() == Some(&k.card))
     }
 
-    /// `clip`'s card as it is `on` screen. It is drawn anew only while it
-    /// moves.
-    fn card_frame(&mut self, clip: &Clip, card: &Card, on: OnScreen, index: i64, on_screen: &[ClipId]) -> (Got, Arc<Laid>) {
-        let mut prepared = false;
+    /// `clip`'s card as it is `on` screen, with its photo kept if it has one.
+    /// It is drawn anew only while it moves.
+    fn card_frame(&mut self, clip: &Clip, card: &Card, on: OnScreen, index: i64, on_screen: &[Clip]) -> Result<(Got, Arc<Laid>), Error> {
+        let (mut prepared, mut photo) = (false, None);
         if self.kept_card(clip).is_none() {
             let laid = match self.take_prepared(clip, index) {
-                Some((_, Ready::Card(laid))) => {
+                Some((_, Ready::Card(laid, ready))) => {
                     prepared = true;
+                    photo = ready;
                     laid
                 }
                 _ => Arc::new(cards::lay_out(card, frame_size(&self.project))),
             };
             // Laying one out again is quick; the pictures are large.
-            self.cards.retain(|id, _| on_screen.contains(id));
+            self.cards.retain(|id, _| on_screen.iter().any(|c| c.id == *id));
             self.cards.insert(clip.id, KeptCard { card: card.clone(), laid, last: None });
+        }
+        if let Some(media) = card.picture {
+            self.still(media, photo, on_screen)?;
         }
         let kept = self.cards.get_mut(&clip.id).expect("just laid out");
         let (pose, density) = (kept.laid.pose(on), titles::density(clip.placement.scale));
@@ -684,30 +705,37 @@ impl TimelineVideo {
         let frame = last.map_or_else(|| kept.laid.draw(pose, density), |(.., frame)| frame);
         kept.last = Some((pose, density, frame.clone()));
         let playing = Playing { clip: clip.id, frame, ahead: None, ended: true };
-        (Got { playing, exact: true, decoded: u32::from(!cached), cached, prepared }, kept.laid.clone())
+        Ok((Got { playing, exact: true, decoded: u32::from(!cached), cached, prepared }, kept.laid.clone()))
+    }
+
+    /// The still picture `media`: as kept, else as it was made `ready`, else
+    /// decoded.
+    fn still(&mut self, media: MediaId, ready: Option<Arc<VideoFrame>>, on_screen: &[Clip]) -> Result<Arc<VideoFrame>, Error> {
+        if let Some((_, frame)) = self.stills.get(&media) {
+            return Ok(frame.clone());
+        }
+        let path = self.file(media)?;
+        let frame = match ready {
+            Some(frame) => frame,
+            None => Arc::new(decode::still(&path)?),
+        };
+        if self.stills.len() >= MAX_STILLS {
+            self.stills.retain(|id, _| on_screen.iter().any(|c| c.uses(*id)));
+        }
+        self.stills.insert(media, (path, frame.clone()));
+        Ok(frame)
     }
 
     fn still_frame(&mut self, clip: &Clip, index: i64, on_screen: &[Clip]) -> Result<Got, Error> {
-        let got = |frame, cached: bool, prepared| Got {
-            playing: Playing { clip: clip.id, frame, ahead: None, ended: true },
-            exact: true,
-            decoded: u32::from(!cached),
-            cached,
-            prepared,
+        let cached = self.stills.contains_key(&clip.media);
+        let ready = match self.take_prepared(clip, index) {
+            Some((_, Ready::Still(frame))) if !cached => Some(frame),
+            _ => None,
         };
-        if let Some((_, frame)) = self.stills.get(&clip.media) {
-            return Ok(got(frame.clone(), true, false));
-        }
-        let path = self.path_of(clip)?;
-        let (frame, prepared) = match self.take_prepared(clip, index) {
-            Some((_, Ready::Still(frame))) => (frame, true),
-            _ => (Arc::new(decode::still(&path)?), false),
-        };
-        if self.stills.len() >= MAX_STILLS {
-            self.stills.retain(|id, _| on_screen.iter().any(|c| c.media == *id));
-        }
-        self.stills.insert(clip.media, (path, frame.clone()));
-        Ok(got(frame, false, prepared))
+        let prepared = ready.is_some();
+        let frame = self.still(clip.media, ready, on_screen)?;
+        let playing = Playing { clip: clip.id, frame, ahead: None, ended: true };
+        Ok(Got { playing, exact: true, decoded: u32::from(!cached), cached, prepared })
     }
 
     /// A clip coming on screen, or a seek into it: positions its media.
