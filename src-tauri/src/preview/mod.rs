@@ -530,10 +530,11 @@ pub async fn title_size(title: crate::project::Title, width: u32, height: u32) -
     titles::inner_size(&title, (width.max(1), height.max(1)))
 }
 
-/// Where `card` is in a frame of this size, and how big.
+/// Where `card` is in a frame of this size, and how big, in a project whose
+/// cards look like `look`.
 #[tauri::command]
-pub async fn card_place(card: crate::project::Card, width: u32, height: u32) -> cards::Place {
-    cards::lay_out(&card.clamped(), (width.max(1), height.max(1))).place()
+pub async fn card_place(card: crate::project::Card, look: crate::project::CardLook, width: u32, height: u32) -> cards::Place {
+    cards::lay_out(&card.clamped(), &look.clamped(), (width.max(1), height.max(1))).place()
 }
 
 /// Draws `clip` as if it were placed like this, until the project next

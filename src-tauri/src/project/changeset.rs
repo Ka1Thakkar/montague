@@ -174,7 +174,7 @@ fn named_clips(edit: &Edit) -> Vec<ClipId> {
             clips.clone()
         }
         Edit::Trim { clip, .. } | Edit::MoveKeys { clip, .. } | Edit::SplitSubtitle { clip, .. } => vec![*clip],
-        Edit::SetLevel { clips, .. } | Edit::Place { clips, .. } | Edit::Grade { clips, .. } | Edit::SetTitle { clips, .. } | Edit::SetCard { clips, .. } | Edit::SetTransition { clips, .. } | Edit::SetSpeed { clips, .. } | Edit::Key { clips, .. } | Edit::Unkey { clips, .. } | Edit::Ease { clips, .. } | Edit::Animate { clips, .. } | Edit::JoinSubtitles { clips } => clips.clone(),
+        Edit::SetLevel { clips, .. } | Edit::Place { clips, .. } | Edit::Grade { clips, .. } | Edit::SetTitle { clips, .. } | Edit::SetCard { clips, .. } | Edit::SetLook { clips, .. } | Edit::SetTransition { clips, .. } | Edit::SetSpeed { clips, .. } | Edit::Key { clips, .. } | Edit::Unkey { clips, .. } | Edit::Ease { clips, .. } | Edit::Animate { clips, .. } | Edit::JoinSubtitles { clips } => clips.clone(),
         Edit::WordSubtitles { lines } => lines.iter().map(|(id, _)| *id).collect(),
         Edit::Freeze { clip, .. } => clip.iter().copied().collect(),
         Edit::Subtitles { .. } | Edit::Restore { .. } | Edit::Paste { .. } | Edit::Overlay { .. } | Edit::PlaceMedia { .. } | Edit::RemoveMedia { .. } | Edit::SetFormat { .. } | Edit::AddTitle { .. } | Edit::AddCard { .. } | Edit::AddTrack { .. } | Edit::RemoveTrack { .. } | Edit::SetTrack { .. } => Vec::new(),

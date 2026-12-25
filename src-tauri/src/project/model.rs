@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use super::card::Card;
+use super::look::CardLook;
 use super::keys::Keys;
 use super::speed::Speed;
 use super::subtitles::{Spoken, Subtitles};
@@ -20,9 +21,9 @@ use super::title::Title;
 use super::transition::Transition;
 
 /// 2 added scripts, 3 titles, whose clips have no media, 4 transitions,
-/// 5 speeds, 6 colour, 7 keyframes, 8 subtitles, 9 cards, and
-/// 10 more kinds of them.
-pub const FORMAT_VERSION: u32 = 10;
+/// 5 speeds, 6 colour, 7 keyframes, 8 subtitles, 9 cards,
+/// 10 more kinds of them, and 11 how they look.
+pub const FORMAT_VERSION: u32 = 11;
 
 /// Ids fit in 53 bits so they survive a round trip through JavaScript
 /// numbers in the UI.
@@ -467,6 +468,9 @@ impl Track {
 pub struct Project {
     pub version: u32,
     pub settings: Settings,
+    /// How its cards look.
+    #[serde(default)]
+    pub look: CardLook,
     pub media: BTreeMap<MediaId, Media>,
     /// Top to bottom.
     pub tracks: Vec<Track>,
@@ -483,7 +487,7 @@ pub struct Project {
 
 impl Default for Project {
     fn default() -> Self {
-        Self { version: FORMAT_VERSION, settings: Settings::default(), media: BTreeMap::new(), tracks: Vec::new(), scripts: Vec::new(), markers: Vec::new(), cues: Vec::new() }
+        Self { version: FORMAT_VERSION, settings: Settings::default(), look: CardLook::default(), media: BTreeMap::new(), tracks: Vec::new(), scripts: Vec::new(), markers: Vec::new(), cues: Vec::new() }
     }
 }
 
@@ -509,6 +513,8 @@ pub enum Op {
     /// moves and slips are all this.
     SetClip { track: TrackId, clip: Clip },
     SetSettings { settings: Settings },
+    /// How the project's cards look.
+    SetLook { look: CardLook },
     AddScript { index: usize, script: ScriptDoc },
     RemoveScript { id: ScriptId },
     /// Replaces the script with the same id: its name, its text, or both.
@@ -552,6 +558,7 @@ impl Op {
             Op::RemoveClip { id } => Op::RemoveClip { id: ClipId(f(id.0)) },
             Op::SetClip { track, clip: c } => Op::SetClip { track: TrackId(f(track.0)), clip: clip(c) },
             Op::SetSettings { settings } => Op::SetSettings { settings },
+            Op::SetLook { look } => Op::SetLook { look },
             Op::AddScript { index, script } => Op::AddScript { index, script: ScriptDoc { id: ScriptId(f(script.id.0)), ..script } },
             Op::RemoveScript { id } => Op::RemoveScript { id: ScriptId(f(id.0)) },
             Op::SetScript { script } => Op::SetScript { script: ScriptDoc { id: ScriptId(f(script.id.0)), ..script } },
@@ -585,6 +592,7 @@ pub enum EditError {
     NotASubtitle(ClipId),
     BadTrackIndex(usize),
     BadSettings,
+    BadLook,
     BadMedia(MediaId),
     InvalidTrack(TrackId),
     UnknownScript(ScriptId),
@@ -610,6 +618,7 @@ impl fmt::Display for EditError {
             EditError::WrongTrackKind { clip, track } => write!(f, "{clip}'s media has nothing to play on {track}"),
             EditError::NotASubtitle(_) => write!(f, "only subtitles go on the subtitles track"),
             EditError::BadTrackIndex(i) => write!(f, "no track position {i}"),
+            EditError::BadLook => write!(f, "cards can't look like that"),
             EditError::BadSettings => write!(f, "settings need a size, an exact frame rate and a sample rate"),
             EditError::BadMedia(id) => write!(f, "{id} needs a duration and a video or audio stream"),
             EditError::InvalidTrack(id) => write!(f, "{id} has invalid clips"),
@@ -932,6 +941,12 @@ impl Project {
                 let old = std::mem::replace(&mut self.settings, settings);
                 Ok(Op::SetSettings { settings: old })
             }
+            Op::SetLook { look } => {
+                if !look.valid() {
+                    return Err(EditError::BadLook);
+                }
+                Ok(Op::SetLook { look: std::mem::replace(&mut self.look, look) })
+            }
             Op::AddScript { index, script } => {
                 if index > self.scripts.len() {
                     return Err(EditError::BadScriptIndex(index));
@@ -1002,6 +1017,9 @@ impl Project {
     /// and by tests.
     pub fn validate(&self) -> Result<(), EditError> {
         check_settings(&self.settings)?;
+        if !self.look.valid() {
+            return Err(EditError::BadLook);
+        }
         let mut ids = HashSet::new();
         let mut claim =
             |id: u64| if id == 0 || id > ID_MASK || !ids.insert(id) { Err(EditError::DuplicateId(id)) } else { Ok(()) };

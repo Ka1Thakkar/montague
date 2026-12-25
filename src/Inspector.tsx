@@ -9,9 +9,9 @@ import { CARDS } from "./Library";
 import { Thumb } from "./MediaBin";
 import { FILLING, fillScale, LARGEST, samePlacement, shapeOf, SMALLEST, type Tried } from "./placement";
 import { position, usePlayback } from "./playback";
-import { baseName, clipName, isDrawn, FLICKS_PER_SECOND, formatTime, fps as rateFps, secs, speedOf, type CardChange, type Clip, type Edit, type Grade, type GradeChange, type Motion, type Placement, type PlacementChange, type Project, type Template, type Track, type Transition } from "./project";
+import { baseName, clipName, isDrawn, FLICKS_PER_SECOND, formatTime, fps as rateFps, secs, speedOf, type CardChange, type CardLookChange, type CardStyle, type Clip, type Edit, type Grade, type GradeChange, type Motion, type Placement, type PlacementChange, type Project, type Template, type Track, type Transition } from "./project";
 import { useFolded } from "./prefs";
-import { LiveText, TitleLook } from "./TitleLook";
+import { Colour as Swatch, Font, LiveText, TitleLook } from "./TitleLook";
 import { transitionAt } from "./transitions";
 
 export type ClipEdge = "start" | "end";
@@ -172,7 +172,8 @@ function Clips({ project, picked: kept, tried, onTry, onPlace, onTryGrade, onGra
           <TitleLook title={titles[0].title!} count={titles.length} onChange={(change) => onEdit({ kind: "setTitle", clips: ids(titles), change })} />
         </Section>
       )}
-      {cards.length > 0 && <CardLook project={project} cards={cards} note={of(cards, clips)} onChange={(change) => onEdit({ kind: "setCard", clips: ids(cards), change })} />}
+      {cards.length > 0 && <CardWords project={project} cards={cards} note={of(cards, clips)} onChange={(change) => onEdit({ kind: "setCard", clips: ids(cards), change })} />}
+      {cards.length > 0 && <Look project={project} cards={cards} onEdit={onEdit} />}
       {pictures.length > 0 && <Picture {...{ project, clips: pictures, note: of(pictures, clips), tried, onTry, onPlace }} />}
       {footage.length > 0 && <Colour clips={footage} note={of(footage, clips)} onTry={onTryGrade} onGrade={onGrade} />}
       {moving.length > 0 && <Speed clips={moving} onEdit={onEdit} />}
@@ -202,7 +203,7 @@ const CARD_FIELDS: Record<Template, [text: string, rows: number, detail?: string
 };
 
 /// What the selected cards say, and how they move.
-function CardLook({ project, cards, note, onChange }: { project: Project; cards: Clip[]; note: string | null; onChange: (change: CardChange) => void }) {
+function CardWords({ project, cards, note, onChange }: { project: Project; cards: Clip[]; note: string | null; onChange: (change: CardChange) => void }) {
   const card = cards[0].card!;
   const [text, rows, detail] = CARD_FIELDS[card.template];
   const photos = Object.values(project.media).filter((m) => m.still);
@@ -230,6 +231,53 @@ function CardLook({ project, cards, note, onChange }: { project: Project; cards:
     </Section>
   );
 }
+
+const CARD_STYLES = [
+  ["clean", "Clean", "Light words on a dark panel"],
+  ["paper", "Paper", "Dark words on a light panel, in a font with serifs"],
+  ["bold", "Bold", "Heavy words on a panel in the accent colour"],
+  ["plain", "Plain", "Words straight on the picture"],
+] as const satisfies readonly (readonly [CardStyle, string, string])[];
+
+/// How all the project's cards look, or the selected ones when they have a
+/// look of their own.
+function Look({ project, cards, onEdit }: { project: Project; cards: Clip[] } & Pick<Props, "onEdit">) {
+  const own = cards.filter((c) => c.card!.look);
+  const mine = own.length > 0;
+  const look = own[0]?.card!.look ?? project.look;
+  const clips = mine ? ids(cards) : [];
+  const change = (change: CardLookChange) => onEdit({ kind: "setLook", clips, change });
+  const these = cards.length > 1 ? "These cards" : "This card";
+  return (
+    <Section name="Look" note={mine ? these.toLowerCase() : "all cards"}>
+      <Row label="Applies to">
+        <Choices
+          label="Applies to"
+          options={[
+            ["all", "All cards", "Look like the project's other cards"],
+            ["own", these, "Look different from the project's other cards"],
+          ]}
+          value={mine && own.length < cards.length ? null : mine ? "own" : "all"}
+          onPick={(to) => onEdit({ kind: "setLook", clips: ids(cards), shared: to === "all" })}
+        />
+      </Row>
+      <Row label="Style">
+        <Choices label="Style" options={CARD_STYLES} value={look.style} onPick={(style) => change({ style })} />
+      </Row>
+      <Font value={look.font} usual="The style's" onChange={(font) => change({ font })} />
+      <Swatch label="Accent" value={look.accent} onChange={(accent) => change({ accent })} />
+      <Swatch label="Words" value={look.ink} onChange={(ink) => change({ ink })} />
+      {/* A bold panel is in the accent colour, and a plain card has none. */}
+      {(look.style === "clean" || look.style === "paper") && <Swatch label="Panel" value={look.panel} onChange={(panel) => change({ panel })} />}
+      {look.style !== "plain" && (
+        <Slide label="Corners" unit="%" digits={1} min={0} max={10} home={CORNERS[look.style] * 100} step={0.1} value={look.corner * 100} onSet={(v) => change({ corner: v / 100 })} />
+      )}
+    </Section>
+  );
+}
+
+/// How round each style's corners are (see `CardStyle::look`).
+const CORNERS: Record<CardStyle, number> = { clean: 0.016, paper: 0.006, bold: 0, plain: 0 };
 
 /// How the subtitles look, all of them, and the words of the one selected.
 function Lines({ project, lines, tried, onTry, onPlace, onEdit }: { project: Project; lines: Clip[] } & Pick<Props, "tried" | "onTry" | "onPlace" | "onEdit">) {

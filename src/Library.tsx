@@ -1,4 +1,4 @@
-// Titles and transitions to add, in the panel with the project's files.
+// Titles, cards and transitions to add, in the panel with the project's files.
 // They work as files do: press one to pick it, double-click to add it at
 // the playhead, or drag it to the timeline.
 

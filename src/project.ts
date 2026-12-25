@@ -75,8 +75,13 @@ export type Template = "text" | "name" | "link" | "callout" | "quote" | "list" |
 export type Motion = "calm" | "snappy" | "none";
 /// `picture` is a photo card's still image, by its media id. In a change, 0
 /// takes it off.
-export type Card = { template: Template; text: string; detail: string; motion: Motion; picture?: number };
-export type CardChange = Partial<Omit<Card, "template">>;
+export type Card = { template: Template; text: string; detail: string; motion: Motion; picture?: number; look?: CardLook };
+export type CardChange = Partial<Omit<Card, "template" | "look">>;
+/// How cards look: the project's, or one's own (see look.rs). A changed style
+/// starts the rest over.
+export type CardStyle = "clean" | "paper" | "bold" | "plain";
+export type CardLook = { style: CardStyle; font: string; accent: string; ink: string; panel: string; corner: number };
+export type CardLookChange = Partial<CardLook>;
 /// What a new title starts as.
 export type TitleStyle = "title" | "card" | "lowerThird" | "caption";
 /// Where a clip's picture is drawn: its middle's distance from the frame's in
@@ -140,6 +145,7 @@ export type CueEntry = {
 export type Project = {
   version: number;
   settings: Settings;
+  look: CardLook;
   // JSON object keys are strings.
   media: Record<string, Media>;
   tracks: Track[];
@@ -213,6 +219,7 @@ export type Edit =
   | { kind: "setTitle"; clips: number[]; change: TitleChange }
   | { kind: "addCard"; at: number; template: Template; card?: CardChange }
   | { kind: "setCard"; clips: number[]; change: CardChange }
+  | { kind: "setLook"; clips?: number[]; change?: CardLookChange; shared?: boolean }
   | { kind: "joinSubtitles"; clips: number[] }
   /// Null is a plain cut. `length` is in seconds.
   | { kind: "setTransition"; clips: number[]; edge: "start" | "end"; transition: Partial<Omit<Transition, "kind">> & Pick<Transition, "kind"> | null }

@@ -2,17 +2,29 @@ import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type
 import { onMedia, picture, want, wantNothing } from "./clipMedia";
 import { Icon } from "./Icon";
 import type { Carried } from "./carry";
-import { Library, TRANSITIONS, WORDS, type WordsKind } from "./Library";
+import { CARDS, Library, TITLES, TRANSITIONS, type WordsKind } from "./Library";
 import { useBinTab, type BinTab } from "./prefs";
-import { baseName, type Edit, type Media, type Project, secs, isDrawn, type Transition } from "./project";
+import { baseName, type CardLook, type Edit, type Media, type Project, secs, isDrawn, type Transition } from "./project";
 import { useShared } from "./shared";
 
 const TABS: [BinTab, string][] = [
   ["media", "Media"],
-  ["titles", "Titles"],
+  ["graphics", "Graphics"],
   ["transitions", "Transitions"],
   ["subtitles", "Subtitles"],
 ];
+
+/// The project's look, for the pictures of its cards (see cards.rs).
+function cardColours({ style, accent, ink, panel }: CardLook) {
+  const bold = style === "bold";
+  return {
+    "--card-panel": style === "plain" ? "transparent" : bold ? accent : panel,
+    "--card-cover": bold ? accent : panel,
+    "--card-ink": ink,
+    "--card-accent": bold ? ink : accent,
+    "--card-ring": accent,
+  } as React.CSSProperties;
+}
 
 const length = (t: number) => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, "0")}`;
 
@@ -136,9 +148,16 @@ export function MediaBin({
           </button>
         )}
       </div>
-      {tab === "titles" && (
+      {tab === "graphics" && (
         <>
-          <Library label="Titles" kinds={WORDS} className="lib-title" picked={style} onPick={setStyle} onAdd={onTitle} carried={(style) => ({ kind: "title", style })} onCarry={onCarry} />
+          <div className="lib-groups" style={cardColours(project.look)}>
+            {([["Titles", TITLES], ["Cards", CARDS]] as [string, [WordsKind, string, string][]][]).map(([name, kinds]) => (
+              <section key={name}>
+                <h3>{name}</h3>
+                <Library label={name} kinds={kinds} className="lib-title" picked={style} onPick={setStyle} onAdd={onTitle} carried={(style) => ({ kind: "title", style })} onCarry={onCarry} />
+              </section>
+            ))}
+          </div>
           {style && (
             <div className="bin-actions">
               <button onClick={() => onTitle(style)} title="Add it over the picture at the playhead (double-click)">
