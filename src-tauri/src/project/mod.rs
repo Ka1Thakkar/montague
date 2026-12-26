@@ -12,6 +12,7 @@ pub mod grade;
 pub mod keys;
 pub mod model;
 pub mod recovery;
+pub mod scene;
 pub mod session;
 pub mod speed;
 pub mod store;
@@ -24,6 +25,7 @@ pub use model::{Clip, ClipId, CueClass, CueEntry, CueKey, CueKind, CueRef, Crop,
 pub use look::{CardLook, CardLookChange, CardStyle};
 pub use beats::Beat;
 pub use card::{Card, CardChange, Motion, OnScreen, Template};
+pub use scene::{LayerChange, LayerKind, LayerProp, Paint, Posed, Scene, SceneChange, SceneLayer};
 pub use grade::{Grade, GradeChange, Lut};
 pub use keys::{Ease, Key, Keys, Prop};
 pub use speed::Speed;

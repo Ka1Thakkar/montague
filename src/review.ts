@@ -26,7 +26,7 @@ function sameSource(a: Clip, b: Clip): boolean {
   const held = (c: Clip) => speedOf(c) === 0;
   if (held(a) || held(b)) return held(a) && held(b) && a.media === b.media && a.sourceIn === b.sourceIn;
   if (!isDrawn(a) || !isDrawn(b)) return a.media === b.media;
-  return a.id === b.id || (a.sourceIn !== b.sourceIn && JSON.stringify([a.title, a.card]) === JSON.stringify([b.title, b.card]));
+  return a.id === b.id || (a.sourceIn !== b.sourceIn && JSON.stringify([a.title, a.card, a.scene]) === JSON.stringify([b.title, b.card, b.scene]));
 }
 
 /// The part of its media a clip plays. A freeze frame plays none, so all of
@@ -89,7 +89,7 @@ const layout = (p: Project) => JSON.stringify(p.tracks.map((t) => [t.id, t.clips
 
 /// How many clips in both look or sound different.
 function adjustments(a: Project, b: Project) {
-  const looks = (p: Project) => new Map(p.tracks.flatMap((t) => t.clips.map((c) => [c.id, JSON.stringify([c.placement, c.grade, c.level, c.title, c.card, c.enter, c.exit, c.keys])])));
+  const looks = (p: Project) => new Map(p.tracks.flatMap((t) => t.clips.map((c) => [c.id, JSON.stringify([c.placement, c.grade, c.level, c.title, c.card, c.scene, c.enter, c.exit, c.keys])])));
   const after = looks(b);
   return [...looks(a)].filter(([id, look]) => after.has(id) && after.get(id) !== look).length;
 }

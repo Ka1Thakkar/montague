@@ -16,7 +16,9 @@
 //! - `claude_code_cuts_the_silences` hands the job to the real Claude Code
 //!   with the prompt "Cut the silences." It uses your sign-in, so it runs
 //!   only when asked: `MONTAGUE_E2E_AGENT=claude cargo test --test
-//!   end_to_end -- --ignored claude`.
+//!   end_to_end -- --ignored claude_code_cuts`.
+//! - `a_real_agent_makes_the_cards_a_script_asks_for` has it build a first cut
+//!   of the script in `MONTAGUE_E2E_SCRIPT`, read out word for word.
 
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
@@ -24,11 +26,12 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Instant;
 
-use common::{TestDesk, call, ffmpeg_available};
+use common::{TestDesk, call, ffmpeg_available, post};
 use montague_lib::adapter::{self, AgentEvent};
 use montague_lib::connections::{Cli, Connection, DEFAULT_MODEL};
 use montague_lib::export::{Options, export};
 use montague_lib::index::loudness;
+use montague_lib::index::transcript::{Segment, Status, Transcript, Transcripts, Word};
 use montague_lib::mcp::{self, Callers};
 use montague_lib::preview::VideoFrame;
 use montague_lib::preview::decode;
@@ -498,4 +501,159 @@ async fn codex_cuts_the_silences() {
         }
     })
     .await;
+}
+
+/// A plain picture and a quiet tone, `duration` seconds long.
+fn make_backdrop(name: &str, duration: f64) -> PathBuf {
+    let path = dir().join(format!("{name}.mp4"));
+    let picture = format!("color=c=0x3a4a5a:size=640x360:rate=25:duration={duration}");
+    let sound = format!("sine=frequency=220:sample_rate=48000:duration={duration}");
+    let status = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-f", "lavfi", "-i", &picture, "-f", "lavfi", "-i", &sound])
+        .args(["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest"])
+        .arg(&path)
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success());
+    path
+}
+
+/// The script read out word for word: 0.35 s a word, and a breath after each
+/// sentence.
+fn read_out(script: &montague_lib::script::Script) -> Transcript {
+    let mut segments: Vec<Segment> = Vec::new();
+    let mut words: Vec<Word> = Vec::new();
+    let mut t = 0.5;
+    for (i, w) in script.words.iter().enumerate() {
+        words.push(Word { start: t, end: t + 0.3, text: format!(" {}", w.text), p: 0.95 });
+        t += 0.35;
+        let ends = w.text.trim_end_matches(['"', '”', '*', ')']).ends_with(['.', '!', '?', '…']);
+        if ends || i + 1 == script.words.len() {
+            let words = std::mem::take(&mut words);
+            let text = words.iter().map(|w| w.text.as_str()).collect();
+            segments.push(Segment { start: words[0].start, end: words[words.len() - 1].end, text, words });
+            t += 0.7;
+        }
+    }
+    Transcript { language: "en".into(), model: "cached".into(), segments }
+}
+
+/// Milestone check for cue cards: one run of the real agent, asked for a
+/// first cut as the app asks, leaves a card for every text and card cue of
+/// the script in `MONTAGUE_E2E_SCRIPT`, and lists the scenes it drew. With
+/// `MONTAGUE_E2E_OUT`, frames of each are left in that folder as base64 JPEG.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs a real agent: set MONTAGUE_E2E_AGENT and MONTAGUE_E2E_SCRIPT, and pass --ignored"]
+async fn a_real_agent_makes_the_cards_a_script_asks_for() {
+    let (Ok("claude"), Ok(script)) = (std::env::var("MONTAGUE_E2E_AGENT").as_deref(), std::env::var("MONTAGUE_E2E_SCRIPT")) else {
+        eprintln!("skipping: set MONTAGUE_E2E_AGENT and MONTAGUE_E2E_SCRIPT=<file>");
+        return;
+    };
+    assert!(ffmpeg_available(), "needs ffmpeg");
+    let cli = adapter::find_cli("claude").expect("Claude Code is installed");
+    let source = std::fs::read_to_string(script).expect("the script");
+    let transcript = read_out(&montague_lib::script::parse(&source));
+    decode::init().unwrap();
+    let path = make_backdrop("read-out", transcript.segments.last().expect("something spoken").end + 1.0);
+    let cache = dir().join("cue-transcripts");
+    std::fs::create_dir_all(&cache).unwrap();
+    let key = montague_lib::index::cache_key(&path).unwrap();
+    std::fs::write(cache.join(format!("{key}.cached.json")), serde_json::to_vec(&Some(&transcript)).unwrap()).unwrap();
+    let transcripts = Transcripts::start(cache, |_| {});
+    transcripts.set_model(Some(("cached".into(), "/nowhere/model.bin".into())));
+
+    let desk = Arc::new(TestDesk { transcripts: Some(transcripts.clone()), ..TestDesk::default() });
+    let id = {
+        let mut session = desk.session.lock().unwrap();
+        session.import(&[decode::probe(&path).unwrap()]).unwrap();
+        session.add_script("Launch", &source).unwrap()
+    };
+    transcripts.request(&path);
+    assert_eq!(transcripts.wait(&path, std::time::Duration::from_secs(10)), Some(Status::Ready));
+    let callers = Arc::new(Callers::default());
+    const TOKEN: &str = "e2e-token";
+    callers.allow(TOKEN, "Agent");
+    let server = mcp::serve(desk.clone(), callers, 0).await.unwrap();
+    let addr = server.addr;
+
+    // As the app's "Build first cut" asks.
+    let prompt = format!(
+        "Build a first cut from the script “Launch” (id {}).\n\nRead it and say what each cue is. Line it up with the takes, choose the best take of every line, and assemble them in script order. Make a card for each text and card cue, and draw a scene for each illustration cue that text and shapes can show. Then tell me which lines have no good take, which shots I still need to supply, and anything else you weren't sure about.",
+        id.0
+    );
+    let work = dir().join("cue-agent-workdir");
+    std::fs::create_dir_all(&work).unwrap();
+    let config = dir().join("cue-agent-mcp.json");
+    std::fs::write(&config, adapter::mcp_config(&format!("http://{addr}/mcp"), TOKEN).to_string()).unwrap();
+    let last = tokio::task::spawn_blocking(move || {
+        let connection = Connection {
+            id: "e2e".into(),
+            cli: Cli::Claude,
+            label: "Claude Code".into(),
+            folder: None,
+            model: chosen_model(),
+            effort: chosen_effort(),
+            models: Vec::new(),
+        };
+        let mut child = adapter::claude_command(&cli, &connection, &prompt, &config, None, &work).spawn().expect("start claude");
+        let mut last = None;
+        for line in std::io::BufReader::new(child.stdout.take().unwrap()).lines() {
+            for event in adapter::claude_events(&line.unwrap()) {
+                eprintln!("{event:?}");
+                last = Some(event);
+            }
+        }
+        let mut stderr = String::new();
+        std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
+        assert!(child.wait().unwrap().success(), "claude failed: {stderr}");
+        last
+    })
+    .await
+    .unwrap();
+    assert!(matches!(last, Some(AgentEvent::Finished { error: None, .. })), "the run didn't finish cleanly: {last:?}");
+
+    // Applied as the user would, then read back.
+    {
+        let mut session = desk.session.lock().unwrap();
+        for change in session.changesets().iter().map(|c| c.id).collect::<Vec<_>>() {
+            session.apply_changeset(change, None).unwrap();
+        }
+    }
+    let timeline = call(addr, TOKEN, "get_timeline", json!({})).await.unwrap();
+    let clips: Vec<&Value> = timeline["tracks"].as_array().unwrap().iter().flat_map(|t| t["clips"].as_array().unwrap()).collect();
+    let read = call(addr, TOKEN, "read_script", json!({ "script": id.0 })).await.unwrap();
+    let mut without = Vec::new();
+    let mut wanted = 0;
+    for cue in read["cues"].as_array().unwrap() {
+        let cards = cue["cards"].as_array().unwrap();
+        eprintln!("cue {} [{}] {}: cards {cards:?}", cue["number"], cue["type"], cue["text"]);
+        if cue["type"] == "text" || cue["type"] == "card" {
+            wanted += 1;
+            if cards.is_empty() {
+                without.push(cue["number"].clone());
+            }
+        }
+        for card in cards {
+            let clip = clips.iter().find(|c| c["id"] == *card).expect("the card is on the timeline");
+            let drawn = !clip["scene"].is_null();
+            let shows = if drawn { call(addr, TOKEN, "get_scene", json!({ "clip": card })).await.unwrap()["scene"].clone() } else { clip["card"].clone() };
+            eprintln!("    {} to {}: {shows}", clip["start"], clip["end"]);
+            if let Ok(out) = std::env::var("MONTAGUE_E2E_OUT") {
+                let (start, end) = (clip["start"].as_f64().unwrap(), clip["end"].as_f64().unwrap());
+                let parts: &[f64] = if drawn { &[0.2, 0.4, 0.6, 0.85] } else { &[0.8] };
+                let args = json!({ "times": parts.iter().map(|p| start + (end - start) * p).collect::<Vec<_>>(), "width": 960 });
+                let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "get_frames", "arguments": args}});
+                let reply: Value = serde_json::from_str(post(addr, Some(TOKEN), &[], body).await.1.trim()).unwrap();
+                for i in 0..parts.len() {
+                    let picture = reply["result"]["content"][i * 2 + 1]["data"].as_str().unwrap_or_else(|| panic!("no frame: {reply}"));
+                    std::fs::write(Path::new(&out).join(format!("cue-{}-{i}.b64", cue["number"])), picture).unwrap();
+                }
+            }
+        }
+    }
+    server.stop();
+    transcripts.stop();
+    assert!(wanted > 0, "the agent found text and card cues");
+    assert!(without.is_empty(), "of {wanted} text and card cues, these have no card: {without:?}");
 }

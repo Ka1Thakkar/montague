@@ -15,10 +15,11 @@ use std::time::SystemTime;
 use super::decode::{self, Error};
 use super::frames::{FrameSource, Prepared, ready_bytes};
 use super::cards::{self, Laid, Pose};
+use super::scenes::{self, LaidScene, ScenePose};
 use super::titles::{self, Drawn};
 use super::lut::Cube;
 use super::{Effect, Layer, Look, Picture, Trying, VideoFrame};
-use crate::project::{Card, CardLook, Clip, ClipId, Direction, MediaId, OnScreen, Passage, Placement, Project, Rate, Speed, Time, Title, TrackKind, TransitionKind};
+use crate::project::{Card, CardLook, Clip, ClipId, Direction, MediaId, OnScreen, Passage, Placement, Project, Rate, Scene, Speed, Time, Title, TrackKind, TransitionKind};
 
 /// Media files kept open at once, unless more are on screen together. Each
 /// holds a decoder and a frame cache.
@@ -72,7 +73,7 @@ struct Shot {
     clip: Clip,
     placement: Placement,
     effect: Effect,
-    /// For a card, where it is in coming on and going off.
+    /// For a card or a scene, where it is in coming on and going off.
     on: Option<OnScreen>,
 }
 
@@ -119,6 +120,14 @@ struct KeptCard {
     last: Option<(Pose, f64, Arc<VideoFrame>)>,
 }
 
+/// A scene made ready, what for, and as it was last drawn.
+struct KeptScene {
+    scene: Scene,
+    look: CardLook,
+    laid: Arc<LaidScene>,
+    last: Option<(ScenePose, f64, Arc<VideoFrame>)>,
+}
+
 /// A LUT, and when its file was last written.
 struct ReadLut {
     lut: Arc<Cube>,
@@ -134,6 +143,7 @@ pub struct TimelineVideo {
     stills: HashMap<MediaId, (PathBuf, Arc<VideoFrame>)>,
     titles: HashMap<ClipId, Kept>,
     cards: HashMap<ClipId, KeptCard>,
+    scenes: HashMap<ClipId, KeptScene>,
     /// When the parts of the cards that have beats come on (see
     /// [`Project::beat_times`]).
     beats: HashMap<ClipId, Vec<Option<f64>>>,
@@ -168,6 +178,8 @@ struct Cut {
     look: CardLook,
     /// When the parts of a card come on.
     beats: Vec<Option<f64>>,
+    /// The files of a scene's pictures.
+    pictures: Vec<(MediaId, PathBuf)>,
 }
 
 enum Ready {
@@ -176,6 +188,7 @@ enum Ready {
     Title(Arc<Drawn>),
     /// Laid out, and its photo if it has one that isn't kept yet.
     Card(Arc<Laid>, Option<Arc<VideoFrame>>),
+    Scene(Arc<LaidScene>),
 }
 
 /// A thread that opens and positions upcoming clips. Only the latest request
@@ -210,6 +223,9 @@ impl Preparer {
                         } else if let Some(card) = &cut.clip.card {
                             let photo = (!cut.path.as_os_str().is_empty()).then(|| decode::still(&cut.path).ok().map(Arc::new)).flatten();
                             Some(Ready::Card(Arc::new(cards::lay_out_timed(card, &cut.look, &cut.beats, cut.frame)), photo))
+                        } else if let Some(scene) = &cut.clip.scene {
+                            let pictures: Option<HashMap<_, _>> = cut.pictures.iter().map(|(id, path)| Some((*id, Arc::new(decode::still(path).ok()?)))).collect();
+                            pictures.map(|pictures| Ready::Scene(Arc::new(scenes::lay_out(scene, &cut.look, &pictures, cut.frame))))
                         } else if cut.still {
                             decode::still(&cut.path).ok().map(|f| Ready::Still(Arc::new(f)))
                         } else {
@@ -254,7 +270,7 @@ impl TimelineVideo {
         let rate = project.settings.rate;
         let aspect = f64::from(project.settings.width) / f64::from(project.settings.height);
         let (mut sources, mut stills, mut drawn, mut shapes) = (Vec::new(), HashMap::new(), HashMap::new(), HashMap::new());
-        let (mut preparer, mut luts, mut laid) = (None, HashMap::new(), HashMap::new());
+        let (mut preparer, mut luts, mut laid, mut scenes) = (None, HashMap::new(), HashMap::new(), HashMap::new());
         if let Some(previous) = previous {
             preparer = Some(previous.preparer);
             luts = previous.luts;
@@ -272,6 +288,11 @@ impl TimelineVideo {
                 drawn = previous.titles;
                 drawn.retain(|id, _| project.clip(*id).is_some());
                 laid = previous.cards;
+                // A scene's pictures are part of it, and may be from another
+                // file now.
+                let same = |id: MediaId| project.media.get(&id).map(|m| &m.path) == previous.project.media.get(&id).map(|m| &m.path);
+                scenes = previous.scenes;
+                scenes.retain(|_, kept: &mut KeptScene| kept.scene.pictures().all(same));
             }
             // A proxy has the shape of the file it stands for.
             shapes = previous.shapes;
@@ -288,6 +309,7 @@ impl TimelineVideo {
             stills,
             titles: drawn,
             cards: laid,
+            scenes,
             beats,
             shapes,
             paths,
@@ -390,7 +412,7 @@ impl TimelineVideo {
             return Shape { aspect: self.aspect, solid: title.solid() };
         }
         // See-through as it comes and goes, so what is below is kept going.
-        if clip.card.is_some() {
+        if clip.card.is_some() || clip.scene.is_some() {
             return Shape { aspect: self.aspect, solid: false };
         }
         let imported = || self.project.media.get(&clip.media).and_then(|m| m.aspect).map(|aspect| Shape { aspect, solid: true });
@@ -533,7 +555,7 @@ impl TimelineVideo {
             let at = (edge.0 + frame.0 - 1).div_euclid(frame.0);
             let t = Time::from_frames(at, self.rate);
             let mut coming = self.seen_at(t);
-            coming.retain(|c| !self.playing.iter().any(|p| p.clip == c.id) && !self.stills.contains_key(&c.media) && self.kept_title(c).is_none() && self.kept_card(c).is_none());
+            coming.retain(|c| !self.playing.iter().any(|p| p.clip == c.id) && !self.stills.contains_key(&c.media) && self.kept_title(c).is_none() && self.kept_card(c).is_none() && self.kept_scene(c).is_none());
             if coming.is_empty() {
                 continue;
             }
@@ -543,7 +565,8 @@ impl TimelineVideo {
                     let kept = clip.photo().is_some_and(|p| self.stills.contains_key(&p));
                     let path = if kept { PathBuf::new() } else { self.path_of(&clip).ok()? };
                     let source_time = self.source_time(&clip, t);
-                    Some(Cut { index: at, still: self.project.is_still(&clip), beats: self.beats_of(clip.id).to_vec(), clip, path, source_time, frame: frame_size(&self.project), look: self.project.look.clone() })
+                    let pictures = clip.scene.iter().flat_map(|s| s.pictures()).map(|p| Some((p, self.file(p).ok()?))).collect::<Option<_>>()?;
+                    Some(Cut { pictures, index: at, still: self.project.is_still(&clip), beats: self.beats_of(clip.id).to_vec(), clip, path, source_time, frame: frame_size(&self.project), look: self.project.look.clone() })
                 })
                 .collect();
         }
@@ -589,6 +612,9 @@ impl TimelineVideo {
                 let place = laid.place();
                 placement = Placement { x: placement.x + place.x, y: placement.y + place.y, ..placement };
                 got
+            } else if let (Some(scene), Some(on)) = (&clip.scene, shot.on) {
+                own_size = Some((1.0, 1.0));
+                self.scene_frame(clip, scene, on, index, &clips)?
             } else if self.project.is_still(clip) {
                 self.still_frame(clip, index, &clips)?
             } else {
@@ -724,6 +750,42 @@ impl TimelineVideo {
         kept.last = Some((pose, density, frame.clone()));
         let playing = Playing { clip: clip.id, frame, ahead: None, ended: true };
         Ok((Got { playing, exact: true, decoded: u32::from(!cached), cached, prepared }, kept.laid.clone()))
+    }
+
+    /// `clip`'s scene as last made ready, if it is still the same.
+    fn kept_scene(&self, clip: &Clip) -> Option<&KeptScene> {
+        self.scenes.get(&clip.id).filter(|k| clip.scene.as_deref() == Some(&k.scene) && k.look == self.project.look)
+    }
+
+    /// `clip`'s scene as it is `on` screen, drawn anew only while something
+    /// in it changes.
+    fn scene_frame(&mut self, clip: &Clip, scene: &Scene, on: OnScreen, index: i64, on_screen: &[Clip]) -> Result<Got, Error> {
+        let mut prepared = false;
+        if self.kept_scene(clip).is_none() {
+            let laid = match self.take_prepared(clip, index) {
+                Some((_, Ready::Scene(laid))) => {
+                    prepared = true;
+                    laid
+                }
+                _ => {
+                    let mut pictures = HashMap::new();
+                    for id in scene.pictures() {
+                        pictures.insert(id, self.still(id, None, on_screen)?);
+                    }
+                    Arc::new(scenes::lay_out(scene, &self.project.look, &pictures, frame_size(&self.project)))
+                }
+            };
+            self.scenes.retain(|id, _| on_screen.iter().any(|c| c.id == *id));
+            self.scenes.insert(clip.id, KeptScene { scene: scene.clone(), look: self.project.look.clone(), laid, last: None });
+        }
+        let kept = self.scenes.get_mut(&clip.id).expect("just made ready");
+        let (pose, density) = (kept.laid.pose(on), titles::density(clip.placement.scale));
+        let last = kept.last.take().filter(|(p, d, _)| *p == pose && *d == density);
+        let cached = last.is_some();
+        let frame = last.map_or_else(|| kept.laid.draw(&pose, density), |(.., frame)| frame);
+        kept.last = Some((pose, density, frame.clone()));
+        let playing = Playing { clip: clip.id, frame, ahead: None, ended: true };
+        Ok(Got { playing, exact: true, decoded: u32::from(!cached), cached, prepared })
     }
 
     /// The still picture `media`: as kept, else as it was made `ready`, else

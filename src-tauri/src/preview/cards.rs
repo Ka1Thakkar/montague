@@ -45,7 +45,7 @@ const GROWS: f64 = 0.1;
 
 /// How long one part takes to come on, and the whole card to go off,
 /// seconds.
-fn lengths(motion: Motion) -> (f64, f64) {
+pub(super) fn lengths(motion: Motion) -> (f64, f64) {
     match motion {
         Motion::Calm => (0.6, 0.4),
         Motion::Snappy => (0.32, 0.18),
@@ -143,7 +143,7 @@ pub struct Place {
 }
 
 /// Lays out text whose letters belong to the parts `part` says.
-fn lay(look: &CardLook, text: &str, size: f64, weight: f32, alignment: Alignment, width: f64, parts: &[std::ops::Range<usize>]) -> Layout<usize> {
+pub(super) fn lay(look: &CardLook, text: &str, size: f64, weight: f32, alignment: Alignment, width: f64, parts: &[std::ops::Range<usize>]) -> Layout<usize> {
     let mut layout = with_fonts(|f| {
         let mut builder = f.cards.ranged_builder(&mut f.fonts, text, 1.0, false);
         let family: [FontFamilyName; 2] = match (look.font.as_str(), look.style) {

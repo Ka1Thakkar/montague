@@ -38,7 +38,7 @@ use crate::project::grade::GradeChange;
 use crate::project::{beats, subtitles};
 use crate::project::session::{Animation, CropChange, Edit, NewKey, NewTransition, PlacementChange, Session, TITLE_SECS};
 use crate::project::{
-    Align, Card, CardChange, CardLookChange, CardStyle, ClipId, CueClass, CueEntry, CueKey, CueKind, CueRef, Direction, Ease, MediaId, Motion, Passage, Placement, Project, Prop, Template, TitleChange, TitleStyle, TrackId, TrackKind, TransitionKind,
+    Align, Paint, Scene, SceneChange, SceneLayer, Card, CardChange, CardLookChange, CardStyle, ClipId, CueClass, CueEntry, CueKey, CueKind, CueRef, Direction, Ease, MediaId, Motion, Passage, Placement, Project, Prop, Template, TitleChange, TitleStyle, TrackId, TrackKind, TransitionKind,
 };
 
 /// What a call to [`Desk::with_session`] changed, so the app can tell the UI.
@@ -762,7 +762,7 @@ impl TemplateParam {
         match self {
             Self::Text => ("Large words over the whole frame, hiding the picture: a line to land, a title, an end card.", "A few words. The second half is in the accent colour: what follows the first line break, or else half of the words.", None, Some("words")),
             Self::Name => ("Who is talking, low on the left over the picture.", "The name.", Some("What they do."), None),
-            Self::Link => ("Where to go, low in the middle over the picture.", "The address, without https://.", Some("A smaller line above it, such as Try it free."), None),
+            Self::Link => ("Where to go, low in the middle over the picture.", "The address, without https://; or without one to give, where to find it, such as Link in the description.", Some("A smaller line above it, such as Try it free."), None),
             Self::Callout => ("A ring round something in the picture, and what it is. The ring is in the middle of the frame: look with get_frames, then set_picture moves it to the thing and sizes it.", "What it is, in a few words.", None, None),
             Self::Quote => ("What someone said, on a panel, lighting up word by word.", "The words, without quotation marks.", Some("Who said it, without a dash."), Some("words")),
             Self::List => ("Points on a panel at the side, numbered, one coming on after the other.", "The points, one on each line, without numbers.", Some("A heading."), Some("points")),
@@ -779,6 +779,16 @@ pub enum MotionParam {
     Snappy,
     /// There all at once.
     None,
+}
+
+impl MotionParam {
+    fn motion(self) -> Motion {
+        match self {
+            Self::Calm => Motion::Calm,
+            Self::Snappy => Motion::Snappy,
+            Self::None => Motion::None,
+        }
+    }
 }
 
 /// What brings on the words of a text or a quote, and the points of a list.
@@ -802,7 +812,8 @@ pub struct AddCard {
     detail: Option<String>,
     /// The number of the script's cue it is for, from read_script. The card
     /// then starts where the cue falls in the cut, and the cue sheet shows
-    /// the cue as made.
+    /// the cue as made. Give it for every card a cue asks for, with `at` too
+    /// when that is where the card should start instead.
     cue: Option<usize>,
     /// The script's id, for a cue. Default the first script.
     script: Option<u64>,
@@ -839,6 +850,57 @@ pub struct SetCard {
     /// As for add_card, for one card.
     beats: Option<Vec<f64>>,
     label: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct AddScene {
+    /// What it is, in a few words, for the timeline.
+    name: String,
+    /// What is drawn, the first at the back.
+    layers: Vec<SceneLayer>,
+    /// Covers the whole frame behind it, hiding the picture. Leave out to
+    /// draw over the picture.
+    backdrop: Option<Paint>,
+    /// How many seconds it shows for.
+    length: f64,
+    /// The number of the script's cue it is for, from read_script. The scene
+    /// then starts where the cue falls in the cut. Give it for every scene a
+    /// cue asks for, with `at` too when that is where it should start instead.
+    cue: Option<usize>,
+    /// The script's id, for a cue. Default the first script.
+    script: Option<u64>,
+    /// Timeline seconds where it starts. Needed without a cue, or for one
+    /// that isn't in the cut.
+    at: Option<f64>,
+    /// How it fades in and out as a whole; calm when not given.
+    motion: Option<MotionParam>,
+    label: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SetScene {
+    /// The scene's clip id.
+    clip: u64,
+    name: Option<String>,
+    /// Layers to draw anew, whole, each in place of the one with its name, or
+    /// on top of the rest when there is none.
+    #[serde(default)]
+    put: Vec<SceneLayer>,
+    /// Names of layers to take out. A group goes with all that is in it.
+    #[serde(default)]
+    remove: Vec<String>,
+    backdrop: Option<Paint>,
+    /// Takes the backdrop off, so the picture shows behind it.
+    #[serde(default)]
+    no_backdrop: bool,
+    motion: Option<MotionParam>,
+    label: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct GetScene {
+    /// The scene's clip id.
+    clip: u64,
 }
 
 #[derive(Clone, Copy, Deserialize, JsonSchema)]
@@ -1013,12 +1075,7 @@ fn card_change(text: Option<String>, detail: Option<String>, motion: Option<Moti
     if [&text, &detail].into_iter().flatten().any(|s| s.chars().count() > Card::LONGEST) {
         return Err(format!("a card's texts have at most {} characters each", Card::LONGEST));
     }
-    let motion = motion.map(|m| match m {
-        MotionParam::Calm => Motion::Calm,
-        MotionParam::Snappy => Motion::Snappy,
-        MotionParam::None => Motion::None,
-    });
-    Ok(CardChange { text, detail, motion, picture: picture.map(MediaId), beats: None })
+    Ok(CardChange { text, detail, motion: motion.map(MotionParam::motion), picture: picture.map(MediaId), beats: None })
 }
 
 /// Cue `number` of `script` (default the first), and where on the timeline it
@@ -1035,6 +1092,36 @@ fn cue_place(project: &Project, script: Option<u64>, number: usize) -> Result<(C
     let mut at: Vec<_> = marks.flat_map(|m| project.marker_times(m)).collect();
     at.sort();
     Ok((cue_key(doc.id, &parsed, i), at.into_iter().map(secs).collect()))
+}
+
+/// Where something for a cue goes, or for no cue: `at` when given, or else
+/// where the cue falls last: a cut is assembled after what was there, such as
+/// the whole recording. Also the cue, and where else it falls.
+fn place_for(project: &Project, script: Option<u64>, cue: Option<usize>, at: Option<f64>) -> Result<(Option<CueKey>, f64, Vec<f64>), String> {
+    let (key, at, elsewhere) = match cue {
+        Some(number) => {
+            let (key, mut places) = cue_place(project, script, number)?;
+            if let Some(made) = project.made_for(&key).next() {
+                let (what, tool) = if made.scene.is_some() { ("scene", "set_scene") } else { ("card", "set_card") };
+                return Err(format!("cue {number} already has a {what}, clip {}; change it with {tool}", made.id.0));
+            }
+            let at = at.or(places.last().copied()).ok_or_else(|| format!("cue {number} isn't in the cut; give `at`, the timeline seconds to start at"))?;
+            places.retain(|t| *t != at);
+            (Some(key), at, places)
+        }
+        None => (None, at.ok_or("say where it goes: a cue, or `at` in timeline seconds")?, Vec::new()),
+    };
+    if !at.is_finite() || at < 0.0 {
+        return Err("times are timeline seconds, from 0".into());
+    }
+    Ok((key, at, elsewhere))
+}
+
+/// What to say of something added for no cue while there is a script: the cue
+/// sheet still has its cue as not made, if it was for one.
+fn for_no_cue(project: &Project, cue: Option<usize>) -> Option<&'static str> {
+    (cue.is_none() && !project.scripts.is_empty())
+        .then_some("made for no cue. If a cue of the script asks for it, delete this clip and add it again with both `cue` and `at`, or the cue counts as not made")
 }
 
 fn caller(context: &rmcp::service::RequestContext<rmcp::RoleServer>) -> Caller {
@@ -1180,6 +1267,15 @@ fn cue_number(project: &Project, key: &CueKey) -> Option<usize> {
     (0..parsed.cues.len()).find(|&i| cue_key(key.script, &parsed, i) == *key).map(|i| parsed.cues[i].number)
 }
 
+/// What may be wrong with `scene`: layers that go on changing after it is
+/// over, and text over the frame's edges once everything has come on.
+fn scene_notes(project: &Project, scene: &Scene, length: f64) -> serde_json::Value {
+    let late = |l: &&SceneLayer| l.keys.values().flatten().any(|k| k.at > length);
+    let late: Vec<&str> = scene.layers.iter().filter(late).map(|l| l.name.as_str()).collect();
+    let laid = crate::preview::scenes::lay_out(scene, &project.look, &Default::default(), (project.settings.width, project.settings.height));
+    json!({ "changesAfterItEnds": late, "textOverTheEdge": laid.cut_off(length) })
+}
+
 /// A card as an agent reads it: with when its parts come on, on the timeline.
 fn describe_card(project: &Project, track: &crate::project::Track, clip: &crate::project::Clip, card: &Card) -> serde_json::Value {
     let mut value = json!(Card { beats: Vec::new(), ..card.clone() });
@@ -1187,6 +1283,14 @@ fn describe_card(project: &Project, track: &crate::project::Track, clip: &crate:
         let start = track.card_run(clip).map_or(clip.start, |run| track.clips[*run.start()].start).as_secs_f64();
         let beats: Vec<_> = project.beat_times(track, clip).into_iter().map(|b| b.map(|b| ((start + b) * 1e3).round() / 1e3)).collect();
         value["beats"] = json!(beats);
+    }
+    value
+}
+
+/// `value` without what is null: with a lot of clips, that is much of it.
+fn given(mut value: serde_json::Value) -> serde_json::Value {
+    if let Some(fields) = value.as_object_mut() {
+        fields.retain(|_, v| !v.is_null());
     }
     value
 }
@@ -1232,11 +1336,13 @@ fn describe(project: &Project) -> serde_json::Value {
             "locked": t.locked,
             // Many, and all alike: get_subtitles lists them.
             "subtitles": t.subtitles.as_ref().map(|s| json!({ "lines": t.clips.len(), "look": s.title, "picture": s.placement })),
-            "clips": t.clips.iter().enumerate().filter(|_| t.subtitles.is_none()).map(|(i, c)| json!({
+            "clips": t.clips.iter().enumerate().filter(|_| t.subtitles.is_none()).map(|(i, c)| given(json!({
                 "id": c.id.0,
                 "media": (!c.is_drawn()).then_some(c.media.0),
                 "title": c.title,
                 "card": c.card.as_ref().map(|card| describe_card(project, t, c, card)),
+                // All of it is a lot: get_scene has it.
+                "scene": c.scene.as_ref().map(|s| json!({ "name": s.name, "layers": s.layers.iter().map(|l| &l.name).collect::<Vec<_>>() })),
                 "cue": c.cue.as_ref().and_then(|key| cue_number(project, key)).map(|number| json!({ "script": c.cue.as_ref().map(|k| k.script.0), "number": number })),
                 "start": secs(c.start),
                 "end": secs(c.end()),
@@ -1255,7 +1361,7 @@ fn describe(project: &Project) -> serde_json::Value {
                 })).collect::<Vec<_>>()),
                 "transitionIn": t.entering(i).as_ref().map(transition),
                 "transitionOut": t.leaving(i).as_ref().map(transition),
-            })).collect::<Vec<_>>(),
+            }))).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
     })
 }
@@ -1346,6 +1452,12 @@ impl Tools {
             json!(format!("at its own pace: what is said isn't transcribed. {}", pending.join("; ")))
         };
         Ok((said, note))
+    }
+
+    /// The clip that is there now and wasn't in `before`, for one just added.
+    fn added(&self, context: &rmcp::service::RequestContext<rmcp::RoleServer>, before: &Project) -> Option<u64> {
+        let now = self.staged(context)?;
+        now.tracks.iter().flat_map(|t| &t.clips).find(|c| before.clip(c.id).is_none()).map(|c| c.id.0)
     }
 
     fn propose_edit(&self, context: &rmcp::service::RequestContext<rmcp::RoleServer>, label: Option<String>, default: &str, edit: Edit) -> Result<CallToolResult, ErrorData> {
@@ -2087,29 +2199,14 @@ impl Tools {
         ok(json!({ "templates": templates, "longest": Card::LONGEST }))
     }
 
-    #[tool(description = "Propose adding a card: words, a name, a link, a callout, a quote, a list or a photo from a template (see list_templates), which comes on and goes off by itself, on a track above what is there. For a script's cue, give its number: the card starts where the cue falls, and each point of a list or word of a text comes on as it is said. The result says which were heard, and `cueAlsoAt` where else the cue falls when its footage is in the timeline more than once; give `beats` for the others if it matters. Cards all share the project's look (set_look). get_timeline shows it as a clip with a card and no media. Check it with get_frames a second or two after it starts, and at its last beat.")]
+    #[tool(description = "Propose adding a card: words, a name, a link, a callout, a quote, a list or a photo from a template (see list_templates), which comes on and goes off by itself, on a track above what is there. For a script's cue, give its number: the card starts where the cue falls, and each point of a list or word of a text comes on as it is said. The result says which were heard, and its clip's id, and `cueAlsoAt` where else the cue falls when its footage is in the timeline more than once: it goes in the last of them, which is the cut when the whole recording is still before it; give `at` for another. Cards all share the project's look (set_look). get_timeline shows it as a clip with a card and no media. Check it with get_frames a second or two after it starts, and at its last beat.")]
     fn add_card(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<AddCard>) -> Result<CallToolResult, ErrorData> {
         let Some(project) = self.staged(&context) else { return refuse("there is no project open") };
-        let (mut key, mut at, mut elsewhere) = (None, p.at, Vec::new());
-        if let Some(number) = p.cue {
-            match cue_place(&project, p.script, number) {
-                Ok((k, mut places)) => {
-                    if let Some(made) = project.made_for(&k).next() {
-                        return refuse(format!("cue {number} already has a card, clip {}; change it with set_card", made.id.0));
-                    }
-                    at = at.or(places.first().copied());
-                    places.retain(|t| Some(*t) != at);
-                    elsewhere = places;
-                    key = Some(k);
-                }
-                Err(why) => return refuse(why),
-            }
-            if at.is_none() {
-                return refuse(format!("cue {number} isn't in the cut; give `at`, the timeline seconds to start at"));
-            }
-        }
-        let Some(at) = at else { return refuse("say where it goes: a cue, or `at` in timeline seconds") };
-        if [Some(at), p.length].into_iter().flatten().any(|v| !v.is_finite() || v < 0.0) {
+        let (key, at, elsewhere) = match place_for(&project, p.script, p.cue, p.at) {
+            Ok(place) => place,
+            Err(why) => return refuse(why),
+        };
+        if p.length.is_some_and(|v| !v.is_finite() || v < 0.0) {
             return refuse("times are timeline seconds, from 0");
         }
         // Never the template's stand-in words.
@@ -2129,7 +2226,8 @@ impl Tools {
         let default = p.cue.map_or_else(|| "Add a card".into(), |n| format!("Card for cue {n}"));
         let edit = Edit::AddCard { at, length: Some(length), template, card: change, cue: key };
         let result = self.propose_edit(&context, p.label, &default, edit)?;
-        Ok(with(result, json!({ "at": at, "length": length, "partsComeOn": timing, "cueAlsoAt": elsewhere })))
+        let clip = self.added(&context, &project);
+        Ok(with(result, json!({ "clip": clip, "at": at, "length": length, "partsComeOn": timing, "cueAlsoAt": elsewhere, "forNoCue": for_no_cue(&project, p.cue) })))
     }
 
     #[tool(description = "Propose changing what cards say, how they move, or when their parts come on. What isn't given stays as it is. trim_clip changes how long one shows, and set_picture moves, sizes or fades it.")]
@@ -2162,6 +2260,59 @@ impl Tools {
             Some(timing) => with(result, json!({ "partsComeOn": timing })),
             None => result,
         })
+    }
+
+    #[tool(description = "Propose adding a scene: a drawing you build and animate from layers of text, rectangles, ellipses, paths and still images, for what no card fits, such as a diagram, a timeline or a number counting. Use a card (add_card) where one fits. \
+        The canvas: the frame's shorter side is 1000 units and 0, 0 is the middle, x right and y down, so a 16:9 frame goes from -889 to 889 across and -500 to 500 down, and a 9:16 one the other way round. Keep what matters 60 units or more from the edges, and on a tall frame 240 above the bottom. \
+        Each layer's `keys` change its values over time, in seconds from the scene's start: {\"opacity\": [{\"at\": 0.2, \"value\": 0}, {\"at\": 0.7, \"value\": 1}]} fades it in. `drawn` from 0 to 1 has a line draw itself, and `number` counts what {n} in a text says. For a bar growing from its foot, change height, and y by half as much. A group moves the layers in it together: their places are from its middle. \
+        Use the colours accent, ink and panel, so it matches the project's cards. Bring things on one after the other as they are talked about: get_transcript says when. The whole scene fades in and out by itself. \
+        Then look at it with get_frames at a few times, the last included, and put right what the result says is wrong (`textOverTheEdge`, `changesAfterItEnds`), or what overlaps, runs off the frame or is too small with set_scene.")]
+    fn add_scene(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<AddScene>) -> Result<CallToolResult, ErrorData> {
+        let Some(project) = self.staged(&context) else { return refuse("there is no project open") };
+        let (key, at, elsewhere) = match place_for(&project, p.script, p.cue, p.at) {
+            Ok(place) => place,
+            Err(why) => return refuse(why),
+        };
+        if !p.length.is_finite() || p.length <= 0.0 {
+            return refuse("say how many seconds it shows for");
+        }
+        let scene = Scene { name: p.name, backdrop: p.backdrop, motion: p.motion.map(MotionParam::motion).unwrap_or_default(), layers: p.layers };
+        if let Err(why) = scene.check() {
+            return refuse(why);
+        }
+        let default = p.cue.map_or_else(|| "Add a scene".into(), |n| format!("Scene for cue {n}"));
+        let notes = scene_notes(&project, &scene, p.length);
+        let edit = Edit::AddScene { at, length: p.length, scene: Box::new(scene), cue: key };
+        let result = self.propose_edit(&context, p.label, &default, edit)?;
+        let clip = self.added(&context, &project);
+        Ok(with(with(result, json!({ "clip": clip, "at": at, "length": p.length, "cueAlsoAt": elsewhere, "forNoCue": for_no_cue(&project, p.cue) })), notes))
+    }
+
+    #[tool(description = "Propose changing a scene: layers to draw anew or add, layers to take out, its backdrop, or how it fades. Give a changed layer whole, as get_scene has it. trim_clip changes how long it shows.")]
+    fn set_scene(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<SetScene>) -> Result<CallToolResult, ErrorData> {
+        let Some(project) = self.staged(&context) else { return refuse("there is no project open") };
+        let clip = ClipId(p.clip);
+        let Some((now, length)) = project.clip(clip).and_then(|(_, c)| Some((c.scene.as_ref()?, c.duration.as_secs_f64()))) else {
+            return refuse(format!("clip {} isn't a scene", p.clip));
+        };
+        let backdrop = if p.no_backdrop { Some(None) } else { p.backdrop.map(Some) };
+        let change = SceneChange { name: p.name, motion: p.motion.map(MotionParam::motion), backdrop, remove: p.remove, put: p.put, layers: Vec::new() };
+        let notes = match change.of(now) {
+            Ok(scene) if scene == **now => return refuse("that is how the scene is already"),
+            Ok(scene) => scene_notes(&project, &scene, length),
+            Err(why) => return refuse(why),
+        };
+        let result = self.propose_edit(&context, p.label, "Change a scene", Edit::SetScene { clip, change: Box::new(change) })?;
+        Ok(with(result, notes))
+    }
+
+    #[tool(description = "A scene in full, as it would be with your proposed changes applied: its layers with all their values, as add_scene takes them. Reading only.")]
+    fn get_scene(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<GetScene>) -> Result<CallToolResult, ErrorData> {
+        let Some(project) = self.staged(&context) else { return refuse("there is no project open") };
+        match project.clip(ClipId(p.clip)).and_then(|(_, c)| Some((c, c.scene.as_ref()?))) {
+            Some((c, scene)) => ok(json!({ "start": secs(c.start), "end": secs(c.end()), "scene": scene })),
+            None => refuse(format!("clip {} isn't a scene", p.clip)),
+        }
     }
 
     #[tool(description = "Propose changing how cards look: their style, font, colours and corners. It is the project's look, shared by all its cards, so that they belong together; give clips only when one should stand apart. get_timeline shows it as cardLook in the settings.")]
@@ -2323,6 +2474,7 @@ impl ServerHandler for Tools {
                  Lay pictures over others with place_on_top, and place, size and crop them with set_picture. \
                  Fix or match shots' colours with set_colour. \
                  Make a card for each of a script's text and card cues with add_card, giving the cue's number: list_templates says what cards there are, and set_look how they all look. \
+                 Draw an illustration cue with add_scene, when it can be made of text, shapes and the project's still images; what needs a map, a photo or a recording is the user's to supply. \
                  Put other words on screen with add_title. \
                  Subtitle what is said with make_subtitles once the cut is settled, and correct misheard words with fix_subtitles. \
                  Soften a change of subject with set_transition. \
