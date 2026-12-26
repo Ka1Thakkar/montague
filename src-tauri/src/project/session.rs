@@ -11,11 +11,11 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use super::changeset::{Changeset, Intent, Proposal, intent_ops};
+use super::changeset::{self, Changeset, Intent, Proposal, intent_ops};
 use super::edit;
 use super::grade::{Grade, GradeChange};
 use super::keys::{Ease, Key, Prop};
-use super::model::{Clip, ClipId, Crop, EditError, History, Level, Media, MediaId, Placement, Op, Project, ScriptDoc, ScriptId, Settings, Track, TrackId, TrackKind, Transaction};
+use super::model::{Clip, ClipId, Crop, CueKey, EditError, History, Level, Media, MediaId, Placement, Op, Project, ScriptDoc, ScriptId, Settings, Track, TrackId, TrackKind, Transaction};
 use super::store::{self, StoreError};
 use super::speed::Speed;
 use super::subtitles::{self, NewLine, Spoken, Stretch, Subtitles};
@@ -32,7 +32,7 @@ const TITLE_LABEL: &str = "Change Title";
 const CARD_LABEL: &str = "Change Card";
 
 /// How long a new title or card shows for, seconds.
-const TITLE_SECS: f64 = 4.0;
+pub const TITLE_SECS: f64 = 4.0;
 
 /// How long a new transition takes, seconds.
 const TRANSITION_SECS: f64 = 0.5;
@@ -196,6 +196,9 @@ pub enum Edit {
         template: Template,
         #[serde(default)]
         card: CardChange,
+        /// The script's cue it is for.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cue: Option<CueKey>,
     },
     /// Changes what cards say or how they move.
     SetCard { clips: Vec<ClipId>, change: CardChange },
@@ -1097,7 +1100,7 @@ pub(super) fn edit_ops(project: &Project, edit: &Edit) -> Result<(&'static str, 
         Edit::RemoveMedia { media } => ("Remove Media", remove_media(project, media)?),
         Edit::AddTitle { at, length, style, title, change } => ("Add Title", add_title(project, *at, *length, *style, title, change)?),
         Edit::SetTitle { clips, change } => (TITLE_LABEL, set_title(project, clips, change)?),
-        Edit::AddCard { at, length, template, card } => ("Add Card", add_card(project, *at, *length, *template, card)?),
+        Edit::AddCard { at, length, template, card, cue } => ("Add Card", add_card(project, *at, *length, *template, card, cue.as_ref())?),
         Edit::SetCard { clips, change } => (CARD_LABEL, set_card(project, clips, change)?),
         Edit::SetLook { clips, change, shared } => ("Change Look", set_look(project, clips, change, *shared)?),
         Edit::SetTransition { clips, edge, transition } => {
@@ -1378,6 +1381,7 @@ fn overlay(project: &Project, media: MediaId, at: f64, from: Option<f64>, length
         speed: Default::default(),
         keys: Default::default(),
         spoken: None,
+        cue: None,
     };
     lay_on_top(project, clip)
 }
@@ -1467,9 +1471,15 @@ fn add_title(project: &Project, at: f64, length: Option<f64>, style: TitleStyle,
     lay_on_top(project, Clip { placement: placement.clamped(), title: Some(title.clamped()), ..blank })
 }
 
-fn add_card(project: &Project, at: f64, length: Option<f64>, template: Template, change: &CardChange) -> Result<Vec<Op>, SessionError> {
+fn add_card(project: &Project, at: f64, length: Option<f64>, template: Template, change: &CardChange, cue: Option<&CueKey>) -> Result<Vec<Op>, SessionError> {
+    if let Some(key) = cue {
+        let script = project.script(key.script).ok_or(EditError::UnknownScript(key.script))?;
+        if !changeset::has_cue(&crate::script::parse(&script.source), key) {
+            return Err(EditError::UnknownCue(key.text.clone()).into());
+        }
+    }
     let blank = drawn_clip(project, at, length)?;
-    lay_on_top(project, Clip { card: Some(change.of(Card::new(template)).clamped()), ..blank })
+    lay_on_top(project, Clip { card: Some(change.of(Card::new(template)).clamped()), cue: cue.cloned(), ..blank })
 }
 
 /// A clip with no media behind it, for a title or a card to go in.
@@ -1496,6 +1506,7 @@ fn drawn_clip(project: &Project, at: f64, length: Option<f64>) -> Result<Clip, S
         speed: Default::default(),
         keys: Default::default(),
         spoken: None,
+        cue: None,
     })
 }
 
@@ -1831,6 +1842,7 @@ fn set_subtitles(project: &Project, add: &[NewLine], remove: &[ClipId], ends: &[
             speed: Default::default(),
             keys: Default::default(),
             spoken: line.spoken.clone(),
+            cue: None,
         };
         draft.apply([Op::AddClip { track, clip }])?;
     }

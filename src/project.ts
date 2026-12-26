@@ -42,6 +42,8 @@ export type Clip = {
   keys?: Keys;
   /// The speech a subtitle puts in words.
   spoken?: Spoken;
+  /// The script's cue it was made for.
+  cue?: CueKey;
 };
 /// See subtitles.rs: parts of media in their own time, in flicks.
 export type Stretch = { media: number; from: number; to: number };
@@ -75,7 +77,10 @@ export type Template = "text" | "name" | "link" | "callout" | "quote" | "list" |
 export type Motion = "calm" | "snappy" | "none";
 /// `picture` is a photo card's still image, by its media id. In a change, 0
 /// takes it off.
-export type Card = { template: Template; text: string; detail: string; motion: Motion; picture?: number; look?: CardLook };
+export type Card = { template: Template; text: string; detail: string; motion: Motion; picture?: number; look?: CardLook; beats?: (Beat | null)[] };
+/// A moment in a file, in flicks, that a word or a point comes on at (see
+/// beats.rs). None at all has them follow each other at the card's own pace.
+export type Beat = { media: number; at: number };
 export type CardChange = Partial<Omit<Card, "template" | "look">>;
 /// How cards look: the project's, or one's own (see look.rs). A changed style
 /// starts the rest over.
@@ -132,10 +137,8 @@ export type Pace = { wpm: number; words: number; seconds: number; sentences: num
 export type CueKind = "performance" | "text" | "card" | "illustration" | "screen" | "pacing" | "asset";
 /// What an agent decided a script's cue is, found by the cue's text and
 /// which of the cues with that text it is.
-export type CueEntry = {
-  script: number;
-  text: string;
-  occurrence: number;
+export type CueKey = { script: number; text: string; occurrence: number };
+export type CueEntry = CueKey & {
   kind: CueKind;
   plan: string;
   hold: number | null;

@@ -3,6 +3,7 @@ pub mod adapter;
 pub mod align;
 pub mod clip_art;
 mod agents;
+mod beats;
 pub mod connections;
 mod conversations;
 pub mod export;
@@ -112,6 +113,7 @@ pub fn run() {
             subtitles::subtitles_status,
             subtitles::subtitles_update,
             subtitles::subtitle_split,
+            beats::card_time,
             workspace::project_undo,
             workspace::project_redo,
             workspace::project_export,

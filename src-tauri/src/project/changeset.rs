@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use super::edit;
 use std::collections::HashMap;
 
-use super::model::{Clip, ClipId, CueEntry, CueRef, EditError, Marker, MarkerId, MediaId, Op, Project, TrackKind};
+use super::model::{Clip, ClipId, CueEntry, CueKey, CueRef, EditError, Marker, MarkerId, MediaId, Op, Project, TrackKind};
 use super::session::{Edit, SessionError, edit_ops, respect_locks, snap};
 use super::time::Time;
 
@@ -191,15 +191,18 @@ fn keep_ids(ops: Vec<Op>, made: &[u64]) -> Vec<Op> {
     ops.into_iter().map(|op| op.map_ids(&|id| map.get(&id).copied().unwrap_or(id))).collect()
 }
 
+/// Whether the script `parsed` has the cue `key`.
+pub(super) fn has_cue(parsed: &crate::script::Script, key: &CueKey) -> bool {
+    (0..parsed.cues.len()).any(|i| parsed.cues[i].text == key.text && crate::script::occurrence(&parsed.cues, i) == key.occurrence)
+}
+
 fn set_cues(project: &Project, cues: &[CueEntry]) -> Result<Vec<Op>, SessionError> {
     let mut ops = Vec::new();
     for entry in cues {
         let key = &entry.key;
         let doc = project.script(key.script).ok_or(EditError::UnknownScript(key.script))?;
         let parsed = crate::script::parse(&doc.source);
-        let there = (0..parsed.cues.len())
-            .any(|i| parsed.cues[i].text == key.text && crate::script::occurrence(&parsed.cues, i) == key.occurrence);
-        if !there {
+        if !has_cue(&parsed, key) {
             return Err(EditError::UnknownCue(key.text.clone()).into());
         }
         if project.cue_class(key) != Some(&entry.class) {
@@ -227,7 +230,7 @@ fn fill(project: &Project, marker: MarkerId, media: MediaId, from: f64) -> Resul
     if duration <= Time::ZERO {
         return Err(SessionError::Nothing("the file ends before then"));
     }
-    let clip = Clip { id: ClipId(project.new_id()), media, start: at, source_in, duration, sound: false, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, card: None, enter: None, exit: None, speed: Default::default(), keys: Default::default(), spoken: None };
+    let clip = Clip { id: ClipId(project.new_id()), media, start: at, source_in, duration, sound: false, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, card: None, enter: None, exit: None, speed: Default::default(), keys: Default::default(), spoken: None, cue: None };
     Ok(vec![Op::AddClip { track: video[0].id, clip }])
 }
 
@@ -268,7 +271,7 @@ fn place(project: &Project, media: MediaId, ranges: &[(f64, f64)], marks: &[Mark
                 Op::SetClip { track, clip: Clip { duration: to - c.source_in, ..c } }
             }
             _ => {
-                let clip = Clip { id: ClipId(scratch.new_id()), media, start: at, source_in: from, duration: to - from, sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, card: None, enter: None, exit: None, speed: Default::default(), keys: Default::default(), spoken: None };
+                let clip = Clip { id: ClipId(scratch.new_id()), media, start: at, source_in: from, duration: to - from, sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, card: None, enter: None, exit: None, speed: Default::default(), keys: Default::default(), spoken: None, cue: None };
                 at += to - from;
                 Op::AddClip { track, clip }
             }

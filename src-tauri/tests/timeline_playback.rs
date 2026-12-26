@@ -100,6 +100,7 @@ impl Fixture {
             speed: Default::default(),
             keys: Default::default(),
             spoken: None,
+            cue: None,
         };
         self.project.apply(Op::AddClip { track: self.tracks[track], clip }).unwrap();
         id

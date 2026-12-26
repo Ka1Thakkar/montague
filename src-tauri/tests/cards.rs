@@ -30,7 +30,7 @@ fn card(template: Template, text: &str, detail: &str) -> Card {
 fn with_card(template: Template, length: f64, card: CardChange) -> Session {
     let mut session = Session::default();
     session.edit(&Edit::SetFormat { width: WIDE.0, height: WIDE.1, rate: montague_lib::project::Rate { num: 30, den: 1 } }).unwrap();
-    session.edit(&Edit::AddCard { at: 0.0, length: Some(length), template, card }).unwrap();
+    session.edit(&Edit::AddCard { at: 0.0, length: Some(length), template, card, cue: None }).unwrap();
     session
 }
 
@@ -397,7 +397,7 @@ fn an_export_has_the_frames_the_preview_shows() {
 #[test]
 fn cards_share_the_projects_look_unless_they_have_their_own() {
     let mut session = with_card(Template::Text, 4.0, CardChange::default());
-    session.edit(&Edit::AddCard { at: 5.0, length: Some(4.0), template: Template::Text, card: CardChange::default() }).unwrap();
+    session.edit(&Edit::AddCard { at: 5.0, length: Some(4.0), template: Template::Text, card: CardChange::default(), cue: None }).unwrap();
     let ids = clips(&session).iter().map(|c| c.id).collect::<Vec<_>>();
     // The corner of the frame is only ever what is behind the words.
     let corners = |s: &Session| [2.0, 7.0].map(|t| { let i = composed(s.project(), t); [i.data[2], i.data[1], i.data[0]] });
@@ -516,8 +516,8 @@ fn pictures_of_cards() {
             let mut session = Session::default();
             session.edit(&Edit::SetFormat { width: frame.0, height: frame.1, rate: montague_lib::project::Rate { num: 30, den: 1 } }).unwrap();
             session.edit(&Edit::SetLook { clips: vec![], change: CardLookChange { style: Some(style), ..Default::default() }, shared: false }).unwrap();
-            let change = CardChange { text: Some(card.text.clone()), detail: Some(card.detail.clone()), motion: None, picture: None };
-            session.edit(&Edit::AddCard { at: 0.0, length: None, template: card.template, card: change }).unwrap();
+            let change = CardChange { text: Some(card.text.clone()), detail: Some(card.detail.clone()), motion: None, picture: None, beats: None };
+            session.edit(&Edit::AddCard { at: 0.0, length: None, template: card.template, card: change, cue: None }).unwrap();
             if card.template == Template::Photo {
                 let mut ppm = b"P6 1600 1200 255\n".to_vec();
                 ppm.extend((0..1600 * 1200).flat_map(|i| [(90 + i % 1600 / 16) as u8, (120 + i / 1600 / 12) as u8, if (i / 160 + i / 1600 / 160) % 2 == 0 { 60 } else { 110 }]));

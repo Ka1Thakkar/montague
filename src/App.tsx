@@ -129,7 +129,7 @@ async function offerRecovery() {
 const firstCutPrompt = (script: ScriptDoc) =>
   `Build a first cut from the script “${script.name}” (id ${script.id}).
 
-Read it and say what each cue is. Line it up with the takes, choose the best take of every line, and assemble them in script order. Then tell me which lines have no good take, which shots I still need to supply, and anything else you weren't sure about.`;
+Read it and say what each cue is. Line it up with the takes, choose the best take of every line, and assemble them in script order. Make a card for each text and card cue. Then tell me which lines have no good take, which shots I still need to supply, and anything else you weren't sure about.`;
 
 /// The main window, or with `panel` just that panel, in a window of its own.
 /// What the user is doing is shared between them (see shared.ts); what comes
@@ -1335,6 +1335,7 @@ function App({ panel }: { panel?: Panel }) {
               onGrade={grade}
               onEdit={edit}
               onSeek={seekTo}
+              onTime={(clip) => invoke("card_time", { clip }).catch(fail)}
               asked={asked}
               onProject={() => (main ? setDialog("project") : inMain("project_settings"))}
             />

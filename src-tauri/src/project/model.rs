@@ -10,6 +10,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use super::beats::Beat;
 use super::card::Card;
 use super::look::CardLook;
 use super::keys::Keys;
@@ -22,8 +23,8 @@ use super::transition::Transition;
 
 /// 2 added scripts, 3 titles, whose clips have no media, 4 transitions,
 /// 5 speeds, 6 colour, 7 keyframes, 8 subtitles, 9 cards,
-/// 10 more kinds of them, and 11 how they look.
-pub const FORMAT_VERSION: u32 = 11;
+/// 10 more kinds of them, 11 how they look, and 12 their beats and cues.
+pub const FORMAT_VERSION: u32 = 12;
 
 /// Ids fit in 53 bits so they survive a round trip through JavaScript
 /// numbers in the UI.
@@ -285,6 +286,9 @@ pub struct Clip {
     /// The speech it puts in words, for a subtitle made from a transcript.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spoken: Option<Spoken>,
+    /// The script's cue it was made for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cue: Option<CueKey>,
 }
 
 /// Where and how a clip's picture is drawn in the frame. The default fits
@@ -541,7 +545,7 @@ impl Op {
     /// The op with every id it mentions passed through `f`.
     pub fn map_ids(self, f: &dyn Fn(u64) -> u64) -> Op {
         let media = |id: MediaId| MediaId(f(id.0));
-        let clip = |c: Clip| Clip { id: ClipId(f(c.id.0)), media: media(c.media), spoken: c.spoken.map(|s| s.map_media(&media)), card: c.card.map(|c| Card { picture: c.picture.map(media), ..c }), ..c };
+        let clip = |c: Clip| Clip { id: ClipId(f(c.id.0)), media: media(c.media), spoken: c.spoken.map(|s| s.map_media(&media)), card: c.card.map(|c| Card { picture: c.picture.map(media), beats: c.beats.into_iter().map(|b| b.map(|b| Beat { media: media(b.media), ..b })).collect(), ..c }), cue: c.cue.map(|k| CueKey { script: ScriptId(f(k.script.0)), ..k }), ..c };
         let subtitles = |s: Option<Subtitles>| s.map(|s| s.map_media(&media));
         match self {
             Op::AddMedia { media } => Op::AddMedia { media: Media { id: MediaId(f(media.id.0)), ..media } },
@@ -701,15 +705,25 @@ impl Project {
         self.cues.iter().find(|c| c.key == *key).map(|c| &c.class)
     }
 
+    /// The clips made for the cue `key`, topmost track first.
+    pub fn made_for<'a>(&'a self, key: &'a CueKey) -> impl Iterator<Item = &'a Clip> {
+        self.tracks.iter().flat_map(|t| &t.clips).filter(move |c| c.cue.as_ref() == Some(key))
+    }
+
     /// Where on the timeline `marker` shows: wherever a clip playing its
     /// media's sound shows that moment, or its picture when none plays the
     /// sound. Earliest first.
     pub fn marker_times(&self, marker: &Marker) -> Vec<Time> {
-        let clips = || self.tracks.iter().flat_map(|t| &t.clips).filter(|c| c.media == marker.media);
+        self.moments(marker.media, marker.at)
+    }
+
+    /// Where on the timeline the moment `at` of `media` is, as for a marker.
+    pub(super) fn moments(&self, media: MediaId, at: Time) -> Vec<Time> {
+        let clips = || self.tracks.iter().flat_map(|t| &t.clips).filter(|c| c.media == media);
         let heard = clips().any(|c| c.sound);
         let mut times: Vec<Time> = clips()
             .filter(|c| c.sound || !heard)
-            .filter_map(|c| c.shows_at(marker.at))
+            .filter_map(|c| c.shows_at(at))
             .collect();
         times.sort();
         times.dedup();
@@ -1151,7 +1165,7 @@ mod tests {
     }
 
     fn clip(id: u64, media: MediaId, start: i64, source_in: i64, duration: i64) -> Clip {
-        Clip { id: ClipId(id), media, start: Time(start), source_in: Time(source_in), duration: Time(duration), sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, card: None, enter: None, exit: None, speed: Default::default(), keys: Default::default(), spoken: None }
+        Clip { id: ClipId(id), media, start: Time(start), source_in: Time(source_in), duration: Time(duration), sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, card: None, enter: None, exit: None, speed: Default::default(), keys: Default::default(), spoken: None, cue: None }
     }
 
     #[test]

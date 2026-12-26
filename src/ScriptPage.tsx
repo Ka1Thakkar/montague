@@ -9,7 +9,7 @@ import { ScriptEditor, revealInScript } from "./ScriptEditor";
 import { ScriptRead, revealInRead } from "./ScriptRead";
 import { usePaceFromTakes, useScriptView, useVim, useWpm } from "./prefs";
 import { listen } from "@tauri-apps/api/event";
-import { clock, filled, markerTimes, secs, type Cue, type CueEntry, type Pace, type CueKind, type Parsed, type Project, type ScriptDoc } from "./project";
+import { clock, filled, markerTimes, secs, type Clip, type Cue, type CueEntry, type Pace, type CueKind, type Parsed, type Project, type ScriptDoc } from "./project";
 import { Icon } from "./Icon";
 import { Splitter, type Sized } from "./Splitter";
 
@@ -36,6 +36,7 @@ const STATUS: Record<CueKind, [string, string]> = {
   screen: ["st-need", "Needs footage"],
   asset: ["st-need", "Needs footage"],
 };
+const MADE: [string, string] = ["st-ok", "Made"];
 const UNKNOWN: [string, string] = ["", "Not classified"];
 /// Where a shot you supply stands in the cut.
 const SHOT: Record<"placed" | "waiting" | "none", [string, string]> = {
@@ -218,6 +219,13 @@ export function ScriptPage({
     if (!slots.length) return null;
     return slots.every((m) => filled(project, m)) ? "placed" : "waiting";
   };
+  /// The first clip made for cue `i`, if there is one.
+  const madeFor = (i: number) => {
+    const all = parsed?.cues ?? [];
+    const occurrence = all.slice(0, i).filter((c) => c.text === all[i].text).length;
+    const made = project?.tracks.flatMap((t) => t.clips).filter((c) => c.cue?.script === script?.id && c.cue?.text === all[i].text && c.cue.occurrence === occurrence) ?? [];
+    return made.sort((a, b) => a.start - b.start)[0];
+  };
   const [tab, setTab] = useState<"cues" | "shots">("cues");
   const shots = (parsed?.cues ?? [])
     .map((c, i) => ({ cue: c, ...classOf(i) }))
@@ -265,15 +273,15 @@ export function ScriptPage({
 
   const hasFootage = Object.values(project?.media ?? {}).some((m) => m.hasAudio);
   /// A link to where the cue is on the timeline, once the cut has it.
-  const jump = (cue: Cue) => {
+  const jump = (cue: Cue, made?: Clip) => {
     // The words too: cues are renumbered as the script changes.
     const marker = markersOf(cue.number).find((m) => m.label === cue.text);
-    const at = marker && project ? markerTimes(project, marker)[0] : undefined;
+    const at = made?.start ?? (marker && project ? markerTimes(project, marker)[0] : undefined);
     if (at === undefined) return null;
     return (
       <button
         className="cue-jump mono"
-        title="Show on the timeline"
+        title={made ? "Show its card on the timeline" : "Show on the timeline"}
         onClick={(e) => {
           e.stopPropagation();
           onJump(secs(at));
@@ -467,7 +475,8 @@ export function ScriptPage({
                 ))
               : parsed?.cues.map((c, i) => {
                   const { entry, pending } = classOf(i);
-                  const status = shotOf(c.number) === "placed" ? SHOT.placed : entry ? STATUS[entry.kind] : UNKNOWN;
+                  const made = madeFor(i);
+                  const status = made ? MADE : shotOf(c.number) === "placed" ? SHOT.placed : entry ? STATUS[entry.kind] : UNKNOWN;
                   return (
                     <CueRow
                       key={c.number}
@@ -476,7 +485,7 @@ export function ScriptPage({
                       plan={entry?.plan}
                       where={`${sectionName(c.section)}${c.afterWord !== null ? ` · ${leadIn(c.afterWord)}` : ""}`}
                       onShow={() => show(c.span.from, c.span.to)}
-                      jump={jump(c)}
+                      jump={jump(c, made)}
                     >
                       {entry && `${KIND_NAMES[entry.kind]} · `}
                       <Status of={status} pending={pending} />

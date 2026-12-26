@@ -53,6 +53,8 @@ type Props = {
   onGrade: (clips: number[], change: GradeChange, reset?: boolean) => void;
   onEdit: (edit: Edit) => void;
   onSeek: (time: number) => void;
+  /// Has the parts of a card come on as they are said.
+  onTime: (clip: number) => void;
   /// The transition last pressed on the timeline, to bring into view.
   asked: { clip: number; edge: ClipEdge } | null;
   onProject: () => void;
@@ -60,7 +62,7 @@ type Props = {
 
 /// With several clips selected each part starts from the first it's about,
 /// and changes only what is touched, on all of them.
-export function Inspector({ head, project, selection, away, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, onSeek, asked, onProject }: Props) {
+export function Inspector({ head, project, selection, away, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, onSeek, onTime, asked, onProject }: Props) {
   const all = (project?.tracks ?? []).flatMap((track) => track.clips.filter((c) => selection.has(c.id)).map((clip) => ({ clip, track })));
   const picked = all.filter(({ track }) => !track.locked);
   // Once a control has been used with the pointer, the keys go back to the
@@ -83,7 +85,7 @@ export function Inspector({ head, project, selection, away, tried, onTry, onPlac
         {!project ? null : away ? (
           <p className="insp-empty">This is the timeline as the agent would leave it. Switch it to Current to change your clips.</p>
         ) : picked.length ? (
-          <Clips key={picked.map(({ clip }) => clip.id).join()} {...{ project, picked, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, onSeek, asked }} />
+          <Clips key={picked.map(({ clip }) => clip.id).join()} {...{ project, picked, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, onSeek, onTime, asked }} />
         ) : all.length ? (
           <p className="insp-empty">{all.length > 1 ? "These clips are on locked tracks." : `${all[0].track.name} is locked. Unlock it to change this clip.`}</p>
         ) : (
@@ -122,7 +124,7 @@ function About({ project, onProject }: { project: Project; onProject: () => void
 
 type Picked = { clip: Clip; track: Track }[];
 
-function Clips({ project, picked: kept, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, onSeek, asked }: Pick<Props, "tried" | "onTry" | "onPlace" | "onTryGrade" | "onGrade" | "onEdit" | "onSeek" | "asked"> & { project: Project; picked: Picked }) {
+function Clips({ project, picked: kept, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, onSeek, onTime, asked }: Pick<Props, "tried" | "onTry" | "onPlace" | "onTryGrade" | "onGrade" | "onEdit" | "onSeek" | "onTime" | "asked"> & { project: Project; picked: Picked }) {
   const fps = rateFps(project.settings.rate);
   // Those that change over time show how they are at the playhead.
   const moves = kept.some(({ clip }) => clip.keys);
@@ -172,7 +174,7 @@ function Clips({ project, picked: kept, tried, onTry, onPlace, onTryGrade, onGra
           <TitleLook title={titles[0].title!} count={titles.length} onChange={(change) => onEdit({ kind: "setTitle", clips: ids(titles), change })} />
         </Section>
       )}
-      {cards.length > 0 && <CardWords project={project} cards={cards} note={of(cards, clips)} onChange={(change) => onEdit({ kind: "setCard", clips: ids(cards), change })} />}
+      {cards.length > 0 && <CardWords project={project} cards={cards} note={of(cards, clips)} onChange={(change) => onEdit({ kind: "setCard", clips: ids(cards), change })} onTime={onTime} />}
       {cards.length > 0 && <Look project={project} cards={cards} onEdit={onEdit} />}
       {pictures.length > 0 && <Picture {...{ project, clips: pictures, note: of(pictures, clips), tried, onTry, onPlace }} />}
       {footage.length > 0 && <Colour clips={footage} note={of(footage, clips)} onTry={onTryGrade} onGrade={onGrade} />}
@@ -202,8 +204,11 @@ const CARD_FIELDS: Record<Template, [text: string, rows: number, detail?: string
   photo: ["Caption", 1],
 };
 
+/// What of a card can come on as it is said (see `Card::parts`).
+const PARTS: Partial<Record<Template, string>> = { text: "Words", quote: "Words", list: "Points" };
+
 /// What the selected cards say, and how they move.
-function CardWords({ project, cards, note, onChange }: { project: Project; cards: Clip[]; note: string | null; onChange: (change: CardChange) => void }) {
+function CardWords({ project, cards, note, onChange, onTime }: { project: Project; cards: Clip[]; note: string | null; onChange: (change: CardChange) => void } & Pick<Props, "onTime">) {
   const card = cards[0].card!;
   const [text, rows, detail] = CARD_FIELDS[card.template];
   const photos = Object.values(project.media).filter((m) => m.still);
@@ -228,6 +233,19 @@ function CardWords({ project, cards, note, onChange }: { project: Project; cards
       <Row label="Motion">
         <Choices label="Motion" options={MOTIONS} value={cards.every((c) => c.card!.motion === card.motion) ? card.motion : null} onPick={(motion) => onChange({ motion })} />
       </Row>
+      {cards.length === 1 && PARTS[card.template] && (
+        <Row label={PARTS[card.template]!}>
+          <Choices
+            label={PARTS[card.template]!}
+            options={[
+              ["own", "In turn", "They follow each other at the card's own pace"],
+              ["said", "As said", "Each comes on as it is said while the card is on screen. Press again after changing the words."],
+            ]}
+            value={card.beats?.length ? "said" : "own"}
+            onPick={(to) => (to === "said" ? onTime(cards[0].id) : onChange({ beats: [] }))}
+          />
+        </Row>
+      )}
     </Section>
   );
 }
