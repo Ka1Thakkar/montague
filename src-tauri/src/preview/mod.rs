@@ -12,6 +12,7 @@
 
 pub mod audio;
 pub mod cards;
+pub mod scenes;
 pub mod decode;
 pub mod frames;
 pub mod timeline_audio;

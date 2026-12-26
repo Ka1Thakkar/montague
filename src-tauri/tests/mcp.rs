@@ -597,12 +597,13 @@ async fn an_agent_makes_the_cards_a_script_asks_for() {
 
     let made = ask("add_card", steps.clone()).await.unwrap();
     assert_eq!(made["partsComeOn"], json!({ "asSaid": 3, "notHeard": [] }), "{made}");
-    assert!((made["at"].as_f64().unwrap() - 1.45).abs() < 0.06, "after “how”: {made}");
+    assert!((made["at"].as_f64().unwrap() - 7.45).abs() < 0.06, "after “how”, in the cut and not the recording before it: {made}");
     assert!(made["length"].as_f64().unwrap() > 5.0, "until after the last is said: {made}");
     assert_eq!(made["cueAlsoAt"].as_array().unwrap().len(), 1, "the footage is there twice: {made}");
     let card_of = |timeline: &Value| timeline["tracks"].as_array().unwrap().iter().flat_map(|t| t["clips"].as_array().unwrap().clone()).find(|c| !c["card"].is_null()).unwrap();
     let clip = card_of(&ask("get_timeline", json!({})).await.unwrap());
-    assert_eq!((&clip["card"]["beats"], &clip["cue"]["number"]), (&json!([1.5, 2.5, 4.0]), &json!(1)), "{clip}");
+    assert_eq!((&clip["card"]["beats"], &clip["cue"]["number"]), (&json!([7.5, 8.5, 10.0]), &json!(1)), "{clip}");
+    assert_eq!((&made["clip"], clip.get("title")), (&clip["id"], None));
     // Made once.
     assert!(ask("add_card", steps).await.unwrap_err().contains("already has a card"));
     let read = ask("read_script", json!({})).await.unwrap();
@@ -615,9 +616,9 @@ async fn an_agent_makes_the_cards_a_script_asks_for() {
         args.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
         ask("set_card", args)
     };
-    set(json!({ "motion": "snappy", "beats": [2.0, 3.0, 4.5] })).await.unwrap();
+    set(json!({ "motion": "snappy", "beats": [8.0, 9.0, 10.5] })).await.unwrap();
     let card = card_of(&ask("get_timeline", json!({})).await.unwrap())["card"].clone();
-    assert_eq!((&card["motion"], &card["beats"]), (&json!("snappy"), &json!([2.0, 3.0, 4.5])));
+    assert_eq!((&card["motion"], &card["beats"]), (&json!("snappy"), &json!([8.0, 9.0, 10.5])));
     assert!(set(json!({ "beats": [2.0, 3.0] })).await.unwrap_err().contains("3 parts"));
     assert!(set(json!({ "beats": [2.0, 1.0, 3.0] })).await.unwrap_err().contains("no earlier"));
     set(json!({ "timing": "own" })).await.unwrap();
@@ -628,6 +629,7 @@ async fn an_agent_makes_the_cards_a_script_asks_for() {
     let end = json!({ "template": "text", "text": "Leaflogue\nOut now", "at": 5.0 });
     let made = ask("add_card", end).await.unwrap();
     assert!(made["partsComeOn"].as_str().unwrap().contains("none of it is said"), "{made}");
+    assert!(made["forNoCue"].as_str().unwrap().contains("made for no cue"), "{made}");
     assert!(ask("add_card", json!({ "template": "text", "text": "Hi" })).await.is_err());
     assert!(ask("add_card", json!({ "template": "text", "text": "Hi", "cue": 9 })).await.unwrap_err().contains("no cue 9"));
 
@@ -635,6 +637,30 @@ async fn an_agent_makes_the_cards_a_script_asks_for() {
     assert!(ask("set_look", json!({})).await.is_err());
     let look = ask("get_timeline", json!({})).await.unwrap()["settings"]["cardLook"].clone();
     assert_eq!((&look["style"], &look["accent"]), (&json!("paper"), &json!("#aa3311")));
+    // A scene for the cue that has nothing yet, looked at and put right.
+    let layers = json!([
+        { "name": "bar", "kind": "rectangle", "width": 400, "height": 20, "fill": "accent", "keys": { "width": [{ "at": 0, "value": 0 }, { "at": 9, "value": 400 }] } },
+        { "name": "word", "kind": "text", "text": "Out now", "y": -80 }
+    ]);
+    let asked = json!({ "name": "End", "layers": layers, "backdrop": "panel", "length": 3, "cue": 2, "at": 7.0 });
+    let made = ask("add_scene", asked.clone()).await.unwrap();
+    assert_eq!((&made["changesAfterItEnds"], &made["at"]), (&json!(["bar"]), &json!(7.0)), "{made}");
+    assert_eq!(made["forNoCue"], Value::Null);
+    assert_eq!(made["textOverTheEdge"], json!([]));
+    assert!(ask("add_scene", asked).await.unwrap_err().contains("already has a scene"));
+    let timeline = ask("get_timeline", json!({})).await.unwrap();
+    let clip = timeline["tracks"].as_array().unwrap().iter().flat_map(|t| t["clips"].as_array().unwrap()).find(|c| !c["scene"].is_null()).unwrap();
+    assert_eq!((&clip["scene"], &clip["media"]), (&json!({ "name": "End", "layers": ["bar", "word"] }), &Value::Null));
+    let id = clip["id"].clone();
+    assert_eq!(made["clip"], id);
+    let full = ask("get_scene", json!({ "clip": id })).await.unwrap();
+    assert_eq!(full["scene"]["layers"][1]["text"], "Out now", "{full}");
+    let changed = ask("set_scene", json!({ "clip": id, "remove": ["bar"], "put": [{ "name": "word", "kind": "text", "text": "Out over the edge", "x": 850 }], "no_backdrop": true })).await.unwrap();
+    assert_eq!((&changed["changesAfterItEnds"], &changed["textOverTheEdge"]), (&json!([]), &json!(["word"])));
+    let full = ask("get_scene", json!({ "clip": id })).await.unwrap();
+    assert_eq!((&full["scene"]["backdrop"], full["scene"]["layers"].as_array().unwrap().len()), (&Value::Null, 1));
+    assert!(ask("set_scene", json!({ "clip": id, "put": [{ "name": "dot", "kind": "ellipse", "fill": "ink" }] })).await.unwrap_err().contains("“dot”: it needs a width and a height"));
+    assert!(ask("get_scene", json!({ "clip": 1 })).await.is_err());
     // All of it waits for the user, and applies.
     assert!(desk.session.lock().unwrap().project().tracks.iter().all(|t| t.clips.iter().all(|c| c.card.is_none())));
     let mut session = desk.session.lock().unwrap();

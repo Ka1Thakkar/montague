@@ -9,7 +9,7 @@ import { CARDS } from "./Library";
 import { Thumb } from "./MediaBin";
 import { FILLING, fillScale, LARGEST, samePlacement, shapeOf, SMALLEST, type Tried } from "./placement";
 import { position, usePlayback } from "./playback";
-import { baseName, clipName, isDrawn, FLICKS_PER_SECOND, formatTime, fps as rateFps, secs, speedOf, type CardChange, type CardLookChange, type CardStyle, type Clip, type Edit, type Grade, type GradeChange, type Motion, type Placement, type PlacementChange, type Project, type Template, type Track, type Transition } from "./project";
+import { baseName, clipName, isDrawn, FLICKS_PER_SECOND, formatTime, fps as rateFps, secs, speedOf, type CardChange, type CardLookChange, type CardStyle, type Clip, type Edit, type Grade, type GradeChange, type Motion, type Placement, type PlacementChange, type Paint, type Project, type SceneChange, type SceneLayer, type Template, type Track, type Transition } from "./project";
 import { useFolded } from "./prefs";
 import { Colour as Swatch, Font, LiveText, TitleLook } from "./TitleLook";
 import { transitionAt } from "./transitions";
@@ -143,6 +143,7 @@ function Clips({ project, picked: kept, tried, onTry, onPlace, onTryGrade, onGra
   const others = picked.filter(({ track }) => !track.subtitles);
   const titles = others.map(({ clip }) => clip).filter((c) => c.title);
   const cards = others.map(({ clip }) => clip).filter((c) => c.card);
+  const scene = clips.length === 1 && first.scene ? first : null;
   const pictures = others.filter(({ track }) => track.kind === "video").map(({ clip }) => clip);
   const footage = pictures.filter((c) => !isDrawn(c));
   const heard = clips.filter((c) => c.sound && project.media[String(c.media)]?.hasAudio);
@@ -176,6 +177,7 @@ function Clips({ project, picked: kept, tried, onTry, onPlace, onTryGrade, onGra
       )}
       {cards.length > 0 && <CardWords project={project} cards={cards} note={of(cards, clips)} onChange={(change) => onEdit({ kind: "setCard", clips: ids(cards), change })} onTime={onTime} />}
       {cards.length > 0 && <Look project={project} cards={cards} onEdit={onEdit} />}
+      {scene && <Layers project={project} clip={scene} onChange={(change) => onEdit({ kind: "setScene", clip: scene.id, change })} />}
       {pictures.length > 0 && <Picture {...{ project, clips: pictures, note: of(pictures, clips), tried, onTry, onPlace }} />}
       {footage.length > 0 && <Colour clips={footage} note={of(footage, clips)} onTry={onTryGrade} onGrade={onGrade} />}
       {moving.length > 0 && <Speed clips={moving} onEdit={onEdit} />}
@@ -293,6 +295,68 @@ function Look({ project, cards, onEdit }: { project: Project; cards: Clip[] } & 
     </Section>
   );
 }
+
+const LAYER_KINDS: Record<SceneLayer["kind"], string> = { text: "Text", rectangle: "Rectangle", ellipse: "Ellipse", path: "Line", picture: "Picture", group: "Group" };
+
+/// A scene's layers, the front one first: each can be hidden, and the one
+/// picked have its words and colours changed. Where they are and how they
+/// move is up to the agent.
+function Layers({ project, clip, onChange }: { project: Project; clip: Clip; onChange: (change: SceneChange) => void }) {
+  const { layers, motion, backdrop } = clip.scene!;
+  const [picked, setPicked] = useState<string | null>(null);
+  const color = (paint: Paint) => (paint === "accent" || paint === "ink" || paint === "panel" ? project.look[paint] : paint);
+  const groups = new Map(layers.map((l) => [l.name, l.group]));
+  const depth = (name: string | undefined): number => (name === undefined ? 0 : 1 + depth(groups.get(name)));
+  // Groups come before what is in them, and stay above it here.
+  const under = (group?: string): SceneLayer[] =>
+    layers
+      .filter((l) => l.group === group)
+      .reverse()
+      .flatMap((l) => (l.kind === "group" ? [l, ...under(l.name)] : [l]));
+  return (
+    <Section name="Scene" note={`${layers.length} ${layers.length === 1 ? "layer" : "layers"}`}>
+      <Row label="Motion">
+        <Choices label="Motion" options={SCENE_MOTIONS} value={motion} onPick={(motion) => onChange({ motion })} />
+      </Row>
+      <Check label="Backdrop" checked={backdrop !== undefined} onChange={(on) => onChange({ backdrop: on ? "panel" : null })} />
+      {backdrop && <Swatch label="Colour" value={color(backdrop)} onChange={(c) => onChange({ backdrop: c as Paint })} />}
+      <ul className="scene-layers">
+        {under().map((l) => {
+          const open = picked === l.name;
+          const set = (change: { text?: string; fill?: Paint; stroke?: Paint; hidden?: boolean }) => onChange({ layers: [{ name: l.name, ...change }] });
+          const fill = l.fill ?? (l.kind === "text" ? "ink" : undefined);
+          const changes = l.kind === "text" || l.stroke || (fill && l.kind !== "picture");
+          return (
+            <li key={l.name} className={l.hidden ? "off" : undefined} style={{ paddingLeft: depth(l.group) * 12 }}>
+              <div>
+                <button className="layer-name" aria-expanded={changes ? open : undefined} disabled={!changes} title={LAYER_KINDS[l.kind]} onClick={() => setPicked(open ? null : l.name)}>
+                  <i style={{ background: l.kind === "group" || l.kind === "picture" ? undefined : color(fill ?? l.stroke ?? "ink") }} />
+                  <span>{l.name}</span>
+                </button>
+                <button className="layer-eye" aria-pressed={!l.hidden} aria-label={`Show ${l.name}`} title={l.hidden ? "Show" : "Hide"} onClick={() => set({ hidden: !l.hidden })}>
+                  <Icon name={l.hidden ? "hidden" : "eye"} />
+                </button>
+              </div>
+              {open && changes && (
+                <div className="layer-more">
+                  {l.kind === "text" && <LiveText label={`Text of ${l.name}`} rows={2} longest={300} value={l.text ?? ""} onChange={(text) => set({ text })} />}
+                  {fill && l.kind !== "picture" && <Swatch label="Colour" value={color(fill)} onChange={(c) => set({ fill: c as Paint })} />}
+                  {l.stroke && <Swatch label="Line" value={color(l.stroke)} onChange={(c) => set({ stroke: c as Paint })} />}
+                </div>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </Section>
+  );
+}
+
+const SCENE_MOTIONS = [
+  ["calm", "Calm", "All of it fades in and out gently"],
+  ["snappy", "Snappy", "All of it fades in and out quickly"],
+  ["none", "None", "There all at once"],
+] as const satisfies readonly (readonly [Motion, string, string])[];
 
 /// How round each style's corners are (see `CardStyle::look`).
 const CORNERS: Record<CardStyle, number> = { clean: 0.016, paper: 0.006, bold: 0, plain: 0 };
