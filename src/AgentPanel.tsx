@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { Changeset } from "./project";
+import { canMake, clock, keepShort, type Changeset } from "./project";
 import { Icon } from "./Icon";
 import { showProposal } from "./review";
 import { AgentPicker } from "./AgentPicker";
@@ -75,6 +75,40 @@ function brief(input: unknown) {
     .filter(([k]) => k !== "label")
     .map(([k, v]) => `${k} ${Array.isArray(v) ? `${v.length} item${v.length === 1 ? "" : "s"}` : JSON.stringify(v)}`);
   return parts.join(" · ");
+}
+
+/// A short the agent proposes: what it is and why, to keep or turn down.
+function NewShort({ changeset, onError }: { changeset: Changeset; onError: (e: unknown) => void }) {
+  const { name, length, firstLine } = changeset.makes!;
+  const fits = canMake(changeset);
+  const reason = changeset.proposals.find((p) => p.intent.kind === "makeShort")?.label;
+  const lost = changeset.proposals.filter((p) => p.conflict).length;
+  return (
+    <div className="changeset new-short">
+      <div className="changeset-head">
+        <button className="changeset-title" disabled={!fits} onClick={() => showProposal({ changeset: changeset.id, proposal: null })} title="Show it on the timeline and play it">
+          {name}
+        </button>
+        <span className="meta">
+          {" "}
+          · short, {clock(length)} · {changeset.author}
+        </span>
+      </div>
+      {firstLine && <p className="first-line">“{firstLine}”</p>}
+      {reason && <p className="meta">{reason}</p>}
+      {!fits ? (
+        <p className="warn">What it is made of is no longer in the full video.</p>
+      ) : (
+        lost > 0 && <p className="warn">{lost === 1 ? "One change to it no longer fits and is" : `${lost} changes to it no longer fit and are`} left out.</p>
+      )}
+      <div className="changeset-actions">
+        <button className="primary" disabled={!fits} onClick={() => keepShort(changeset).catch(onError)} title="Add it to the project's shorts, as one undo step">
+          Keep
+        </button>
+        <button onClick={() => invoke("changeset_reject", { id: changeset.id }).catch(onError)}>Reject</button>
+      </div>
+    </div>
+  );
 }
 
 export function AgentPanel({
@@ -273,6 +307,7 @@ export function AgentPanel({
       {changesets.length > 0 && (
         <div className="proposed">
           {changesets.map((c) => {
+            if (c.makes) return <NewShort key={c.id} changeset={c} onError={onError} />;
             const blocked = c.proposals.some((p) => p.conflict && !skipped.has(p.id));
             const chosen = c.proposals.filter((p) => !skipped.has(p.id)).length;
             return (

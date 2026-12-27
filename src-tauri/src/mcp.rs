@@ -32,13 +32,14 @@ use tokio::net::TcpListener;
 
 use crate::index::{Index, stills};
 use crate::index::transcript::{Status as TranscriptStatus, Transcripts};
-use crate::project::changeset::{Intent, Mark};
+use crate::project::changeset::{Changeset, Intent, Mark, Part, named_clips};
+use crate::project::framing::Framing;
 use crate::project::edit::Edge;
 use crate::project::grade::GradeChange;
 use crate::project::{beats, subtitles};
 use crate::project::session::{Animation, CropChange, Edit, NewKey, NewTransition, PlacementChange, Session, TITLE_SECS};
 use crate::project::{
-    Align, Paint, Scene, SceneChange, SceneLayer, Card, CardChange, CardLookChange, CardStyle, ClipId, CueClass, CueEntry, CueKey, CueKind, CueRef, Direction, Ease, MediaId, Motion, Passage, Placement, Project, Prop, Template, TitleChange, TitleStyle, TrackId, TrackKind, TransitionKind,
+    Align, Paint, Scene, SceneChange, SceneLayer, ShortId, Card, CardChange, CardLookChange, CardStyle, ClipId, CueClass, CueEntry, CueKey, CueKind, CueRef, Direction, Ease, MediaId, Motion, Passage, Placement, Project, Prop, Template, TitleChange, TitleStyle, TrackId, TrackKind, TransitionKind,
 };
 
 /// What a call to [`Desk::with_session`] changed, so the app can tell the UI.
@@ -191,6 +192,67 @@ pub struct Tools {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct GetTimeline {
+    /// The short it is on, from list_shorts, or 0 for the full video. When left
+    /// out, the timeline the user has open, or had when you first changed it.
+    short: Option<u64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ShortPart {
+    /// The media file's id.
+    media: u64,
+    /// Seconds of the media file's own time, as get_transcript has them. They
+    /// are moved to the ends of the words there.
+    start: f64,
+    end: f64,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct MakeShort {
+    /// What it is about, in a few words; its file is named after it.
+    name: String,
+    /// The parts of the full video it is made of, in the order they play. What
+    /// was cut from the full video inside a part stays cut.
+    parts: Vec<ShortPart>,
+    /// Why it makes a good short, in a sentence the user reads when choosing.
+    reason: String,
+    /// Subtitles in large short lines, for watching without sound. Default
+    /// true.
+    subtitles: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct RemoveShort {
+    /// The short's id, from list_shorts.
+    short: u64,
+    label: Option<String>,
+}
+
+#[derive(Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum FramingParam {
+    /// Covers the frame, which shows a part of the picture.
+    Fill,
+    /// All of the picture, over a blurred copy of itself.
+    Whole,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SetFraming {
+    /// Clips of footage; all of them on one timeline.
+    clips: Vec<u64>,
+    framing: FramingParam,
+    /// For fill: the part of the picture to have in the middle, from 0, its
+    /// left edge, to 1, its right. 0.5 when not given. It stops where the
+    /// picture's edge meets the frame's.
+    x: Option<f64>,
+    /// The same down the picture, for footage taller than the frame.
+    y: Option<f64>,
+    label: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct FindShots {
     /// The media file's id, from get_timeline.
     media: u64,
@@ -203,6 +265,9 @@ pub struct GetFrames {
     times: Vec<f64>,
     /// Look inside this media file instead of at the timeline.
     media: Option<u64>,
+    /// The short it is on, from list_shorts, or 0 for the full video. When left
+    /// out, the timeline the user has open, or had when you first changed it.
+    short: Option<u64>,
     /// Width of each picture in pixels. Default 512, at most 1280.
     width: Option<u32>,
 }
@@ -384,6 +449,9 @@ pub struct CutMedia {
     /// find_silences reports them) to take out of the timeline wherever
     /// clips show them. The gaps close on every track.
     ranges: Vec<Range>,
+    /// The short it is on, from list_shorts, or 0 for the full video. When left
+    /// out, the timeline the user has open, or had when you first changed it.
+    short: Option<u64>,
     /// A few words for the user's checklist, e.g. "Cut 14 silences".
     label: Option<String>,
 }
@@ -399,6 +467,9 @@ pub struct RestoreCut {
     /// Where on the timeline (seconds) the cut is, when the same stretch
     /// was cut in more than one place.
     at: Option<f64>,
+    /// The short it is on, from list_shorts, or 0 for the full video. When left
+    /// out, the timeline the user has open, or had when you first changed it.
+    short: Option<u64>,
     /// A few words for the user's checklist.
     label: Option<String>,
 }
@@ -409,6 +480,9 @@ pub struct Split {
     at: f64,
     /// Clip ids to split. Empty or left out splits every clip under `at`.
     clips: Option<Vec<u64>>,
+    /// The short it is on, from list_shorts, or 0 for the full video. When left
+    /// out, the timeline the user has open, or had when you first changed it.
+    short: Option<u64>,
     label: Option<String>,
 }
 
@@ -566,6 +640,9 @@ pub struct PlaceOnTop {
     /// How many seconds it shows for. A video plays to its end when not
     /// given, and a still shows for 5 seconds.
     length: Option<f64>,
+    /// The short it is on, from list_shorts, or 0 for the full video. When left
+    /// out, the timeline the user has open, or had when you first changed it.
+    short: Option<u64>,
     label: Option<String>,
 }
 
@@ -576,11 +653,17 @@ pub struct MakeSubtitles {
     /// to them.
     #[serde(default)]
     start_again: bool,
+    /// The short it is on, from list_shorts, or 0 for the full video. When left
+    /// out, the timeline the user has open, or had when you first changed it.
+    short: Option<u64>,
     label: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub struct GetSubtitles {
+    /// The short it is on, from list_shorts, or 0 for the full video. When left
+    /// out, the timeline the user has open, or had when you first changed it.
+    short: Option<u64>,
     /// Timeline seconds to start and stop at; all of them when not given.
     from: Option<f64>,
     to: Option<f64>,
@@ -715,6 +798,9 @@ pub struct AddTitle {
     x: Option<f64>,
     /// How far below the frame's middle, in frame heights; negative is up.
     y: Option<f64>,
+    /// The short it is on, from list_shorts, or 0 for the full video. When left
+    /// out, the timeline the user has open, or had when you first changed it.
+    short: Option<u64>,
     label: Option<String>,
 }
 
@@ -832,6 +918,9 @@ pub struct AddCard {
     /// on, one for every one, in order. For when what is said isn't what the
     /// card says, so it can't be matched.
     beats: Option<Vec<f64>>,
+    /// The short it is on, from list_shorts, or 0 for the full video. When left
+    /// out, the timeline the user has open, or had when you first changed it.
+    short: Option<u64>,
     label: Option<String>,
 }
 
@@ -874,6 +963,9 @@ pub struct AddScene {
     at: Option<f64>,
     /// How it fades in and out as a whole; calm when not given.
     motion: Option<MotionParam>,
+    /// The short it is on, from list_shorts, or 0 for the full video. When left
+    /// out, the timeline the user has open, or had when you first changed it.
+    short: Option<u64>,
     label: Option<String>,
 }
 
@@ -1009,6 +1101,9 @@ pub struct FreezeFrame {
     length: Option<f64>,
     /// Whose frame; the topmost video there when not given.
     clip: Option<u64>,
+    /// The short it is on, from list_shorts, or 0 for the full video. When left
+    /// out, the timeline the user has open, or had when you first changed it.
+    short: Option<u64>,
     label: Option<String>,
 }
 
@@ -1025,6 +1120,9 @@ pub struct SetTrack {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct NameChangeset {
+    /// The short it is on, from list_shorts, or 0 for the full video. When left
+    /// out, the timeline the user has open, or had when you first changed it.
+    short: Option<u64>,
     /// What the changes are for, e.g. "Tighten the intro".
     title: String,
 }
@@ -1124,6 +1222,56 @@ fn for_no_cue(project: &Project, cue: Option<usize>) -> Option<&'static str> {
         .then_some("made for no cue. If a cue of the script asks for it, delete this clip and add it again with both `cue` and `at`, or the cue counts as not made")
 }
 
+/// The longest YouTube takes as a short, seconds.
+const LONGEST_SHORT: f64 = 180.0;
+/// What is kept around the words of a short's part, seconds, where nothing
+/// else is said.
+const BEFORE_WORDS: f64 = 0.1;
+const AFTER_WORDS: f64 = 0.3;
+/// A silence this long, seconds, ends a sentence whatever is written.
+const BREATH: f64 = 0.8;
+
+/// A part of a file's speech.
+struct WholeWords {
+    from: f64,
+    to: f64,
+    /// What of the same sentence is said just before it, and after.
+    before: Option<String>,
+    after: Option<String>,
+}
+
+/// The words of `words` that are mostly from `from` to `to`, whole; or that
+/// stretch as it is when nothing is said in it.
+fn whole_words(words: &[&crate::index::transcript::Word], from: f64, to: f64) -> WholeWords {
+    let inside = |w: &&crate::index::transcript::Word| (from..=to).contains(&((w.start + w.end) / 2.0));
+    let (Some(first), Some(last)) = (words.iter().position(inside), words.iter().rposition(inside)) else {
+        return WholeWords { from, to, before: None, after: None };
+    };
+    let said = |range: std::ops::Range<usize>| words[range].iter().map(|w| w.text.trim()).collect::<Vec<_>>().join(" ");
+    // Whether a sentence ends with word `i`.
+    let ends = |i: usize| {
+        let written = words[i].text.trim().trim_end_matches(['"', '”', '’', '\'', ')', '*']).ends_with(['.', '!', '?', '…', '。', '！', '？', '।']);
+        written || words.get(i + 1).is_none_or(|next| next.start - words[i].end > BREATH)
+    };
+    let (before, after) = (first.checked_sub(1), words.get(last + 1));
+    WholeWords {
+        from: (words[first].start - BEFORE_WORDS).max(before.map_or(0.0, |i| words[i].end)).min(words[first].start),
+        to: (words[last].end + AFTER_WORDS).min(after.map_or(f64::MAX, |w| w.start)).max(words[last].end),
+        before: before.filter(|&i| !ends(i)).map(|i| said((i.saturating_sub(5)..i).rfind(|&j| ends(j)).map_or(i.saturating_sub(5), |j| j + 1)..i + 1)),
+        after: (!ends(last)).then(|| said(last + 1..(last + 1..last + 7).find(|&j| j >= words.len() || ends(j)).map_or(last + 7, |j| j + 1).min(words.len()))),
+    }
+}
+
+/// Whether `clip` is on screen while `project` plays `part`.
+fn shows_with(project: &Project, clip: &crate::project::Clip, part: &Part) -> bool {
+    let plays = |c: &&crate::project::Clip| c.media == part.media && !c.is_drawn() && c.source_in.as_secs_f64() < part.to && c.source_out().as_secs_f64() > part.from;
+    project.tracks.iter().flat_map(|t| &t.clips).filter(plays).any(|c| {
+        let at = |media: f64| c.start.as_secs_f64() + (media - c.source_in.as_secs_f64()) / c.speed.factor().abs().max(1e-3);
+        let (from, to) = (at(part.from).max(c.start.as_secs_f64()), at(part.to).min(c.end().as_secs_f64()));
+        clip.start.as_secs_f64() < to && clip.end().as_secs_f64() > from
+    })
+}
+
 fn caller(context: &rmcp::service::RequestContext<rmcp::RoleServer>) -> Caller {
     context
         .extensions
@@ -1133,9 +1281,99 @@ fn caller(context: &rmcp::service::RequestContext<rmcp::RoleServer>) -> Caller {
         .unwrap_or_else(|| Caller { name: "Agent".into() })
 }
 
-/// The project as the caller sees it: with their proposals applied.
-fn seen<'a>(session: &'a Session, caller: &Caller) -> &'a Project {
-    open_changeset(session, caller).and_then(|id| session.staged(id).ok()).unwrap_or(session.project())
+/// Which timeline a call is for.
+#[derive(Clone, Debug, Default)]
+enum Where {
+    /// The one the caller has been changing, or else the one open.
+    #[default]
+    Usual,
+    Full,
+    Short(u64),
+    /// The one with these clips or tracks.
+    Of(Vec<u64>),
+}
+
+impl Where {
+    /// As a tool's `short` says.
+    fn short(short: Option<u64>) -> Self {
+        match short {
+            None => Self::Usual,
+            Some(0) => Self::Full,
+            Some(id) => Self::Short(id),
+        }
+    }
+
+    /// Where `edit` goes: with the clips or the track it names, or else as
+    /// `short` says.
+    fn of(edit: &Edit, short: Option<u64>) -> Self {
+        let named = match edit {
+            Edit::SetTrack { track, .. } => vec![track.0],
+            edit => named_clips(edit).iter().map(|c| c.0).collect(),
+        };
+        if named.is_empty() { Self::short(short) } else { Self::Of(named) }
+    }
+}
+
+/// A timeline, and the caller's open changeset for it, if there is one.
+#[derive(Clone, Copy, Debug)]
+struct Place {
+    on: Option<ShortId>,
+    changeset: Option<u64>,
+}
+
+/// The timeline a changeset's next proposal is for.
+fn leads_to(session: &Session, c: &Changeset) -> Option<ShortId> {
+    session.staged(c.id).ok().and_then(|p| p.on)
+}
+
+fn find_place(session: &Session, caller: &Caller, at: &Where) -> Result<Place, String> {
+    let mine = || session.changesets().iter().rev().filter(|c| c.author == caller.name);
+    let on = |on: Option<ShortId>| {
+        // One whose short can't be made any more leads nowhere.
+        let leads = |c: &&Changeset| if c.makes_short() { on.is_some() && leads_to(session, c) == on } else { c.on == on };
+        Place { on, changeset: mine().find(leads).map(|c| c.id) }
+    };
+    let usual = || match mine().find(|c| !c.makes_short()) {
+        Some(c) => Place { on: c.on, changeset: Some(c.id) },
+        None => Place { on: session.project().on, changeset: None },
+    };
+    match at {
+        Where::Usual => Ok(usual()),
+        Where::Full => Ok(on(None)),
+        Where::Short(id) => {
+            let place = on(Some(ShortId(*id)));
+            let there = place.changeset.is_some() || session.project().short(ShortId(*id)).is_some();
+            there.then_some(place).ok_or_else(|| format!("no short {id}; list_shorts lists them"))
+        }
+        Where::Of(ids) => {
+            let has = |place: &Place| seen(session, *place).is_some_and(|p| ids.iter().any(|&id| p.clip(ClipId(id)).is_some() || p.track(TrackId(id)).is_some()));
+            let made = mine().filter(|c| c.makes_short()).filter_map(|c| leads_to(session, c));
+            let shorts = session.project().shorts.iter().map(|s| s.id);
+            let places = std::iter::once(usual()).chain(made.chain(shorts).map(|id| on(Some(id)))).chain([on(None)]);
+            // With none, the usual one says they are gone.
+            Ok(places.into_iter().find(has).unwrap_or_else(usual))
+        }
+    }
+}
+
+/// The project as the caller sees it there: with their proposals applied.
+fn seen(session: &Session, place: Place) -> Option<Project> {
+    if let Some(id) = place.changeset {
+        return session.staged(id).ok().cloned();
+    }
+    let mut project = session.project().clone();
+    project.open(place.on).ok()?;
+    Some(project)
+}
+
+/// As [`seen`], where the caller usually is.
+fn seen_usually(session: &Session, caller: &Caller) -> Project {
+    find_place(session, caller, &Where::Usual).ok().and_then(|place| seen(session, place)).unwrap_or_else(|| session.project().clone())
+}
+
+/// What a timeline is called.
+fn timeline_name(project: &Project) -> &str {
+    project.on.and_then(|id| project.short(id)).map_or("the full video", |s| &s.name)
 }
 
 /// The key of cue `i` of a parsed script.
@@ -1191,11 +1429,6 @@ fn shot_list(project: &Project, doc: &crate::project::ScriptDoc) -> Vec<serde_js
 /// The names of Montague's tools, as agents see them.
 pub fn tool_names() -> Vec<String> {
     Tools::tool_router().list_all().into_iter().map(|t| t.name.to_string()).collect()
-}
-
-/// The caller's open changeset, if any.
-fn open_changeset(session: &Session, caller: &Caller) -> Option<u64> {
-    session.changesets().iter().rev().find(|c| c.author == caller.name).map(|c| c.id)
 }
 
 /// A take's id for tools: its media and media-time start, as "m3@12.400".
@@ -1371,19 +1604,32 @@ impl Tools {
         Self { desk }
     }
 
-    /// Adds a proposal to the caller's open changeset, opening one if needed.
-    fn propose(&self, caller: &Caller, label: String, intent: Intent) -> Result<CallToolResult, ErrorData> {
+    /// Adds a proposal to the caller's open changeset for that timeline,
+    /// opening one if needed.
+    fn propose(&self, caller: &Caller, at: &Where, label: String, intent: Intent) -> Result<CallToolResult, ErrorData> {
         let mut result = None;
         self.desk.with_session(&mut |session| {
-            let (id, opened) = match open_changeset(session, caller) {
-                Some(id) => (id, false),
-                None => (session.open_changeset(&format!("Changes from {}", caller.name), &caller.name), true),
+            let place = match find_place(session, caller, at) {
+                Ok(place) => place,
+                Err(why) => {
+                    result = Some(refuse(why));
+                    return Changed::Nothing;
+                }
+            };
+            let opened = place.changeset.is_none();
+            let id = match place.changeset.map_or_else(|| session.open_changeset_on(place.on, &format!("Changes from {}", caller.name), &caller.name), Ok) {
+                Ok(id) => id,
+                Err(e) => {
+                    result = Some(refuse(e.to_string()));
+                    return Changed::Nothing;
+                }
             };
             match session.propose(id, &label, intent.clone()) {
                 Ok(proposal) => {
                     result = Some(ok(json!({
                         "changeset": id,
                         "proposal": proposal,
+                        "timeline": session.staged(id).map(timeline_name).unwrap_or_default(),
                         "note": "Proposed. The user reviews and applies changesets in Montague; call get_timeline to see the timeline as it would be.",
                     })));
                     Changed::Changesets
@@ -1400,16 +1646,32 @@ impl Tools {
         result.expect("with_session runs its closure")
     }
 
-    /// The project as it would be with the caller's changes applied.
-    fn staged(&self, context: &rmcp::service::RequestContext<rmcp::RoleServer>) -> Option<Project> {
+    /// The project as it would be with the caller's changes there applied.
+    fn staged(&self, context: &rmcp::service::RequestContext<rmcp::RoleServer>, at: &Where) -> Result<Project, String> {
         let caller = caller(context);
-        let mut project = None;
+        let mut project = Err(String::new());
         self.desk.with_session(&mut |session| {
-            let staged = open_changeset(session, &caller).and_then(|id| session.staged(id).ok());
-            project = Some(staged.unwrap_or(session.project()).clone());
+            project = find_place(session, &caller, at).and_then(|place| seen(session, place).ok_or_else(|| "that short is gone".into()));
             Changed::Nothing
         });
         project
+    }
+
+    /// What is heard in `project`, asked for one by one, so that those never
+    /// asked for are; and why the others aren't there.
+    fn heard_in(&self, project: &Project) -> (subtitles::Transcripts, Vec<String>) {
+        let mut found = subtitles::Transcripts::new();
+        let mut pending = Vec::new();
+        for id in subtitles::media_heard(project) {
+            let Some(m) = project.media.get(&id) else { continue };
+            match self.transcript(&m.path) {
+                Ok(t) => {
+                    found.insert(id, t);
+                }
+                Err(why) => pending.push(format!("{}: {why}", m.path.file_name().unwrap_or(m.path.as_os_str()).to_string_lossy())),
+            }
+        }
+        (found, pending)
     }
 
     /// The beats of `card` as asked for, on screen from `from` to `to`: at the
@@ -1431,17 +1693,7 @@ impl Tools {
         if timing == TimingParam::Own || parts.is_empty() {
             return Ok((beats::Said { until: from, ..Default::default() }, json!("at its own pace")));
         }
-        let mut transcripts = subtitles::Transcripts::new();
-        let mut pending = Vec::new();
-        for id in subtitles::media_heard(project) {
-            let Some(m) = project.media.get(&id) else { continue };
-            match self.transcript(&m.path) {
-                Ok(t) => {
-                    transcripts.insert(id, t);
-                }
-                Err(why) => pending.push(format!("{}: {why}", m.path.file_name().unwrap_or(m.path.as_os_str()).to_string_lossy())),
-            }
-        }
+        let (transcripts, pending) = self.heard_in(project);
         let said = beats::listen(project, &transcripts, card, from, to);
         let missing: Vec<&str> = parts.iter().enumerate().filter(|(i, _)| !matches!(said.beats.get(*i), Some(Some(_)))).map(|(_, p)| *p).collect();
         let note = if missing.len() < parts.len() {
@@ -1455,13 +1707,14 @@ impl Tools {
     }
 
     /// The clip that is there now and wasn't in `before`, for one just added.
-    fn added(&self, context: &rmcp::service::RequestContext<rmcp::RoleServer>, before: &Project) -> Option<u64> {
-        let now = self.staged(context)?;
+    fn added(&self, context: &rmcp::service::RequestContext<rmcp::RoleServer>, at: &Where, before: &Project) -> Option<u64> {
+        let now = self.staged(context, at).ok()?;
         now.tracks.iter().flat_map(|t| &t.clips).find(|c| before.clip(c.id).is_none()).map(|c| c.id.0)
     }
 
-    fn propose_edit(&self, context: &rmcp::service::RequestContext<rmcp::RoleServer>, label: Option<String>, default: &str, edit: Edit) -> Result<CallToolResult, ErrorData> {
-        self.propose(&caller(context), label.unwrap_or_else(|| default.into()), Intent::Edit { edit })
+    /// `short` as the tool was given it, for an edit that names no clips.
+    fn propose_edit(&self, context: &rmcp::service::RequestContext<rmcp::RoleServer>, short: Option<u64>, label: Option<String>, default: &str, edit: Edit) -> Result<CallToolResult, ErrorData> {
+        self.propose(&caller(context), &Where::of(&edit, short), label.unwrap_or_else(|| default.into()), Intent::Edit { edit })
     }
 }
 
@@ -1561,30 +1814,170 @@ impl Tools {
 
 #[tool_router]
 impl Tools {
-    #[tool(description = "The timeline as it would be with your proposed changes applied. A project has one for the full video and one for each short made from it; this is the one the user has open, or had when you made your first change, and all your changes go on it. Settings, media files (ids, names, durations) and tracks with their clips. Times are seconds; a clip shows its media from sourceIn to sourceOut, placed from start to end on the timeline, at speed times normal (negative plays from sourceOut back to sourceIn). Also lists your open changeset.")]
-    fn get_timeline(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>) -> Result<CallToolResult, ErrorData> {
+    #[tool(description = "A timeline as it would be with your proposed changes applied. A project has one for the full video and one for each short made from it: `short` says which, and without it this is the one the user has open, or had when you made your first change. Settings, media files (ids, names, durations) and tracks with their clips. Times are seconds; a clip shows its media from sourceIn to sourceOut, placed from start to end on the timeline, at speed times normal (negative plays from sourceOut back to sourceIn). Also lists your open changeset for it.")]
+    fn get_timeline(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<GetTimeline>) -> Result<CallToolResult, ErrorData> {
         let caller = caller(&context);
         let mut result = None;
         self.desk.with_session(&mut |session| {
-            let changeset = open_changeset(session, &caller).and_then(|id| session.changesets().iter().find(|c| c.id == id));
-            let project = match changeset {
-                Some(c) => session.staged(c.id).unwrap_or(session.project()),
-                None => session.project(),
+            let found = find_place(session, &caller, &Where::short(p.short)).and_then(|place| Ok((place, seen(session, place).ok_or("that short is gone")?)));
+            let (place, project) = match found {
+                Ok(found) => found,
+                Err(why) => {
+                    result = Some(refuse(why));
+                    return Changed::Nothing;
+                }
             };
-            let mut value = describe(project);
-            value["timeline"] = json!(project.on.and_then(|id| project.short(id)).map_or("the full video", |s| &s.name));
-            value["changeset"] = match changeset {
-                Some(c) => json!({
-                    "id": c.id,
-                    "title": c.title,
-                    "proposals": c.proposals.iter().map(|p| json!({ "id": p.id, "label": p.label, "conflict": p.conflict })).collect::<Vec<_>>(),
-                }),
-                None => serde_json::Value::Null,
-            };
+            let mut value = describe(&project);
+            value["timeline"] = json!(timeline_name(&project));
+            value["short"] = json!(project.on.map(|id| id.0));
+            value["changeset"] = json!(session.changesets().iter().find(|c| Some(c.id) == place.changeset).map(|c| json!({
+                "id": c.id,
+                "title": c.title,
+                "proposals": c.proposals.iter().map(|p| json!({ "id": p.id, "label": p.label, "conflict": p.conflict })).collect::<Vec<_>>(),
+            })));
             result = Some(ok(value));
             Changed::Nothing
         });
         result.expect("with_session runs its closure")
+    }
+
+    #[tool(description = "The project's shorts, vertical videos made from parts of the full one, and those you have proposed (`proposed`): each one's id, name, length in seconds, and whether the user has it open. Tools that take a time also take `short`, one of these ids; tools that take clips find where they are by themselves.")]
+    fn list_shorts(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>) -> Result<CallToolResult, ErrorData> {
+        let caller = caller(&context);
+        let mut shorts = Vec::new();
+        self.desk.with_session(&mut |session| {
+            let project = session.project();
+            shorts = project.shorts.iter().map(|s| {
+                // The open one's tracks are the project's.
+                let mut there = project.clone();
+                let length = there.open(Some(s.id)).map_or(0.0, |()| secs(there.duration()));
+                json!({ "id": s.id.0, "name": s.name, "length": length, "open": project.on == Some(s.id), "proposed": false })
+            }).collect();
+            let mine = session.changesets().iter().filter(|c| c.author == caller.name && c.makes_short());
+            shorts.extend(mine.filter_map(|c| c.makes.as_ref().map(|m| {
+                let conflict = c.proposals.iter().find_map(|p| p.conflict.as_ref());
+                json!({ "id": m.id.0, "name": m.name, "length": m.length, "open": false, "proposed": true, "conflict": conflict })
+            })));
+            Changed::Nothing
+        });
+        ok(json!({ "shorts": shorts }))
+    }
+
+    #[tool(description = "Propose a short: a vertical 9:16 video of its own, made from one or more parts of the full video. Give the parts in the media's own seconds, from get_transcript, whole sentences each; a strong line from later can come first. Each short is a separate proposal, which the user keeps or turns down by itself. The footage fills the tall frame, showing the middle of the picture: look with get_frames, and use set_framing where what matters is off to a side. Cards and titles come along, and scenes don't: draw one again with add_scene if the short needs it. The result has the short's id, for the `short` of other tools, everything said in it, and what to put right.")]
+    fn make_short(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<MakeShort>) -> Result<CallToolResult, ErrorData> {
+        let name = p.name.trim().to_string();
+        if name.is_empty() {
+            return refuse("give it a name");
+        }
+        if p.parts.is_empty() {
+            return refuse("give at least one part");
+        }
+        if let Some(r) = p.parts.iter().find(|r| !(r.start.is_finite() && r.end.is_finite() && r.start >= 0.0 && r.end > r.start)) {
+            return refuse(format!("{}–{} isn't a stretch of the media: each part needs 0 ≤ start < end", r.start, r.end));
+        }
+        let mut parts = Vec::new();
+        let mut broken = Vec::new();
+        for (i, part) in p.parts.iter().enumerate() {
+            let words = self.media_path(part.media).and_then(|path| self.transcript(&path).ok());
+            let words: Vec<_> = words.iter().flat_map(|t| t.words()).collect();
+            let whole = whole_words(&words, part.start, part.end);
+            parts.push(Part { media: MediaId(part.media), from: whole.from, to: whole.to });
+            broken.extend(whole.before.map(|said| json!({ "part": i, "startsAfter": said })));
+            broken.extend(whole.after.map(|said| json!({ "part": i, "endsBefore": said })));
+        }
+        let caller = caller(&context);
+        let reason = p.reason.trim();
+        let label = if reason.is_empty() { "Make the short".to_string() } else { reason.to_string() };
+        let mut made = Err(String::new());
+        self.desk.with_session(&mut |session| {
+            let project = {
+                let mut full = session.project().clone();
+                full.open(None).expect("the full video's timeline is always there");
+                full
+            };
+            let pending = find_place(session, &caller, &Where::Full).is_ok_and(|place| place.changeset.is_some());
+            let id = session.open_changeset_on(None, &name, &caller.name).expect("the full video's timeline is always there");
+            made = match session.propose(id, &label, Intent::MakeShort { name: name.clone(), parts: parts.clone() }) {
+                Ok(_) => Ok((id, session.staged(id).expect("it was just made").clone(), project, pending)),
+                Err(e) => {
+                    let _ = session.reject_changeset(id);
+                    Err(e.to_string())
+                }
+            };
+            if made.is_ok() { Changed::Changesets } else { Changed::Nothing }
+        });
+        let (changeset, short, full, pending) = match made {
+            Ok(made) => made,
+            Err(why) => return refuse(why),
+        };
+        let (transcripts, waiting) = self.heard_in(&short);
+        let update = subtitles::update(&short, &transcripts, false);
+        let says = update.add.iter().map(|l| l.text.replace('\n', " ")).collect::<Vec<_>>().join(" ");
+        let wanted = p.subtitles.unwrap_or(true);
+        let mut subtitled = json!(false);
+        if wanted && !waiting.is_empty() {
+            subtitled = json!(format!("not made: some of what is heard isn't transcribed. {}", waiting.join("; ")));
+        } else if wanted && !update.is_empty() {
+            let edit = update.edit(false);
+            self.desk.with_session(&mut |session| {
+                // The user may have turned the short down meanwhile.
+                let added = session.propose(changeset, "Subtitles", Intent::Edit { edit: edit.clone() });
+                subtitled = added.map_or_else(|e| json!(format!("not made: {e}")), |_| json!(true));
+                Changed::Changesets
+            });
+        }
+        let length = secs(short.duration());
+        let scenes: Vec<&str> = full.tracks.iter().flat_map(|t| &t.clips).filter(|c| parts.iter().any(|part| shows_with(&full, c, part))).filter_map(|c| c.scene.as_ref()).map(|s| s.name.as_str()).collect();
+        let mut notes = Vec::new();
+        if length > LONGEST_SHORT {
+            notes.push("It is over 3 minutes, which YouTube doesn't take as a short.");
+        }
+        if !broken.is_empty() {
+            notes.push("It starts or ends inside a sentence (`brokenSentences`). If it doesn't make sense there, remove_short it and make it again.");
+        }
+        if pending {
+            notes.push("It is made from the full video as it is, without the changes to that which you have proposed.");
+        }
+        ok(json!({
+            "short": short.on.map(|id| id.0),
+            "changeset": changeset,
+            "length": length,
+            "says": says,
+            "subtitles": subtitled,
+            "brokenSentences": broken,
+            "scenesLeftOut": scenes,
+            "clips": short.tracks.iter().filter(|t| t.kind == TrackKind::Video).flat_map(|t| &t.clips).filter(|c| !c.is_drawn()).map(|c| json!({ "id": c.id.0, "start": secs(c.start), "end": secs(c.end()) })).collect::<Vec<_>>(),
+            "notes": notes,
+        }))
+    }
+
+    #[tool(description = "Take back a short you proposed, or propose deleting one of the project's. The full video and the media files stay as they are.")]
+    fn remove_short(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<RemoveShort>) -> Result<CallToolResult, ErrorData> {
+        let caller = caller(&context);
+        let mut taken_back = false;
+        let mut name = None;
+        self.desk.with_session(&mut |session| {
+            name = session.project().short(ShortId(p.short)).map(|s| s.name.clone());
+            let mine = session.changesets().iter().find(|c| c.author == caller.name && c.makes_short() && c.makes.as_ref().is_some_and(|m| m.id.0 == p.short)).map(|c| c.id);
+            taken_back = mine.is_some_and(|id| session.reject_changeset(id).is_ok());
+            if taken_back { Changed::Changesets } else { Changed::Nothing }
+        });
+        if taken_back {
+            return ok(json!({ "takenBack": p.short }));
+        }
+        let Some(name) = name else { return refuse(format!("no short {}; list_shorts lists them", p.short)) };
+        let label = p.label.unwrap_or_else(|| format!("Delete the short “{name}”"));
+        self.propose(&caller, &Where::Full, label, Intent::Edit { edit: Edit::RemoveShort { short: ShortId(p.short) } })
+    }
+
+    #[tool(description = "Propose how footage fits a frame of another shape, such as a wide shot in a short: filling it, with `x` for the part of the picture to show, or whole over a blurred copy of itself. Look at the media with get_frames first to see where the person or thing is, and at the timeline after. It takes the place of the clips' position, size, turn and crop, and of their keyframes. Where the subject changes sides partway, split the clip there and frame each part.")]
+    fn set_framing(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<SetFraming>) -> Result<CallToolResult, ErrorData> {
+        let clips = p.clips.into_iter().map(ClipId).collect();
+        let framing = match p.framing {
+            FramingParam::Fill => Framing::Fill { x: p.x.unwrap_or(0.5), y: p.y.unwrap_or(0.5) },
+            FramingParam::Whole => Framing::Whole,
+        };
+        self.propose_edit(&context, None, p.label, "Change the framing", Edit::Frame { clips, framing })
     }
 
     #[tool(description = "Quiet stretches in a media file's sound, in the media's own time (seconds from the start of the file). Measured once per file, so trying other thresholds is cheap.")]
@@ -1653,14 +2046,10 @@ impl Tools {
                 None => return refuse(format!("no media {id}; get_timeline lists them")),
             },
             None => {
-                let caller = caller(&context);
-                let mut project = None;
-                self.desk.with_session(&mut |session| {
-                    let staged = open_changeset(session, &caller).and_then(|id| session.staged(id).ok());
-                    project = Some(Arc::new(staged.unwrap_or(session.project()).clone()));
-                    Changed::Nothing
-                });
-                let project = project.expect("with_session runs the closure");
+                let project = match self.staged(&context, &Where::short(p.short)) {
+                    Ok(project) => Arc::new(project),
+                    Err(why) => return refuse(why),
+                };
                 if project.duration().0 <= 0 {
                     return refuse("the timeline is empty");
                 }
@@ -1761,7 +2150,7 @@ impl Tools {
         let caller = caller(&context);
         let mut result = None;
         self.desk.with_session(&mut |session| {
-            let project = seen(session, &caller);
+            let project = &seen_usually(session, &caller);
             let scripts = &project.scripts;
             let doc = match p.script {
                 Some(id) => scripts.iter().find(|d| d.id.0 == id),
@@ -1824,7 +2213,7 @@ impl Tools {
         let caller = caller(&context);
         let mut found = Err(String::new());
         self.desk.with_session(&mut |session| {
-            let project = seen(session, &caller);
+            let project = &seen_usually(session, &caller);
             found = match p.script {
                 Some(id) => project.scripts.iter().find(|d| d.id.0 == id),
                 None => project.scripts.first(),
@@ -1879,7 +2268,7 @@ impl Tools {
         }
         let n = entries.len();
         let label = if n == 1 { format!("Cue {}: {}", p.cues[0].number, kind_name(entries[0].class.kind)) } else { format!("Classify {n} cues") };
-        self.propose(&caller, label, Intent::SetCues { cues: entries })
+        self.propose(&caller, &Where::Usual, label, Intent::SetCues { cues: entries })
     }
 
     #[tool(description = "The shots the user must supply for a script: its screen and asset cues, as you've classified them, with how long each runs and its placeholders on the timeline (marker id, timeline start, filled or not). Use it to tell the user what to record, and to fill placeholders with fill_shot when files arrive. Reading only.")]
@@ -1887,7 +2276,7 @@ impl Tools {
         let caller = caller(&context);
         let mut result = None;
         self.desk.with_session(&mut |session| {
-            let project = seen(session, &caller);
+            let project = &seen_usually(session, &caller);
             let doc = match p.script {
                 Some(id) => project.scripts.iter().find(|d| d.id.0 == id),
                 None => project.scripts.first(),
@@ -1911,6 +2300,7 @@ impl Tools {
         let label = p.label.unwrap_or_else(|| "Fill a placeholder".into());
         self.propose(
             &caller(&context),
+            &Where::Usual,
             label,
             Intent::Fill { marker: crate::project::MarkerId(p.marker), media: MediaId(p.media), from },
         )
@@ -1938,7 +2328,7 @@ impl Tools {
         let caller = caller(&context);
         let mut classes = Vec::new();
         self.desk.with_session(&mut |session| {
-            classes = seen(session, &caller).cues.clone();
+            classes = seen_usually(session, &caller).cues;
             Changed::Nothing
         });
         // Work everything out before proposing anything, so a bad pick
@@ -1995,7 +2385,7 @@ impl Tools {
         }
         let mut results = Vec::new();
         for (label, intent) in placed {
-            let result = self.propose(&caller, label, intent)?;
+            let result = self.propose(&caller, &Where::Usual, label, intent)?;
             if result.is_error == Some(true) {
                 return Ok(result);
             }
@@ -2003,7 +2393,7 @@ impl Tools {
         }
         let title = format!("First cut of {}", a.doc.name);
         self.desk.with_session(&mut |session| {
-            if let Some(id) = open_changeset(session, &caller) {
+            if let Ok(Place { changeset: Some(id), .. }) = find_place(session, &caller, &Where::Usual) {
                 let _ = session.rename_changeset(id, &title);
             }
             Changed::Changesets
@@ -2084,25 +2474,25 @@ impl Tools {
         let n = p.ranges.len();
         let label = p.label.unwrap_or_else(|| format!("Cut {n} range{}", if n == 1 { "" } else { "s" }));
         let ranges = p.ranges.iter().map(|r| (r.start, r.end)).collect();
-        self.propose(&caller(&context), label, Intent::CutSource { media: MediaId(p.media), ranges })
+        self.propose(&caller(&context), &Where::short(p.short), label, Intent::CutSource { media: MediaId(p.media), ranges })
     }
 
     #[tool(description = "Propose bringing back something that was cut, whole or in part. get_timeline lists what was cut under `cuts`; to find what was said there, read the transcript for those times. Every track makes room, so they stay in sync.")]
     fn restore_cut(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<RestoreCut>) -> Result<CallToolResult, ErrorData> {
-        self.propose_edit(&context, p.label, "Restore a cut", Edit::Restore { media: MediaId(p.media), from: p.from, to: p.to, at: p.at })
+        self.propose_edit(&context, p.short, p.label, "Restore a cut", Edit::Restore { media: MediaId(p.media), from: p.from, to: p.to, at: p.at })
     }
 
     #[tool(description = "Propose splitting clips at a timeline time (seconds), or every clip under it when no clips are given.")]
     fn split_clips(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<Split>) -> Result<CallToolResult, ErrorData> {
         let clips = p.clips.unwrap_or_default().into_iter().map(ClipId).collect();
-        self.propose_edit(&context, p.label, "Split", Edit::Split { at: p.at, clips })
+        self.propose_edit(&context, p.short, p.label, "Split", Edit::Split { at: p.at, clips })
     }
 
     #[tool(description = "Propose removing clips. With ripple, their time is taken out of every track and later clips move up.")]
     fn delete_clips(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<DeleteClips>) -> Result<CallToolResult, ErrorData> {
         let clips = p.clips.into_iter().map(ClipId).collect();
         let default = if p.ripple { "Ripple delete" } else { "Delete" };
-        self.propose_edit(&context, p.label, default, Edit::Delete { clips, ripple: p.ripple })
+        self.propose_edit(&context, None, p.label, default, Edit::Delete { clips, ripple: p.ripple })
     }
 
     #[tool(description = "Propose moving one edge of a clip to a timeline time (seconds). It stops at the media's ends and at neighbouring clips.")]
@@ -2111,19 +2501,19 @@ impl Tools {
             EdgeParam::Start => Edge::Start,
             EdgeParam::End => Edge::End,
         };
-        self.propose_edit(&context, p.label, "Trim", Edit::Trim { clip: ClipId(p.clip), edge, to: p.to })
+        self.propose_edit(&context, None, p.label, "Trim", Edit::Trim { clip: ClipId(p.clip), edge, to: p.to })
     }
 
     #[tool(description = "Propose moving clips by some seconds (negative is earlier), and onto another track if given. They stop against other clips.")]
     fn move_clips(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<MoveClips>) -> Result<CallToolResult, ErrorData> {
         let clips = p.clips.into_iter().map(ClipId).collect();
-        self.propose_edit(&context, p.label, "Move", Edit::Move { clips, by: p.by, track: p.track.map(TrackId) })
+        self.propose_edit(&context, None, p.label, "Move", Edit::Move { clips, by: p.by, track: p.track.map(TrackId) })
     }
 
     #[tool(description = "Propose changing how loud clips are: their volume in decibels, and fades at their ends, such as music brought down under speech or faded out at the end.")]
     fn set_volume(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<SetVolume>) -> Result<CallToolResult, ErrorData> {
         let clips = p.clips.into_iter().map(ClipId).collect();
-        self.propose_edit(&context, p.label, "Change volume", Edit::SetLevel { clips, gain: p.volume, fade_in: p.fade_in, fade_out: p.fade_out, at: None })
+        self.propose_edit(&context, None, p.label, "Change volume", Edit::SetLevel { clips, gain: p.volume, fade_in: p.fade_in, fade_out: p.fade_out, at: None })
     }
 
     #[tool(description = "Propose changing where and how clips' pictures are drawn: position, size, turn, opacity and crop. For picture in picture, punch-ins, split screens and see-through overlays. Clips on tracks listed first in get_timeline are drawn over those on later ones. Check the result with get_frames.")]
@@ -2131,7 +2521,7 @@ impl Tools {
         let clips = p.clips.into_iter().map(ClipId).collect();
         let crop = CropChange { left: p.crop.left, top: p.crop.top, right: p.crop.right, bottom: p.crop.bottom };
         let change = PlacementChange { x: p.x, y: p.y, scale: p.scale, rotation: p.rotation, opacity: p.opacity, crop };
-        self.propose_edit(&context, p.label, "Change the picture", Edit::Place { clips, change, reset: p.reset, at: None })
+        self.propose_edit(&context, None, p.label, "Change the picture", Edit::Place { clips, change, reset: p.reset, at: None })
     }
 
     #[tool(description = "Propose making something about clips change as they play, with keyframes: a slow push in (scale 1 to 1.15), a pan, a title that slides in, a picture that fades, music that dips under speech. It holds its first value before the first keyframe and its last after the last. set_picture, set_colour and set_volume take a property's keyframes off when they set it. Check it with get_frames at a few times.")]
@@ -2139,7 +2529,7 @@ impl Tools {
         let clips = p.clips.into_iter().map(ClipId).collect();
         let key = |k: KeyframeParam| NewKey { at: k.at, value: k.value, ease: k.ease };
         let changes = p.animations.into_iter().map(|a| Animation { prop: a.property, keys: a.keyframes.into_iter().map(key).collect() }).collect();
-        self.propose_edit(&context, p.label, "Animate", Edit::Animate { clips, changes })
+        self.propose_edit(&context, None, p.label, "Animate", Edit::Animate { clips, changes })
     }
 
     #[tool(description = "Propose changing clips' colours: exposure, contrast, bright and dark parts, warmth, tint and saturation. For shots that are too dark, too blue, or don't match the ones beside them. Look at them with get_frames before and after.")]
@@ -2156,13 +2546,13 @@ impl Tools {
             saturation: or(p.saturation),
             lut: None,
         };
-        self.propose_edit(&context, p.label, "Change the colour", Edit::Grade { clips, change, reset: false, at: None })
+        self.propose_edit(&context, None, p.label, "Change the colour", Edit::Grade { clips, change, reset: false, at: None })
     }
 
     #[tool(description = "Propose laying a video or still image from the project over what is on the timeline at a time, on a track above it, moving nothing. It fills the frame at first: get_timeline shows the new clip, and set_picture makes it smaller or moves it. A video's sound plays too; set_volume turns it down.")]
     fn place_on_top(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<PlaceOnTop>) -> Result<CallToolResult, ErrorData> {
         let edit = Edit::Overlay { media: MediaId(p.media), at: p.at, from: p.from, length: p.length };
-        self.propose_edit(&context, p.label, "Add on top", edit)
+        self.propose_edit(&context, p.short, p.label, "Add on top", edit)
     }
 
     #[tool(description = "Propose adding words on screen at a time, on a track above what is there: a title, a card that covers the picture, a lower third naming someone, or a caption. get_timeline then shows it as a clip with a title and no media: set_title changes it, set_picture moves, turns or fades it, and trim_clip changes how long it shows. Check it with get_frames.")]
@@ -2179,14 +2569,14 @@ impl Tools {
             Err(why) => return refuse(why),
         };
         let change = PlacementChange { x: p.x, y: p.y, ..Default::default() };
-        self.propose_edit(&context, p.label, "Add a title", Edit::AddTitle { at: p.at, length: p.length, style, title, change })
+        self.propose_edit(&context, p.short, p.label, "Add a title", Edit::AddTitle { at: p.at, length: p.length, style, title, change })
     }
 
     #[tool(description = "Propose changing what titles say or how they look. What isn't given stays as it is.")]
     fn set_title(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<SetTitle>) -> Result<CallToolResult, ErrorData> {
         let clips = p.clips.into_iter().map(ClipId).collect();
         match p.look.change(p.text, p.detail) {
-            Ok(change) => self.propose_edit(&context, p.label, "Change a title", Edit::SetTitle { clips, change: Box::new(change) }),
+            Ok(change) => self.propose_edit(&context, None, p.label, "Change a title", Edit::SetTitle { clips, change: Box::new(change) }),
             Err(why) => refuse(why),
         }
     }
@@ -2202,7 +2592,10 @@ impl Tools {
 
     #[tool(description = "Propose adding a card: words, a name, a link, a callout, a quote, a list or a photo from a template (see list_templates), which comes on and goes off by itself, on a track above what is there. For a script's cue, give its number: the card starts where the cue falls, and each point of a list or word of a text comes on as it is said. The result says which were heard, and its clip's id, and `cueAlsoAt` where else the cue falls when its footage is in the timeline more than once: it goes in the last of them, which is the cut when the whole recording is still before it; give `at` for another. Cards all share the project's look (set_look). get_timeline shows it as a clip with a card and no media. Check it with get_frames a second or two after it starts, and at its last beat.")]
     fn add_card(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<AddCard>) -> Result<CallToolResult, ErrorData> {
-        let Some(project) = self.staged(&context) else { return refuse("there is no project open") };
+        let project = match self.staged(&context, &Where::short(p.short)) {
+            Ok(project) => project,
+            Err(why) => return refuse(why),
+        };
         let (key, at, elsewhere) = match place_for(&project, p.script, p.cue, p.at) {
             Ok(place) => place,
             Err(why) => return refuse(why),
@@ -2226,8 +2619,8 @@ impl Tools {
         change.beats = Some(said.beats);
         let default = p.cue.map_or_else(|| "Add a card".into(), |n| format!("Card for cue {n}"));
         let edit = Edit::AddCard { at, length: Some(length), template, card: change, cue: key };
-        let result = self.propose_edit(&context, p.label, &default, edit)?;
-        let clip = self.added(&context, &project);
+        let result = self.propose_edit(&context, p.short, p.label, &default, edit)?;
+        let clip = self.added(&context, &Where::short(p.short), &project);
         Ok(with(result, json!({ "clip": clip, "at": at, "length": length, "partsComeOn": timing, "cueAlsoAt": elsewhere, "forNoCue": for_no_cue(&project, p.cue) })))
     }
 
@@ -2240,7 +2633,10 @@ impl Tools {
         let mut clips: Vec<ClipId> = p.clips.into_iter().map(ClipId).collect();
         let mut timing = None;
         if p.timing.is_some() || p.beats.is_some() {
-            let Some(project) = self.staged(&context) else { return refuse("there is no project open") };
+            let project = match self.staged(&context, &Where::Of(clips.iter().map(|c| c.0).collect())) {
+                Ok(project) => project,
+                Err(why) => return refuse(why),
+            };
             let [clip] = clips[..] else { return refuse("time one card at a time") };
             let found = project.clip(clip).and_then(|(track, c)| Some((track, c.card.as_ref()?, track.card_run(c)?)));
             let Some((track, card, run)) = found else { return refuse(format!("clip {} isn't a card", clip.0)) };
@@ -2256,7 +2652,7 @@ impl Tools {
             }
             clips = run.iter().map(|c| c.id).collect();
         }
-        let result = self.propose_edit(&context, p.label, "Change a card", Edit::SetCard { clips, change })?;
+        let result = self.propose_edit(&context, None, p.label, "Change a card", Edit::SetCard { clips, change })?;
         Ok(match timing {
             Some(timing) => with(result, json!({ "partsComeOn": timing })),
             None => result,
@@ -2269,7 +2665,10 @@ impl Tools {
         Use the colours accent, ink and panel, so it matches the project's cards. Bring things on one after the other as they are talked about: get_transcript says when. The whole scene fades in and out by itself. \
         Then look at it with get_frames at a few times, the last included, and put right what the result says is wrong (`textOverTheEdge`, `changesAfterItEnds`), or what overlaps, runs off the frame or is too small with set_scene.")]
     fn add_scene(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<AddScene>) -> Result<CallToolResult, ErrorData> {
-        let Some(project) = self.staged(&context) else { return refuse("there is no project open") };
+        let project = match self.staged(&context, &Where::short(p.short)) {
+            Ok(project) => project,
+            Err(why) => return refuse(why),
+        };
         let (key, at, elsewhere) = match place_for(&project, p.script, p.cue, p.at) {
             Ok(place) => place,
             Err(why) => return refuse(why),
@@ -2284,14 +2683,17 @@ impl Tools {
         let default = p.cue.map_or_else(|| "Add a scene".into(), |n| format!("Scene for cue {n}"));
         let notes = scene_notes(&project, &scene, p.length);
         let edit = Edit::AddScene { at, length: p.length, scene: Box::new(scene), cue: key };
-        let result = self.propose_edit(&context, p.label, &default, edit)?;
-        let clip = self.added(&context, &project);
+        let result = self.propose_edit(&context, p.short, p.label, &default, edit)?;
+        let clip = self.added(&context, &Where::short(p.short), &project);
         Ok(with(with(result, json!({ "clip": clip, "at": at, "length": p.length, "cueAlsoAt": elsewhere, "forNoCue": for_no_cue(&project, p.cue) })), notes))
     }
 
     #[tool(description = "Propose changing a scene: layers to draw anew or add, layers to take out, its backdrop, or how it fades. Give a changed layer whole, as get_scene has it. trim_clip changes how long it shows.")]
     fn set_scene(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<SetScene>) -> Result<CallToolResult, ErrorData> {
-        let Some(project) = self.staged(&context) else { return refuse("there is no project open") };
+        let project = match self.staged(&context, &Where::Of(vec![p.clip])) {
+            Ok(project) => project,
+            Err(why) => return refuse(why),
+        };
         let clip = ClipId(p.clip);
         let Some((now, length)) = project.clip(clip).and_then(|(_, c)| Some((c.scene.as_ref()?, c.duration.as_secs_f64()))) else {
             return refuse(format!("clip {} isn't a scene", p.clip));
@@ -2303,13 +2705,16 @@ impl Tools {
             Ok(scene) => scene_notes(&project, &scene, length),
             Err(why) => return refuse(why),
         };
-        let result = self.propose_edit(&context, p.label, "Change a scene", Edit::SetScene { clip, change: Box::new(change) })?;
+        let result = self.propose_edit(&context, None, p.label, "Change a scene", Edit::SetScene { clip, change: Box::new(change) })?;
         Ok(with(result, notes))
     }
 
     #[tool(description = "A scene in full, as it would be with your proposed changes applied: its layers with all their values, as add_scene takes them. Reading only.")]
     fn get_scene(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<GetScene>) -> Result<CallToolResult, ErrorData> {
-        let Some(project) = self.staged(&context) else { return refuse("there is no project open") };
+        let project = match self.staged(&context, &Where::Of(vec![p.clip])) {
+            Ok(project) => project,
+            Err(why) => return refuse(why),
+        };
         match project.clip(ClipId(p.clip)).and_then(|(_, c)| Some((c, c.scene.as_ref()?))) {
             Some((c, scene)) => ok(json!({ "start": secs(c.start), "end": secs(c.end()), "scene": scene })),
             None => refuse(format!("clip {} isn't a scene", p.clip)),
@@ -2337,25 +2742,16 @@ impl Tools {
             return refuse("say what to change about the look");
         }
         let clips = p.clips.into_iter().map(ClipId).collect();
-        self.propose_edit(&context, p.label, "Change the look of cards", Edit::SetLook { clips, change, shared: p.shared })
+        self.propose_edit(&context, None, p.label, "Change the look of cards", Edit::SetLook { clips, change, shared: p.shared })
     }
 
     #[tool(description = "Propose subtitles for everything said on the timeline, from the transcripts; or when there are some, bring them up to date after changes to the cut, leaving lines it didn't touch as they are. Make them once the cut is settled. Then read them with get_subtitles and put names and misheard words right with fix_subtitles.")]
     fn make_subtitles(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<MakeSubtitles>) -> Result<CallToolResult, ErrorData> {
-        let Some(project) = self.staged(&context) else { return refuse("there is no project open") };
-        // Asked for one by one, so that those never asked for are, and the
-        // agent hears why the others aren't there.
-        let mut found = subtitles::Transcripts::new();
-        let mut pending = Vec::new();
-        for id in subtitles::media_heard(&project) {
-            let Some(m) = project.media.get(&id) else { continue };
-            match self.transcript(&m.path) {
-                Ok(t) => {
-                    found.insert(id, t);
-                }
-                Err(why) => pending.push(format!("{}: {why}", m.path.file_name().unwrap_or(m.path.as_os_str()).to_string_lossy())),
-            }
-        }
+        let project = match self.staged(&context, &Where::short(p.short)) {
+            Ok(project) => project,
+            Err(why) => return refuse(why),
+        };
+        let (found, pending) = self.heard_in(&project);
         if !pending.is_empty() {
             return refuse(format!("some of what is heard isn't transcribed. {}", pending.join("; ")));
         }
@@ -2364,12 +2760,15 @@ impl Tools {
             return refuse(if project.subtitles().is_some() { "the subtitles already match the cut" } else { "nothing is said on the timeline" });
         }
         let default = if project.subtitles().is_some() && !p.start_again { "Update the subtitles" } else { "Make subtitles" };
-        self.propose_edit(&context, p.label, default, update.edit(p.start_again))
+        self.propose_edit(&context, p.short, p.label, default, update.edit(p.start_again))
     }
 
     #[tool(description = "The subtitles as they would be with your proposed changes applied: each line's id, start and end in timeline seconds, and text. How they look is in get_timeline: set_title and set_picture, given any one line, change the look and place of them all.")]
     fn get_subtitles(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<GetSubtitles>) -> Result<CallToolResult, ErrorData> {
-        let Some(project) = self.staged(&context) else { return refuse("there is no project open") };
+        let project = match self.staged(&context, &Where::short(p.short)) {
+            Ok(project) => project,
+            Err(why) => return refuse(why),
+        };
         let Some((track, _)) = project.subtitles() else { return refuse("there are no subtitles yet; make_subtitles makes them") };
         let (from, to) = (p.from.unwrap_or(f64::MIN), p.to.unwrap_or(f64::MAX));
         let lines = track.clips.iter().filter(|c| c.end().as_secs_f64() > from && c.start.as_secs_f64() < to);
@@ -2384,23 +2783,26 @@ impl Tools {
     #[tool(description = "Propose changing what subtitles say, such as a name the transcript misheard. Give every line that needs it at once. The words stay right when make_subtitles brings the lines up to date later.")]
     fn fix_subtitles(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<FixSubtitles>) -> Result<CallToolResult, ErrorData> {
         let lines = p.lines.into_iter().map(|l| (ClipId(l.id), l.text)).collect();
-        self.propose_edit(&context, p.label, "Fix subtitles", Edit::WordSubtitles { lines })
+        self.propose_edit(&context, None, p.label, "Fix subtitles", Edit::WordSubtitles { lines })
     }
 
     #[tool(description = "Propose splitting a subtitle in two after some of its words.")]
     fn split_subtitle(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<SplitSubtitle>) -> Result<CallToolResult, ErrorData> {
-        let Some(project) = self.staged(&context) else { return refuse("there is no project open") };
+        let project = match self.staged(&context, &Where::Of(vec![p.id])) {
+            Ok(project) => project,
+            Err(why) => return refuse(why),
+        };
         let clip = ClipId(p.id);
         let at = self.desk.transcripts().and_then(|t| {
             let (found, _) = crate::subtitles::gather(&project, t);
             subtitles::split_time(&project, &found, project.clip(clip)?.1, p.words)
         });
-        self.propose_edit(&context, p.label, "Split a subtitle", Edit::SplitSubtitle { clip, words: p.words, at })
+        self.propose_edit(&context, None, p.label, "Split a subtitle", Edit::SplitSubtitle { clip, words: p.words, at })
     }
 
     #[tool(description = "Propose making one subtitle of two or more that follow each other. Keep lines to two rows.")]
     fn join_subtitles(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<JoinSubtitles>) -> Result<CallToolResult, ErrorData> {
-        self.propose_edit(&context, p.label, "Join subtitles", Edit::JoinSubtitles { clips: p.ids.into_iter().map(ClipId).collect() })
+        self.propose_edit(&context, None, p.label, "Join subtitles", Edit::JoinSubtitles { clips: p.ids.into_iter().map(ClipId).collect() })
     }
 
     #[tool(description = "Propose how clips come on at their start or go off at their end: a dissolve, a dip through a colour, a wipe, a push, or a plain cut. Between two clips that meet it runs either side of the cut, showing and playing a little of what was cut off each. Their sound fades along with it, on audio tracks too, which crossfades music. A clip with nothing beside it fades in from, or out to, what is below. Straight cuts suit most edits: keep transitions for changes of subject or time.")]
@@ -2428,35 +2830,44 @@ impl Tools {
         };
         let clips = p.clips.into_iter().map(ClipId).collect();
         let transition = kind.map(|kind| NewTransition { kind, length: p.length, direction, color });
-        self.propose_edit(&context, p.label, "Change a transition", Edit::SetTransition { clips, edge, transition })
+        self.propose_edit(&context, None, p.label, "Change a transition", Edit::SetTransition { clips, edge, transition })
     }
 
     #[tool(description = "Propose playing clips faster, slower or backwards, voices at their own pitch. The same part of the media plays, so the clips get shorter or longer, and what follows moves along on every track. Name a clip's detached sound with it, so both change together. A speed of 0 in get_timeline is a freeze frame, which has none to change.")]
     fn set_speed(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<SetSpeed>) -> Result<CallToolResult, ErrorData> {
         let clips = p.clips.into_iter().map(ClipId).collect();
-        self.propose_edit(&context, p.label, "Change speed", Edit::SetSpeed { clips, speed: p.speed, reverse: p.reverse, ripple: !p.keep_the_rest })
+        self.propose_edit(&context, None, p.label, "Change speed", Edit::SetSpeed { clips, speed: p.speed, reverse: p.reverse, ripple: !p.keep_the_rest })
     }
 
     #[tool(description = "Propose holding one frame of a video on screen for a while, silently, before it plays on. Everything after moves along; music playing across it goes on.")]
     fn freeze_frame(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<FreezeFrame>) -> Result<CallToolResult, ErrorData> {
-        self.propose_edit(&context, p.label, "Freeze frame", Edit::Freeze { at: p.at, length: p.length, clip: p.clip.map(ClipId) })
+        self.propose_edit(&context, p.short, p.label, "Freeze frame", Edit::Freeze { at: p.at, length: p.length, clip: p.clip.map(ClipId) })
     }
 
     #[tool(description = "Propose renaming a track, muting its sound or hiding its picture. Only the user locks and unlocks tracks; what is on a locked track can't be changed.")]
     fn set_track(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<SetTrack>) -> Result<CallToolResult, ErrorData> {
         let edit = Edit::SetTrack { track: TrackId(p.track), name: p.name, muted: p.muted, hidden: p.hidden, locked: None };
-        self.propose_edit(&context, p.label, "Change a track", edit)
+        self.propose_edit(&context, None, p.label, "Change a track", edit)
     }
 
     #[tool(description = "Give your open changeset a title the user will see, e.g. \"Cut the silences\".")]
     fn name_changeset(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<NameChangeset>) -> Result<CallToolResult, ErrorData> {
         let caller = caller(&context);
+        let mut result = ok(json!({ "title": p.title }));
         self.desk.with_session(&mut |session| {
-            let id = open_changeset(session, &caller).unwrap_or_else(|| session.open_changeset(&p.title, &caller.name));
-            let _ = session.rename_changeset(id, &p.title);
+            let place = match find_place(session, &caller, &Where::short(p.short)) {
+                Ok(place) => place,
+                Err(why) => {
+                    result = refuse(why);
+                    return Changed::Nothing;
+                }
+            };
+            if let Ok(id) = place.changeset.map_or_else(|| session.open_changeset_on(place.on, &p.title, &caller.name), Ok) {
+                let _ = session.rename_changeset(id, &p.title);
+            }
             Changed::Changesets
         });
-        ok(json!({ "title": p.title }))
+        result
     }
 }
 
@@ -2479,6 +2890,8 @@ impl ServerHandler for Tools {
                  Put other words on screen with add_title. \
                  Subtitle what is said with make_subtitles once the cut is settled, and correct misheard words with fix_subtitles. \
                  Soften a change of subject with set_transition. \
+                 For shorts, vertical videos made from the best moments of the full one: read what is said, choose moments that make sense alone, propose each with make_short, \
+                 and show the right part of the picture with set_framing. list_shorts lists them, and `short` says which one a tool is for. \
                  Changes you ask for are proposals: they go into your changeset, which the user reviews and applies in \
                  Montague. Prefer cut_media_ranges for removing material, since media time stays right as the timeline changes.",
             )

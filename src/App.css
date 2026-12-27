@@ -851,6 +851,17 @@ input.timecode {
   font-variant-numeric: tabular-nums;
 }
 
+/* One the agent proposes, not kept yet. */
+.tl-tabs .proposed-short span {
+  border-bottom: 1px dashed currentColor;
+}
+
+.tl-tabs .find-shorts {
+  flex: none;
+  height: 22px;
+  margin-left: auto;
+}
+
 .tl-tabs input {
   flex: none;
   align-self: center;
@@ -1651,6 +1662,19 @@ input.timecode {
   margin-left: auto;
   color: var(--warn);
   white-space: nowrap;
+}
+
+.new-short > p {
+  margin: 0;
+  padding: 6px 10px 0;
+}
+
+.new-short > p.warn {
+  color: var(--warn);
+}
+
+.new-short .changeset-actions {
+  margin-top: 8px;
 }
 
 .changeset-actions {

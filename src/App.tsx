@@ -5,10 +5,10 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow, Window } from "@tauri-apps/api/window";
 import { ask, open, save } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
-import { duration as projectDuration, formatTime, isDrawn, FLICKS_PER_SECOND, fps as rateFps, baseName, projectName, secs, Snapshot, type Copied, type Edit, type Media, type Project, type ScriptDoc, type Transition, markerTimes, clipName, timelines, type TitleStyle } from "./project";
+import { duration as projectDuration, formatTime, isDrawn, FLICKS_PER_SECOND, fps as rateFps, baseName, projectName, secs, Snapshot, type Copied, type Edit, type Media, type Project, type ScriptDoc, type Transition, markerTimes, clipName, timelines, canMake, keepShort, type TitleStyle } from "./project";
 import { Timeline, type Drop } from "./Timeline";
 import { TimelineTabs } from "./TimelineTabs";
-import { ReviewBar } from "./ReviewBar";
+import { NewShortBar, ReviewBar } from "./ReviewBar";
 import { CARRIES, useAway, useCarryIn, type Carry, type Panel } from "./panels";
 import { SHOW_PROPOSAL, sameMoment, useNewSession, useReview, type Focus } from "./review";
 import { followShared, useShared } from "./shared";
@@ -143,6 +143,12 @@ const firstCutPrompt = (script: ScriptDoc) =>
 
 Read it and say what each cue is. Line it up with the takes, choose the best take of every line, and assemble them in script order. Make a card for each text and card cue, and draw a scene for each illustration cue that text and shapes can show. Then tell me which lines have no good take, which shots I still need to supply, and anything else you weren't sure about.`;
 
+const FIND_SHORTS = `Find the best shorts in this video.
+
+Read everything that is said in the full video and propose three, or fewer if there aren't three good ones. A good short makes sense to someone who hasn't seen the video, catches them with its first line, makes one point, and ends when it is made. Keep each under a minute, starting and ending on whole sentences. It can join parts from different places, and a strong line from later can open it.
+
+Make each with make_short and check what is said in it. Then look at a frame from every shot in it, and frame it so that what matters is in the picture. Finish by telling me in a line or two why you picked each.`;
+
 /// The main window, or with `panel` just that panel, in a window of its own.
 /// What the user is doing is shared between them (see shared.ts); what comes
 /// of it, such as telling the player where to loop, the main one sees to.
@@ -241,8 +247,9 @@ function App({ panel }: { panel?: Panel }) {
   const hasClips = duration > 0;
   /// A part of the full video is marked, to make a short from.
   const marked = on === null && (marks.in !== null || marks.out !== null) && Math.min(marks.out ?? duration, duration) > (marks.in ?? 0);
+  /// The full video has something in it to find shorts in.
+  const sayable = project !== undefined && timelines(project)[0].tracks.some((t) => t.clips.length > 0);
   const name = projectName(snapshot?.path ?? null);
-  const { view, toggle: toggleZoom } = useView(holeRef, project?.settings ?? null, main && previewHost === "main" && page === "edit");
 
   // Changeset ids are only unique within a session.
   const session = snapshot?.session ?? null;
@@ -257,7 +264,7 @@ function App({ panel }: { panel?: Panel }) {
   // the timeline as it would be. That one also plays, so it only comes up
   // unasked when there's nothing to interrupt.
   const onlyAdds = review !== null && !review.removed.length && (review.added.length > 0 || review.rearranged || review.adjusted > 0);
-  const proposedShown = review !== null && (picked?.key === reviewKey ? picked.proposed : onlyAdds && (review.asked || !hasClips));
+  const proposedShown = review !== null && (review.makes || (picked?.key === reviewKey ? picked.proposed : onlyAdds && (review.asked || !hasClips)));
   const changes = useMemo(
     () => review && (proposedShown ? { kind: "added" as const, spans: review.added } : { kind: "removed" as const, spans: review.removed }),
     [review, proposedShown],
@@ -265,6 +272,10 @@ function App({ panel }: { panel?: Panel }) {
   /// The project on the timeline and in the preview: as it is, or as the
   /// shown proposals would leave it.
   const shown = proposedShown && review ? review.after : project;
+  const making = review?.makes ? review.changeset : null;
+  /// Where the playhead was when a proposed short took the timeline's place.
+  const [cameFrom, setCameFrom] = useShared<number | null>("review.from", null);
+  const { view, toggle: toggleZoom } = useView(holeRef, shown?.settings ?? null, main && previewHost === "main" && page === "edit");
   const shownDuration = shown ? projectDuration(shown) : 0;
   const playable = shownDuration > 0;
   useEffect(() => setEnd(shownDuration), [shownDuration]);
@@ -272,10 +283,12 @@ function App({ panel }: { panel?: Panel }) {
   /// act on it out of sight, at the same moment or at `at`. Says whether it
   /// was away.
   const showCurrent = useCallback((at?: number) => {
-    const { proposedShown, reviewKey } = latest.current;
-    if (proposedShown) setPicked({ key: reviewKey, proposed: false, at });
+    const { proposedShown, reviewKey, making } = latest.current;
+    if (making) hideReview(making.id);
+    // With a new short put away, nothing is under review.
+    if (proposedShown) setPicked({ key: making ? "" : reviewKey, proposed: false, at });
     return proposedShown;
-  }, [setPicked]);
+  }, [setPicked, hideReview]);
   /// The pick whose moment has been gone to: it is only for that once.
   const wentTo = useRef(picked);
   /// What the preview was last told to play.
@@ -293,6 +306,7 @@ function App({ panel }: { panel?: Panel }) {
     // stop playing.
     if (last?.session === session && last.on !== on) {
       wentTo.current = picked;
+      setCameFrom(null);
       moveTo(arrived.current);
       invoke("project_play", { changeset: null, proposal: null, at: arrived.current }).catch((e) => setError(String(e)));
       return;
@@ -301,11 +315,16 @@ function App({ panel }: { panel?: Panel }) {
     const from = last?.session === session ? last.project : shown;
     const to = picked !== wentTo.current && picked?.key === reviewKey ? picked.at : undefined;
     wentTo.current = picked;
-    const at = to ?? sameMoment(from, shown, position().time);
+    // A new short plays from its start, and leaves the playhead where it was.
+    const { cameFrom } = latest.current;
+    const back = making ? 0 : last?.session === session ? cameFrom : null;
+    if (making) setCameFrom(cameFrom ?? position().time);
+    else if (cameFrom !== null) setCameFrom(null);
+    const at = to ?? back ?? sameMoment(from, shown, position().time);
     moveTo(at);
     const focus = proposedShown ? review!.focus : { changeset: null, proposal: null };
     invoke("project_play", { ...focus, at }).catch((e) => setError(String(e)));
-  }, [main, session, on, shown, proposedShown, reviewKey, review, picked]);
+  }, [main, session, on, shown, proposedShown, reviewKey, review, making, picked, setCameFrom]);
   useEffect(() => {
     if (!main) return;
     const asked = listen<Focus>(SHOW_PROPOSAL, (e) => {
@@ -313,7 +332,7 @@ function App({ panel }: { panel?: Panel }) {
       // Its own timeline first, if there still is one.
       const { snapshot, openTimeline } = latest.current;
       const changeset = snapshot?.changesets.find((c) => c.id === e.payload.changeset);
-      if (changeset && (changeset.on === null || snapshot!.project.shorts.some((s) => s.id === changeset.on))) openTimeline(changeset.on);
+      if (changeset && !changeset.makes && (changeset.on === null || snapshot!.project.shorts.some((s) => s.id === changeset.on))) openTimeline(changeset.on);
       showReview(e.payload);
     });
     return () => {
@@ -530,7 +549,7 @@ function App({ panel }: { panel?: Panel }) {
     const { opening, snapshot } = latest.current;
     const key = leftKey(snapshot?.session ?? null, snapshot?.project.on ?? null);
     // With one still on its way, this one's has been noted.
-    if (!opening) setLeft((l) => ({ ...l, [key]: { ...l[key], at: position().time } }));
+    if (!opening) setLeft((l) => ({ ...l, [key]: { ...l[key], at: latest.current.cameFrom ?? position().time } }));
     setOpening({ to });
     if (position().playing) invoke("preview_pause").catch(fail);
   };
@@ -540,7 +559,8 @@ function App({ panel }: { panel?: Panel }) {
   };
   /// Opens a timeline where it was left.
   const openTimeline = (to: number | null) => {
-    const { opening, snapshot, left } = latest.current;
+    const { opening, snapshot, left, making } = latest.current;
+    if (making) showCurrent();
     if (to === (opening ? opening.to : (snapshot?.project.on ?? null))) return;
     const at = left[leftKey(snapshot?.session ?? null, to)]?.at ?? 0;
     leave(to);
@@ -818,7 +838,7 @@ function App({ panel }: { panel?: Panel }) {
     if (before?.session !== session || before.on === on) return;
     const [from, to] = [leftKey(session, before.on), leftKey(session, on)];
     const there = left[to];
-    const at = opening ? left[from]?.at : position().time;
+    const at = opening ? left[from]?.at : (cameFrom ?? position().time);
     arrived.current = there?.at ?? 0;
     // An edit or Undo opened it, with the playhead where this one's was.
     if (opening?.at === undefined) {
@@ -1009,6 +1029,7 @@ function App({ panel }: { panel?: Panel }) {
     add_audio_track: () => edit({ kind: "addTrack", track: "audio" }),
     new_short: newShort,
     make_short: makeShort,
+    find_shorts: () => findShorts(),
     delete_short: () => {
       const short = latest.current.snapshot?.project.on;
       if (short !== undefined) removeShort(short);
@@ -1053,8 +1074,8 @@ function App({ panel }: { panel?: Panel }) {
       .then((w) => w?.setFocus())
       .catch(fail);
   };
-  const latest = useRef({ snapshot, selection, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, writing, useProxies, safeAreas, settings, dialog, covered, proposedShown, reviewKey, playable, shownDuration, left, opening, openTimeline, marked });
-  latest.current = { snapshot, selection, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, writing, useProxies, safeAreas, settings, dialog, covered, proposedShown, reviewKey, playable, shownDuration, left, opening, openTimeline, marked };
+  const latest = useRef({ snapshot, selection, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, writing, useProxies, safeAreas, settings, dialog, covered, proposedShown, reviewKey, playable, shownDuration, left, opening, openTimeline, marked, making, cameFrom });
+  latest.current = { snapshot, selection, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, writing, useProxies, safeAreas, settings, dialog, covered, proposedShown, reviewKey, playable, shownDuration, left, opening, openTimeline, marked, making, cameFrom };
 
   useEffect(() => {
     const changes = listen<Snapshot>("project://changed", (e) => applySnapshot(e.payload));
@@ -1325,6 +1346,8 @@ function App({ panel }: { panel?: Panel }) {
   /// Has the agent build a first cut from a script, in a conversation of
   /// its own, with the panel open on it.
   const buildFirstCut = (script: ScriptDoc) => askAgent(firstCutPrompt(script));
+  /// Has it propose shorts, each to keep or turn down.
+  const findShorts = () => askAgent(FIND_SHORTS);
   const askAgent = async (prompt: string) => {
     try {
       const conversation = await invoke<number>("agent_new_conversation");
@@ -1353,7 +1376,7 @@ function App({ panel }: { panel?: Panel }) {
     if (!project) return [];
     const theme = loadTheme();
     const timeline = !writing;
-    const usable: Record<string, boolean> = { select_all: timeline, undo: !!snapshot?.undo, redo: !!snapshot?.redo, export: hasClips && exporting === null, play: playable, split: hasClips, freeze: hasClips, make_subtitles: hasClips, delete: selection.size > 0, ripple_delete: selection.size > 0, copy: timeline && selection.size > 0, cut: timeline && selection.size > 0, duplicate: selection.size > 0, paste: timeline && clipboard !== null, paste_insert: clipboard !== null, detach_sound: selectedVideoWithSound, delete_short: on !== null, make_short: marked };
+    const usable: Record<string, boolean> = { select_all: timeline, undo: !!snapshot?.undo, redo: !!snapshot?.redo, export: hasClips && exporting === null, play: playable, split: hasClips, freeze: hasClips, make_subtitles: hasClips, delete: selection.size > 0, ripple_delete: selection.size > 0, copy: timeline && selection.size > 0, cut: timeline && selection.size > 0, duplicate: selection.size > 0, paste: timeline && clipboard !== null, paste_insert: clipboard !== null, detach_sound: selectedVideoWithSound, delete_short: on !== null, make_short: marked, find_shorts: sayable };
     const act = (id: string) => () => {
       if (!main && DIALOG_ACTIONS.has(id)) return inMain(id);
       if (page === "script" && TIMELINE_ACTIONS.has(id)) setPage("edit");
@@ -1488,6 +1511,7 @@ function App({ panel }: { panel?: Panel }) {
               project={project}
               selection={selection}
               away={proposedShown}
+              making={making !== null}
               tried={tried}
               onTry={attempt}
               onPlace={place}
@@ -1504,7 +1528,7 @@ function App({ panel }: { panel?: Panel }) {
 <section className="timeline-pane" aria-label="Timeline">
             {snapshot && shown && (
               <Timeline
-                tabs={<TimelineTabs key={session} project={snapshot.project} solo={!main} marked={marked} onOpen={openTimeline} onNew={marked ? makeShort : newShort} onRename={renameShort} onRemove={removeShort} />}
+                tabs={<TimelineTabs key={session} project={snapshot.project} solo={!main} marked={marked} proposed={changesets.filter(canMake)} shown={making?.id ?? null} onProposed={(id) => showReview({ changeset: id, proposal: null })} onFind={sayable ? findShorts : undefined} onOpen={openTimeline} onNew={marked ? makeShort : newShort} onRename={renameShort} onRemove={removeShort} />}
                 project={shown}
                 duration={shownDuration}
                 fps={fps}
@@ -1514,7 +1538,7 @@ function App({ panel }: { panel?: Panel }) {
                 onEdit={edit}
                 onTransition={showTransition}
                 marks={marks}
-                fitKey={`${snapshot.path ?? ""} ${on}`}
+                fitKey={`${snapshot.path ?? ""} ${shown.on ?? null}`}
                 cuts={snapshot.cuts}
                 changes={changes}
                 picture={proposedShown}
@@ -1606,7 +1630,9 @@ function App({ panel }: { panel?: Panel }) {
                   </>
                 }
                 notice={
-                  review && (
+                  making ? (
+                    <NewShortBar changeset={making} onKeep={() => keepShort(making).catch(fail)} onReject={() => invoke("changeset_reject", { id: making.id }).catch(fail)} onHide={() => showCurrent()} />
+                  ) : review && (
                     <ReviewBar
                       review={review}
                       proposed={proposedShown}

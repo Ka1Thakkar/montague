@@ -19,6 +19,7 @@
 //!   end_to_end -- --ignored claude_code_cuts`.
 //! - `a_real_agent_makes_the_cards_a_script_asks_for` has it build a first cut
 //!   of the script in `MONTAGUE_E2E_SCRIPT`, read out word for word.
+//! - `a_real_agent_finds_three_shorts` has it find shorts in the same.
 
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
@@ -539,6 +540,80 @@ fn read_out(script: &montague_lib::script::Script) -> Transcript {
     Transcript { language: "en".into(), model: "cached".into(), segments }
 }
 
+/// A project with only a script being read out in it, and the server that lets
+/// an agent at it.
+struct ReadOut {
+    name: &'static str,
+    desk: Arc<TestDesk>,
+    transcript: Transcript,
+    transcripts: Arc<Transcripts>,
+    server: mcp::Server,
+}
+
+const TOKEN: &str = "e2e-token";
+
+impl ReadOut {
+    async fn start(name: &'static str, source: &str) -> Self {
+        let transcript = read_out(&montague_lib::script::parse(source));
+        decode::init().unwrap();
+        let path = make_backdrop(&format!("{name}-read-out"), transcript.segments.last().expect("something spoken").end + 1.0);
+        let cache = dir().join(format!("{name}-transcripts"));
+        std::fs::create_dir_all(&cache).unwrap();
+        let key = montague_lib::index::cache_key(&path).unwrap();
+        std::fs::write(cache.join(format!("{key}.cached.json")), serde_json::to_vec(&Some(&transcript)).unwrap()).unwrap();
+        let transcripts = Transcripts::start(cache, |_| {});
+        transcripts.set_model(Some(("cached".into(), "/nowhere/model.bin".into())));
+        let desk = Arc::new(TestDesk { transcripts: Some(transcripts.clone()), ..TestDesk::default() });
+        desk.session.lock().unwrap().import(&[decode::probe(&path).unwrap()]).unwrap();
+        transcripts.request(&path);
+        assert_eq!(transcripts.wait(&path, std::time::Duration::from_secs(10)), Some(Status::Ready));
+        let callers = Arc::new(Callers::default());
+        callers.allow(TOKEN, "Agent");
+        let server = mcp::serve(desk.clone(), callers, 0).await.unwrap();
+        Self { name, desk, transcript, transcripts, server }
+    }
+
+    /// Runs the real agent with `prompt` until it is done.
+    async fn ask(&self, prompt: String) {
+        let cli = adapter::find_cli("claude").expect("Claude Code is installed");
+        let work = dir().join(format!("{}-agent-workdir", self.name));
+        std::fs::create_dir_all(&work).unwrap();
+        let config = dir().join(format!("{}-agent-mcp.json", self.name));
+        std::fs::write(&config, adapter::mcp_config(&format!("http://{}/mcp", self.server.addr), TOKEN).to_string()).unwrap();
+        let last = tokio::task::spawn_blocking(move || {
+            let connection = Connection {
+                id: "e2e".into(),
+                cli: Cli::Claude,
+                label: "Claude Code".into(),
+                folder: None,
+                model: chosen_model(),
+                effort: chosen_effort(),
+                models: Vec::new(),
+            };
+            let mut child = adapter::claude_command(&cli, &connection, &prompt, &config, None, &work).spawn().expect("start claude");
+            let mut last = None;
+            for line in std::io::BufReader::new(child.stdout.take().unwrap()).lines() {
+                for event in adapter::claude_events(&line.unwrap()) {
+                    eprintln!("{event:?}");
+                    last = Some(event);
+                }
+            }
+            let mut stderr = String::new();
+            std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
+            assert!(child.wait().unwrap().success(), "claude failed: {stderr}");
+            last
+        })
+        .await
+        .unwrap();
+        assert!(matches!(last, Some(AgentEvent::Finished { error: None, .. })), "the run didn't finish cleanly: {last:?}");
+    }
+
+    fn stop(self) {
+        self.server.stop();
+        self.transcripts.stop();
+    }
+}
+
 /// Milestone check for cue cards: one run of the real agent, asked for a
 /// first cut as the app asks, leaves a card for every text and card cue of
 /// the script in `MONTAGUE_E2E_SCRIPT`, and lists the scenes it drew. With
@@ -551,67 +626,18 @@ async fn a_real_agent_makes_the_cards_a_script_asks_for() {
         return;
     };
     assert!(ffmpeg_available(), "needs ffmpeg");
-    let cli = adapter::find_cli("claude").expect("Claude Code is installed");
     let source = std::fs::read_to_string(script).expect("the script");
-    let transcript = read_out(&montague_lib::script::parse(&source));
-    decode::init().unwrap();
-    let path = make_backdrop("read-out", transcript.segments.last().expect("something spoken").end + 1.0);
-    let cache = dir().join("cue-transcripts");
-    std::fs::create_dir_all(&cache).unwrap();
-    let key = montague_lib::index::cache_key(&path).unwrap();
-    std::fs::write(cache.join(format!("{key}.cached.json")), serde_json::to_vec(&Some(&transcript)).unwrap()).unwrap();
-    let transcripts = Transcripts::start(cache, |_| {});
-    transcripts.set_model(Some(("cached".into(), "/nowhere/model.bin".into())));
-
-    let desk = Arc::new(TestDesk { transcripts: Some(transcripts.clone()), ..TestDesk::default() });
-    let id = {
-        let mut session = desk.session.lock().unwrap();
-        session.import(&[decode::probe(&path).unwrap()]).unwrap();
-        session.add_script("Launch", &source).unwrap()
-    };
-    transcripts.request(&path);
-    assert_eq!(transcripts.wait(&path, std::time::Duration::from_secs(10)), Some(Status::Ready));
-    let callers = Arc::new(Callers::default());
-    const TOKEN: &str = "e2e-token";
-    callers.allow(TOKEN, "Agent");
-    let server = mcp::serve(desk.clone(), callers, 0).await.unwrap();
-    let addr = server.addr;
+    let read_out = ReadOut::start("cue", &source).await;
+    let desk = &read_out.desk;
+    let id = desk.session.lock().unwrap().add_script("Launch", &source).unwrap();
+    let addr = read_out.server.addr;
 
     // As the app's "Build first cut" asks.
     let prompt = format!(
         "Build a first cut from the script “Launch” (id {}).\n\nRead it and say what each cue is. Line it up with the takes, choose the best take of every line, and assemble them in script order. Make a card for each text and card cue, and draw a scene for each illustration cue that text and shapes can show. Then tell me which lines have no good take, which shots I still need to supply, and anything else you weren't sure about.",
         id.0
     );
-    let work = dir().join("cue-agent-workdir");
-    std::fs::create_dir_all(&work).unwrap();
-    let config = dir().join("cue-agent-mcp.json");
-    std::fs::write(&config, adapter::mcp_config(&format!("http://{addr}/mcp"), TOKEN).to_string()).unwrap();
-    let last = tokio::task::spawn_blocking(move || {
-        let connection = Connection {
-            id: "e2e".into(),
-            cli: Cli::Claude,
-            label: "Claude Code".into(),
-            folder: None,
-            model: chosen_model(),
-            effort: chosen_effort(),
-            models: Vec::new(),
-        };
-        let mut child = adapter::claude_command(&cli, &connection, &prompt, &config, None, &work).spawn().expect("start claude");
-        let mut last = None;
-        for line in std::io::BufReader::new(child.stdout.take().unwrap()).lines() {
-            for event in adapter::claude_events(&line.unwrap()) {
-                eprintln!("{event:?}");
-                last = Some(event);
-            }
-        }
-        let mut stderr = String::new();
-        std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
-        assert!(child.wait().unwrap().success(), "claude failed: {stderr}");
-        last
-    })
-    .await
-    .unwrap();
-    assert!(matches!(last, Some(AgentEvent::Finished { error: None, .. })), "the run didn't finish cleanly: {last:?}");
+    read_out.ask(prompt).await;
 
     // Applied as the user would, then read back.
     {
@@ -652,8 +678,49 @@ async fn a_real_agent_makes_the_cards_a_script_asks_for() {
             }
         }
     }
-    server.stop();
-    transcripts.stop();
+    read_out.stop();
     assert!(wanted > 0, "the agent found text and card cues");
     assert!(without.is_empty(), "of {wanted} text and card cues, these have no card: {without:?}");
+}
+
+/// Milestone check for finding shorts: one run of the real agent, asked as the
+/// app asks, proposes three shorts under a minute that hold only whole
+/// sentences of the script in `MONTAGUE_E2E_SCRIPT`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs a real agent: set MONTAGUE_E2E_AGENT and MONTAGUE_E2E_SCRIPT, and pass --ignored"]
+async fn a_real_agent_finds_three_shorts() {
+    let (Ok("claude"), Ok(script)) = (std::env::var("MONTAGUE_E2E_AGENT").as_deref(), std::env::var("MONTAGUE_E2E_SCRIPT")) else {
+        eprintln!("skipping: set MONTAGUE_E2E_AGENT and MONTAGUE_E2E_SCRIPT=<file>");
+        return;
+    };
+    assert!(ffmpeg_available(), "needs ffmpeg");
+    let read_out = ReadOut::start("shorts", &std::fs::read_to_string(script).expect("the script")).await;
+    // The app's own prompt, so that it is what is checked.
+    let app = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/App.tsx")).unwrap();
+    let prompt = app.split_once("const FIND_SHORTS = `").and_then(|(_, rest)| rest.split_once('`')).expect("the prompt").0;
+    read_out.ask(prompt.into()).await;
+
+    {
+        let session = read_out.desk.session.lock().unwrap();
+        let proposed: Vec<_> = session.changesets().iter().filter(|c| c.makes.is_some()).collect();
+        for c in &proposed {
+            let short = c.makes.as_ref().unwrap();
+            let project = session.staged(c.id).unwrap();
+            let clips: Vec<_> = project.tracks.iter().flat_map(|t| &t.clips).filter(|c| c.sound).collect();
+            let heard = |w: &Word| clips.iter().any(|c| (c.source_in.as_secs_f64()..c.source_out().as_secs_f64()).contains(&((w.start + w.end) / 2.0)));
+            eprintln!("{} ({:.1} s): {}", short.name, short.length, c.proposals.iter().map(|p| p.label.as_str()).collect::<Vec<_>>().join("; "));
+            assert!(short.length > 5.0 && short.length < 60.0, "{} is {} s", short.name, short.length);
+            assert!(c.proposals.iter().all(|p| p.conflict.is_none()));
+            assert!(project.subtitles().is_some(), "{} has subtitles", short.name);
+            for s in &read_out.transcript.segments {
+                let said = s.words.iter().filter(|w| heard(w)).count();
+                assert!(said == 0 || said == s.words.len(), "{} has part of a sentence: {}", short.name, s.text);
+                if said > 0 {
+                    eprintln!("   {}", s.text);
+                }
+            }
+        }
+        assert_eq!(proposed.len(), 3, "three shorts");
+    }
+    read_out.stop();
 }

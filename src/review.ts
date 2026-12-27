@@ -6,7 +6,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { emit } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useShared } from "./shared";
-import { duration, isDrawn, FLICKS_PER_SECOND, secs, shownAt, sourceOut, speedOf, type Changeset, type Clip, type Project } from "./project";
+import { canMake, duration, isDrawn, FLICKS_PER_SECOND, secs, shownAt, sourceOut, speedOf, type Changeset, type Clip, type Project } from "./project";
 
 /// A stretch of a track (timeline seconds) that only one side has.
 export type Span = { track: number; start: number; end: number };
@@ -73,6 +73,9 @@ export type Review = {
   focus: Focus;
   /// The user asked to see these, rather than them having just arrived.
   asked: boolean;
+  /// They make a new short, which is shown by itself: there is no timeline as
+  /// it is to compare it with.
+  makes: boolean;
   /// The project with the shown proposals applied.
   after: Project;
   removed: Span[];
@@ -143,9 +146,10 @@ export function useReview(session: number | null, project: Project | undefined, 
     setHidden(new Set());
   });
 
-  // Only those for the open timeline are drawn over it.
+  // Only those for the open timeline are drawn over it. A new short takes its
+  // place, so only when asked for.
   const on = project?.on ?? null;
-  const waiting = changesets.filter((c) => c.proposals.length > 0 && c.on === on);
+  const waiting = changesets.filter((c) => c.proposals.length > 0 && (c.makes ? c.id === picked?.changeset && canMake(c) : c.on === on));
   const changeset =
     waiting.find((c) => c.id === picked?.changeset && !hidden.has(c.id)) ?? waiting.filter((c) => !hidden.has(c.id)).pop() ?? null;
   const proposal = changeset?.proposals.find((p) => changeset.id === picked?.changeset && p.id === picked.proposal)?.id ?? null;
@@ -157,11 +161,16 @@ export function useReview(session: number | null, project: Project | undefined, 
     const load = async () => {
       const { project: after, withEarlier } = await invoke<{ project: Project; withEarlier: boolean }>("changeset_preview", { id: changeset.id, proposal });
       if (!alive) return;
+      const focus = { changeset: changeset.id, proposal };
+      if (changeset.makes) {
+        const length = duration(after);
+        return setReview({ changeset, on, focus, asked, makes: true, after, removed: [], added: [], rearranged: false, adjusted: 0, lengths: [length, length], withEarlier });
+      }
       const [removed, added] = [onlyIn(project, after), onlyIn(after, project)];
       const rearranged = !removed.length && !added.length && layout(project) !== layout(after);
       const lengths: [number, number] = [duration(project), duration(after)];
       const adjusted = adjustments(project, after);
-      setReview({ changeset, on, focus: { changeset: changeset.id, proposal }, asked, after, removed, added, rearranged, adjusted, lengths, withEarlier });
+      setReview({ changeset, on, focus, asked, makes: false, after, removed, added, rearranged, adjusted, lengths, withEarlier });
     };
     // A proposal that no longer fits has nothing to show; the panel says why.
     load().catch(() => alive && setReview(null));

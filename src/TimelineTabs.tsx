@@ -1,9 +1,10 @@
 // Which timeline is open: the full video's or a short's. A tab each, with how
-// long it is, and a short's can be renamed or deleted.
+// long it is, and a short's can be renamed or deleted. Shorts an agent has
+// proposed come after them, to look at before they are kept.
 
 import { useEffect, useRef, useState } from "react";
 import { Icon } from "./Icon";
-import { clock, duration, timelines, type Project } from "./project";
+import { clock, duration, timelines, type Changeset, type Project } from "./project";
 
 /// The room the menu takes, px, to keep it inside the window.
 const MENU = { width: 220, height: 66 };
@@ -12,6 +13,10 @@ export function TimelineTabs({
   project,
   solo,
   marked,
+  proposed,
+  shown,
+  onProposed,
+  onFind,
   onOpen,
   onNew,
   onRename,
@@ -22,6 +27,12 @@ export function TimelineTabs({
   solo: boolean;
   /// A part of the full video is marked, and open: a new short is made of it.
   marked: boolean;
+  /// Changesets that would make a short, and the one shown, by id.
+  proposed: Changeset[];
+  shown: number | null;
+  onProposed: (changeset: number) => void;
+  /// Has the agent look for shorts; absent with nothing to find any in.
+  onFind?: () => void;
   /// Null is the full video's.
   onOpen: (short: number | null) => void;
   onNew: () => void;
@@ -40,7 +51,7 @@ export function TimelineTabs({
 
   useEffect(() => {
     list.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [project.on, project.shorts.length]);
+  }, [project.on, project.shorts.length, shown]);
 
   useEffect(() => {
     if (!menu) return;
@@ -110,8 +121,8 @@ export function TimelineTabs({
             <button
               key={String(id)}
               role="tab"
-              aria-selected={open}
-              tabIndex={open ? 0 : -1}
+              aria-selected={open && shown === null}
+              tabIndex={open && shown === null ? 0 : -1}
               title={id === null ? name : `${name}\nDouble-click to rename`}
               onClick={() => onOpen(id)}
               onKeyDown={keys}
@@ -129,10 +140,30 @@ export function TimelineTabs({
             </button>
           ),
         )}
+        {proposed.map(({ id, makes }) => (
+          <button
+            key={`proposed-${id}`}
+            className="proposed-short"
+            role="tab"
+            aria-selected={shown === id}
+            tabIndex={shown === id ? 0 : -1}
+            title={`${makes!.name}\nProposed by the agent, not kept yet`}
+            onClick={() => onProposed(id)}
+            onKeyDown={keys}
+          >
+            <span>{makes!.name}</span>
+            <small>{clock(makes!.length)}</small>
+          </button>
+        ))}
       </div>
       <button className="ghost icon" onClick={onNew} aria-label={marked ? "New short from the marked part" : "New short"} title={marked ? "New short from the marked part" : "New short (mark a part with I and O to make it from that)"}>
         <Icon name="plus" />
       </button>
+      {onFind && (
+        <button className="ghost find-shorts" onClick={onFind} title="Have the agent propose shorts from the full video, for you to keep or reject">
+          Find shorts
+        </button>
+      )}
       {menu && (
         <div
           className="menu at"

@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use montague_lib::project::changeset::Intent;
+use montague_lib::project::changeset::{Intent, Part};
 use montague_lib::export::{Format, shorts};
 use montague_lib::project::framing::Framing;
 use montague_lib::project::session::{Copied, Edit, PlacementChange, Probe, Session, SessionError};
@@ -328,4 +328,83 @@ fn shorts_export_to_files_named_after_them() {
     let names: Vec<_> = jobs.iter().map(|(_, path)| path.to_str().unwrap()).collect();
     assert_eq!(names, ["/out/Why- a-b-.mp4", "/out/why- a-b- 2.mp4", "/out/Short.mp4", "/out/v1.5.mp4"], "and none for the empty one");
     assert!(jobs.iter().all(|(p, _)| length(p) == 2.0 && p.settings.width == 1080));
+}
+
+/// Proposes a short of `parts`, media seconds, as a changeset of its own.
+fn propose_short(s: &mut Session, name: &str, parts: &[(f64, f64)]) -> (u64, u64) {
+    let media = *s.project().media.keys().next().unwrap();
+    let c = s.open_changeset_on(None, name, "agent").unwrap();
+    let parts = parts.iter().map(|&(from, to)| Part { media, from, to }).collect();
+    let proposal = s.propose(c, "It stands alone", Intent::MakeShort { name: name.into(), parts }).unwrap();
+    (c, proposal)
+}
+
+#[test]
+fn shorts_are_proposed_and_kept_one_by_one() {
+    let mut s = Session::default();
+    s.import(&[video("talk", 20.0)]).unwrap();
+    let media = *s.project().media.keys().next().unwrap();
+    let (first, _) = propose_short(&mut s, "First", &[(12.0, 14.0), (4.0, 5.0)]);
+    let (second, making) = propose_short(&mut s, "Second", &[(6.0, 9.0)]);
+    let tighten = s.propose(second, "Tighten", Intent::CutSource { media, ranges: vec![(7.0, 8.0)] }).unwrap();
+    assert_eq!((length(s.project()), s.project().shorts.len()), (20.0, 0), "nothing changes until it is kept");
+    let made = |s: &Session, c: u64| s.changesets().iter().find(|x| x.id == c).unwrap().makes.clone().unwrap();
+    let (a, b) = (made(&s, first), made(&s, second));
+    assert_eq!((a.name.as_str(), a.length, b.name.as_str(), b.length), ("First", 3.0, "Second", 2.0));
+    assert_eq!(times(&s.staged(first).unwrap().tracks[0].clips), [(0.0, 12.0, 2.0), (2.0, 4.0, 1.0)]);
+
+    // The full video changes meanwhile: what is in each stays, less what was
+    // cut from it, and it is still the same short.
+    let c = s.open_changeset_on(None, "Cut", "agent").unwrap();
+    s.propose(c, "cut", Intent::CutSource { media, ranges: vec![(0.0, 2.0), (12.4, 12.8)] }).unwrap();
+    s.apply_changeset(c, None).unwrap();
+    assert_eq!((made(&s, first).id, made(&s, first).length), (a.id, 2.6));
+    assert_eq!(made(&s, second), b);
+
+    // One is kept, and the other still waits.
+    s.apply_changeset(first, None).unwrap();
+    s.project().validate().unwrap();
+    assert_eq!((s.project().on, length(s.project()), length(&home(&s))), (Some(a.id), 2.6, 17.6));
+    assert_eq!(made(&s, second), b);
+
+    // What follows is for the short, so without it there is nothing to apply.
+    assert!(s.apply_changeset(second, Some(&[tighten])).is_err());
+    assert_eq!(length(&home(&s)), 17.6);
+    let alone = s.preview(second, Some(tighten)).unwrap();
+    assert_eq!((alone.project.on, alone.with_earlier), (Some(b.id), true));
+    s.apply_changeset(second, Some(&[making])).unwrap();
+    assert_eq!((s.project().on, length(s.project()), s.project().shorts.len()), (Some(b.id), 3.0, 2));
+}
+
+#[test]
+fn a_proposed_short_whose_part_is_cut_no_longer_fits() {
+    let mut s = Session::default();
+    s.import(&[video("talk", 20.0)]).unwrap();
+    let media = *s.project().media.keys().next().unwrap();
+    let (short, _) = propose_short(&mut s, "Gone", &[(6.0, 9.0)]);
+    s.propose(short, "Tighten", Intent::CutSource { media, ranges: vec![(7.0, 8.0)] }).unwrap();
+    let c = s.open_changeset_on(None, "Cut", "agent").unwrap();
+    s.propose(c, "cut", Intent::CutSource { media, ranges: vec![(5.0, 10.0)] }).unwrap();
+    s.apply_changeset(c, None).unwrap();
+    let left = &s.changesets()[0];
+    assert!(left.proposals.iter().all(|p| p.conflict.is_some()), "{:?}", left.proposals);
+    assert_eq!(left.makes.as_ref().unwrap().name, "Gone");
+    assert!(s.apply_changeset(short, None).is_err());
+    s.undo().unwrap();
+    assert!(s.changesets()[0].proposals.iter().all(|p| p.conflict.is_none()));
+}
+
+#[test]
+fn a_proposed_short_takes_the_cut_rather_than_the_recording() {
+    let mut s = Session::default();
+    s.import(&[video("talk", 20.0)]).unwrap();
+    // The whole recording, and after it a cut of the same.
+    let media = *s.project().media.keys().next().unwrap();
+    let c = s.open_changeset_on(None, "Cut", "agent").unwrap();
+    s.propose(c, "again", Intent::Place { media, ranges: vec![(3.0, 5.0), (7.0, 9.0)], marks: vec![] }).unwrap();
+    s.apply_changeset(c, None).unwrap();
+    let (short, _) = propose_short(&mut s, "Once", &[(4.0, 8.0)]);
+    let clips = &s.staged(short).unwrap().tracks[0].clips;
+    let said: f64 = clips.iter().map(|c| c.duration.as_secs_f64()).sum();
+    assert_eq!(said, 2.0, "{:?}", times(clips));
 }

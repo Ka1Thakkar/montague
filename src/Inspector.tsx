@@ -45,6 +45,8 @@ type Props = {
   selection: Set<number>;
   /// The timeline shows what an agent proposes, so nothing here changes it.
   away: boolean;
+  /// What is shown is a short that was proposed, with no other side to it.
+  making: boolean;
   /// A change being dragged on the picture or slid to here.
   tried: Tried | null;
   onTry: (clip: number, placement: Placement | null) => void;
@@ -62,7 +64,7 @@ type Props = {
 
 /// With several clips selected each part starts from the first it's about,
 /// and changes only what is touched, on all of them.
-export function Inspector({ head, project, selection, away, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, onSeek, onTime, asked, onProject }: Props) {
+export function Inspector({ head, project, selection, away, making, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, onSeek, onTime, asked, onProject }: Props) {
   const all = (project?.tracks ?? []).flatMap((track) => track.clips.filter((c) => selection.has(c.id)).map((clip) => ({ clip, track })));
   const picked = all.filter(({ track }) => !track.locked);
   // Once a control has been used with the pointer, the keys go back to the
@@ -83,7 +85,7 @@ export function Inspector({ head, project, selection, away, tried, onTry, onPlac
         onChange={(e) => e.target instanceof HTMLSelectElement && release(e)}
       >
         {!project ? null : away ? (
-          <p className="insp-empty">This is the timeline as the agent would leave it. Switch it to Current to change your clips.</p>
+          <p className="insp-empty">{making ? "This short isn't yours yet. Keep it to change its clips." : "This is the timeline as the agent would leave it. Switch it to Current to change your clips."}</p>
         ) : picked.length ? (
           <Clips key={picked.map(({ clip }) => clip.id).join()} {...{ project, picked, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, onSeek, onTime, asked }} />
         ) : all.length ? (
