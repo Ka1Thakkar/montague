@@ -38,8 +38,10 @@ function score(typed: string[], name: string, more: string): number {
   let total = 0;
   for (const w of typed) {
     const at = n.indexOf(w);
+    // Where a word starts with it, even after another that has it inside.
+    const starts = (from: number): boolean => from > 0 && (/[^\p{L}\p{N}]/u.test(n[from - 1]) || starts(n.indexOf(w, from + 1)));
     if (at === 0) total += 6;
-    else if (at > 0 && /[^\p{L}\p{N}]/u.test(n[at - 1])) total += 4;
+    else if (starts(at)) total += 4;
     else if (at > 0 && w.length > 1) total += 2;
     else if (w.length > 1 && new RegExp(`(^|[^\\p{L}\\p{N}])${w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "u").test(m)) total += 1;
     else return 0;

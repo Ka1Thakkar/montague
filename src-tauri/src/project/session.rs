@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::changeset::{self, Changeset, Intent, Proposal, intent_ops};
 use super::edit;
+use super::framing::{self, Framing};
 use super::grade::{Grade, GradeChange};
 use super::keys::{Ease, Key, Prop};
 use super::model::{Clip, ClipId, Crop, CueKey, EditError, History, Level, Media, MediaId, Placement, Op, Project, ScriptDoc, ScriptId, Settings, Short, ShortId, Track, TrackId, TrackKind, Transaction};
@@ -302,6 +303,17 @@ pub enum Edit {
     /// Adds an empty timeline for a vertical video and opens it. Without a
     /// name it gets a number.
     AddShort { name: Option<String> },
+    /// Makes a short from parts of the full video, in the order they are
+    /// to play, and opens it: a copy of what is there but for subtitles
+    /// and scenes, framed for the short. Times are timeline seconds.
+    MakeShort {
+        ranges: Vec<(f64, f64)>,
+        #[serde(default)]
+        name: Option<String>,
+    },
+    /// Fits footage to a frame of another shape, in place of where it was
+    /// put and how that changed.
+    Frame { clips: Vec<ClipId>, framing: Framing },
     RenameShort { short: ShortId, name: String },
     /// Takes a short off with all on its timeline. The full video opens if
     /// it was open.
@@ -398,6 +410,7 @@ impl PlacementChange {
                 right: self.crop.right.unwrap_or(p.crop.right),
                 bottom: self.crop.bottom.unwrap_or(p.crop.bottom),
             },
+            backdrop: p.backdrop,
         }
     }
 }
@@ -941,6 +954,19 @@ impl Session {
         }
     }
 
+    /// Makes an edit, and another worked out from the project as that leaves
+    /// it, as one undo step.
+    pub fn edit_then(&mut self, edit: &Edit, then: impl FnOnce(&Project) -> Option<Edit>) -> Result<(), SessionError> {
+        let (label, ops) = edit_ops(&self.project, edit)?;
+        let mut draft = Draft::new(&self.project);
+        draft.apply(ops)?;
+        if let Some(next) = then(&draft.project) {
+            let (_, ops) = edit_ops(&draft.project, &next)?;
+            draft.apply(ops)?;
+        }
+        self.commit(label, draft.ops)
+    }
+
     /// Applies `ops`, which change `what`. Changes to it that follow each
     /// other quickly are one undo step, so the UI can send them as the user
     /// makes them. Every one must replace the same things as a whole.
@@ -1173,6 +1199,8 @@ pub(super) fn edit_ops(project: &Project, edit: &Edit) -> Result<(&'static str, 
         }
         Edit::RemoveTrack { track } => ("Delete Track", remove_track(project, *track)?),
         Edit::AddShort { name } => ("New Short", add_short(project, name.as_deref())),
+        Edit::MakeShort { ranges, name } => ("Make Short", make_short(project, ranges, name.as_deref())?),
+        Edit::Frame { clips, framing } => ("Framing", frame(project, clips, *framing)?),
         Edit::RenameShort { short, name } => ("Rename Short", rename_short(project, *short, name)?),
         Edit::RemoveShort { short } => ("Delete Short", remove_short(project, *short)?),
         Edit::SetTrack { track, name, muted, hidden, locked } => {
@@ -1191,17 +1219,57 @@ pub(super) fn edit_ops(project: &Project, edit: &Edit) -> Result<(&'static str, 
 const SHORT_SIZE: (u32, u32) = (1080, 1920);
 
 fn add_short(project: &Project, name: Option<&str>) -> Vec<Op> {
+    let tracks = blank_project().tracks.into_iter().map(|t| Track { id: TrackId(project.new_id()), ..t }).collect();
+    new_short(project, name, tracks)
+}
+
+fn short_settings(project: &Project) -> Settings {
+    // Chosen, so the first video put on it doesn't make it wide.
+    Settings { width: SHORT_SIZE.0, height: SHORT_SIZE.1, chosen: true, ..project.full_settings().clone() }
+}
+
+/// Adds a short with these tracks, and opens it.
+fn new_short(project: &Project, name: Option<&str>, tracks: Vec<Track>) -> Vec<Op> {
     let taken = |name: &str| project.shorts.iter().any(|s| s.name == name);
     let name = name.map(str::trim).filter(|n| !n.is_empty()).map_or_else(
         || (1..).map(|n| format!("Short {n}")).find(|n| !taken(n)).expect("there are more numbers than shorts"),
         str::to_string,
     );
-    let blank = blank_project();
-    // Chosen, so the first video put on it doesn't make it wide.
-    let settings = Settings { width: SHORT_SIZE.0, height: SHORT_SIZE.1, chosen: true, ..project.full_settings().clone() };
     let id = ShortId(project.new_id());
-    let tracks = blank.tracks.into_iter().map(|t| Track { id: TrackId(project.new_id()), ..t }).collect();
+    let settings = short_settings(project);
     vec![Op::AddShort { index: project.shorts.len(), short: Short { id, name, settings, tracks } }, Op::Open { short: Some(id) }]
+}
+
+fn make_short(project: &Project, ranges: &[(f64, f64)], name: Option<&str>) -> Result<Vec<Op>, SessionError> {
+    if project.on.is_some() {
+        return Err(SessionError::Nothing("a short is made from the full video: open that first"));
+    }
+    if ranges.iter().any(|(from, to)| !from.is_finite() || !to.is_finite()) {
+        return Err(SessionError::Nothing("times must be seconds on a timeline"));
+    }
+    let rate = project.settings.rate;
+    let end = project.duration();
+    let ranges: Vec<(Time, Time)> = ranges.iter().map(|&(from, to)| (snap(from, rate), snap(to, rate).min(end))).filter(|(from, to)| from < to).collect();
+    let tracks = framing::copied(project, &ranges, &short_settings(project));
+    if tracks.iter().all(|t| t.clips.is_empty()) {
+        return Err(SessionError::Nothing("there is nothing to make a short from there"));
+    }
+    Ok(new_short(project, name, tracks))
+}
+
+fn frame(project: &Project, clips: &[ClipId], framing: Framing) -> Result<Vec<Op>, SessionError> {
+    if !framing.is_finite() {
+        return Err(SessionError::Nothing("the part of the picture to show must be numbers"));
+    }
+    let mut ids = clips.to_vec();
+    ids.sort();
+    ids.dedup();
+    let seen: Vec<_> = ids.iter().filter_map(|&id| project.clip(id)).filter(|(t, c)| t.kind == TrackKind::Video && !c.is_drawn()).collect();
+    if seen.is_empty() {
+        return Err(SessionError::Nothing("no selected clip is footage to frame"));
+    }
+    let framed = seen.into_iter().map(|(t, c)| (t.id, c, framing.of(project, c, &project.settings)));
+    Ok(framed.filter(|(_, c, new)| *c != new).map(|(track, _, clip)| Op::SetClip { track, clip }).collect())
 }
 
 fn rename_short(project: &Project, short: ShortId, name: &str) -> Result<Vec<Op>, SessionError> {

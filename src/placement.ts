@@ -7,7 +7,7 @@ import { position } from "./playback";
 import { useShared } from "./shared";
 import { isDrawn, type Clip, type Edit, type Grade, type GradeChange, type CardLook, type Placement, type PlacementChange, type Project } from "./project";
 
-export const FILLING: Placement = { x: 0, y: 0, scale: 1, rotation: 0, opacity: 1, crop: { left: 0, top: 0, right: 0, bottom: 0 } };
+export const FILLING: Placement = { x: 0, y: 0, scale: 1, rotation: 0, opacity: 1, crop: { left: 0, top: 0, right: 0, bottom: 0 }, backdrop: false };
 export const SMALLEST = 0.01;
 export const LARGEST = 20;
 
@@ -17,6 +17,7 @@ export const samePlacement = (a: Placement, b: Placement) =>
   a.scale === b.scale &&
   a.rotation === b.rotation &&
   a.opacity === b.opacity &&
+  a.backdrop === b.backdrop &&
   a.crop.left === b.crop.left &&
   a.crop.top === b.crop.top &&
   a.crop.right === b.crop.right &&

@@ -11,6 +11,7 @@ const MENU = { width: 220, height: 66 };
 export function TimelineTabs({
   project,
   solo,
+  marked,
   onOpen,
   onNew,
   onRename,
@@ -19,6 +20,8 @@ export function TimelineTabs({
   project: Project;
   /// In a window of its own, where this is its title bar.
   solo: boolean;
+  /// A part of the full video is marked, and open: a new short is made of it.
+  marked: boolean;
   /// Null is the full video's.
   onOpen: (short: number | null) => void;
   onNew: () => void;
@@ -127,7 +130,7 @@ export function TimelineTabs({
           ),
         )}
       </div>
-      <button className="ghost icon" onClick={onNew} aria-label="New short" title="New short">
+      <button className="ghost icon" onClick={onNew} aria-label={marked ? "New short from the marked part" : "New short"} title={marked ? "New short from the marked part" : "New short (mark a part with I and O to make it from that)"}>
         <Icon name="plus" />
       </button>
       {menu && (

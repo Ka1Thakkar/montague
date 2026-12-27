@@ -4,8 +4,10 @@
 use std::path::PathBuf;
 
 use montague_lib::project::changeset::Intent;
-use montague_lib::project::session::{Copied, Edit, Probe, Session, SessionError};
-use montague_lib::project::{Project, Rate, ShortId, Time, TrackKind, store};
+use montague_lib::export::{Format, shorts};
+use montague_lib::project::framing::Framing;
+use montague_lib::project::session::{Copied, Edit, PlacementChange, Probe, Session, SessionError};
+use montague_lib::project::{Clip, Project, Rate, ShortId, Time, TitleStyle, TrackKind, store};
 
 fn video(name: &str, secs: f64) -> Probe {
     Probe { path: PathBuf::from(format!("/media/{name}.mp4")), duration: Time::from_secs_f64(secs), has_video: true, has_audio: true, width: 1280, height: 720, fps: 25.0, still: false, aspect: 16.0 / 9.0 }
@@ -210,4 +212,120 @@ fn a_changeset_stays_with_its_timeline() {
     assert_eq!(length(s.project()), 20.0);
     s.undo().unwrap();
     assert!(s.changesets()[0].proposals[0].conflict.is_none());
+}
+
+fn make(s: &mut Session, ranges: &[(f64, f64)]) -> ShortId {
+    s.edit(&Edit::MakeShort { ranges: ranges.to_vec(), name: None }).unwrap();
+    s.project().validate().unwrap();
+    s.project().on.expect("a short that is made opens")
+}
+
+fn times(clips: &[Clip]) -> Vec<(f64, f64, f64)> {
+    clips.iter().map(|c| (c.start.as_secs_f64(), c.source_in.as_secs_f64(), c.duration.as_secs_f64())).collect()
+}
+
+fn near(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-6
+}
+
+#[test]
+fn a_short_is_made_from_parts_in_the_order_given() {
+    let mut s = Session::default();
+    s.import(&[video("talk", 20.0)]).unwrap();
+    s.edit(&Edit::Split { at: 5.0, clips: vec![] }).unwrap();
+    let clips: Vec<_> = s.project().tracks[0].clips.iter().map(|c| c.id).collect();
+    s.edit(&Edit::SetLevel { clips: clips.clone(), gain: Some(-3.0), fade_in: Some(0.5), fade_out: Some(0.5), at: None }).unwrap();
+    let full = s.project().clone();
+
+    make(&mut s, &[(12.0, 14.0), (4.0, 5.0)]);
+    let p = s.project();
+    assert_eq!((p.settings.width, p.settings.height, length(p)), (1080, 1920, 3.0));
+    let made = &p.tracks[0].clips;
+    assert_eq!(times(made), [(0.0, 12.0, 2.0), (2.0, 4.0, 1.0)]);
+    assert!(made.iter().all(|c| !clips.contains(&c.id) && c.level.gain == full.tracks[0].clips[0].level.gain));
+    // A fade stays only where the clip still ends.
+    let fades = |c: &Clip| (c.level.fade_in.as_secs_f64(), c.level.fade_out.as_secs_f64());
+    assert_eq!((fades(&made[0]), fades(&made[1])), ((0.0, 0.0), (0.0, 0.5)));
+    // The middle fills the frame.
+    assert!(made.iter().all(|c| near(c.placement.scale, 256.0 / 81.0) && (c.placement.x, c.placement.y) == (0.0, 0.0) && !c.placement.backdrop));
+    assert_eq!(home(&s).tracks, full.tracks);
+
+    // Only the full video is made into shorts, and only where there is some.
+    assert!(s.edit(&Edit::MakeShort { ranges: vec![(0.0, 1.0)], name: None }).is_err());
+    assert_eq!(s.undo().as_deref(), Some("Make Short"));
+    assert_eq!((s.project().on, s.project().shorts.len()), (None, 0));
+    for nothing in [vec![], vec![(30.0, 40.0)], vec![(5.0, 5.0)], vec![(f64::NAN, 1.0)]] {
+        assert!(s.edit(&Edit::MakeShort { ranges: nothing, name: None }).is_err());
+    }
+}
+
+#[test]
+fn a_short_keeps_overlays_and_words_but_not_scenes() {
+    let mut s = Session::default();
+    s.import(&[video("talk", 20.0)]).unwrap();
+    s.import_on_top(&[video("logo", 20.0), video("cutaway", 20.0)], 0.0).unwrap();
+    let find = |p: &Project, name: &str| p.tracks.iter().flat_map(|t| &t.clips).find(|c| p.media.get(&c.media).is_some_and(|m| m.path.ends_with(format!("{name}.mp4")))).cloned();
+    let logo = find(s.project(), "logo").unwrap().id;
+    let change = PlacementChange { x: Some(0.4), y: Some(-0.4), scale: Some(0.1), ..Default::default() };
+    s.edit(&Edit::Place { clips: vec![logo], change, reset: false, at: None }).unwrap();
+    let words = PlacementChange { x: Some(0.2), y: Some(0.3), ..Default::default() };
+    s.edit(&Edit::AddTitle { at: 1.0, length: Some(2.0), style: TitleStyle::Card, title: Box::default(), change: words }).unwrap();
+    let scene = serde_json::json!({ "name": "Chart", "layers": [{ "name": "box", "kind": "rectangle", "width": 100, "height": 100, "fill": "#ff0000" }] });
+    s.edit(&Edit::AddScene { at: 1.0, length: 2.0, scene: serde_json::from_value(scene).unwrap(), cue: None }).unwrap();
+
+    make(&mut s, &[(0.0, 4.0)]);
+    let p = s.project();
+    let logo = find(p, "logo").unwrap().placement;
+    assert_eq!((logo.x, logo.y, logo.scale), (0.4, -0.4, 0.1));
+    if let Some(cutaway) = find(p, "cutaway") {
+        assert!(near(cutaway.placement.scale, 256.0 / 81.0));
+    }
+    let all: Vec<&Clip> = p.tracks.iter().flat_map(|t| &t.clips).collect();
+    let title = all.iter().find(|c| c.title.is_some()).unwrap();
+    assert_eq!((title.placement.x, title.placement.y), (0.0, 0.3));
+    assert!(all.iter().all(|c| c.scene.is_none()));
+    assert!(p.tracks.iter().filter(|t| t.clips.is_empty()).count() <= 1, "only the empty main sound track is kept");
+}
+
+#[test]
+fn footage_is_framed_by_the_part_to_show() {
+    let mut s = Session::default();
+    s.import(&[video("talk", 20.0)]).unwrap();
+    make(&mut s, &[(0.0, 4.0)]);
+    let clip = s.project().tracks[0].clips[0].id;
+    let mut frame = |framing| {
+        s.edit(&Edit::Frame { clips: vec![clip], framing }).unwrap();
+        s.project().clip(clip).unwrap().1.placement
+    };
+    let width = 256.0 / 81.0;
+    let right = frame(Framing::Fill { x: 1.0, y: 0.5 });
+    assert!(near(right.x, -(width - 1.0) / 2.0) && right.y == 0.0, "no further than its edge: {right:?}");
+    let third = frame(Framing::Fill { x: 0.4, y: 0.0 });
+    assert!(near(third.x, 0.1 * width) && third.y == 0.0);
+    let whole = frame(Framing::Whole);
+    assert_eq!((whole.x, whole.y, whole.scale, whole.backdrop), (0.0, 0.0, 1.0, true));
+    // Moving it by hand keeps what is behind it.
+    s.edit(&Edit::Place { clips: vec![clip], change: PlacementChange { scale: Some(0.8), ..Default::default() }, reset: false, at: None }).unwrap();
+    assert!(s.project().clip(clip).unwrap().1.placement.backdrop);
+
+    assert!(s.edit(&Edit::Frame { clips: vec![clip], framing: Framing::Fill { x: f64::NAN, y: 0.5 } }).is_err());
+    assert!(s.edit(&Edit::Frame { clips: vec![], framing: Framing::Whole }).is_err());
+    // As the UI writes it.
+    let sent: Framing = serde_json::from_str(r#"{ "as": "fill", "x": 0.2 }"#).unwrap();
+    assert_eq!(sent, Framing::Fill { x: 0.2, y: 0.5 });
+}
+
+#[test]
+fn shorts_export_to_files_named_after_them() {
+    let mut s = Session::default();
+    s.import(&[video("talk", 20.0)]).unwrap();
+    for name in ["Why: a/b?", "why- a-b-", "..", "v1.5"] {
+        s.open_timeline(None).unwrap();
+        s.edit(&Edit::MakeShort { ranges: vec![(0.0, 2.0)], name: Some(name.into()) }).unwrap();
+    }
+    add_short(&mut s);
+    let jobs = shorts(s.project(), std::path::Path::new("/out"), Format::H264);
+    let names: Vec<_> = jobs.iter().map(|(_, path)| path.to_str().unwrap()).collect();
+    assert_eq!(names, ["/out/Why- a-b-.mp4", "/out/why- a-b- 2.mp4", "/out/Short.mp4", "/out/v1.5.mp4"], "and none for the empty one");
+    assert!(jobs.iter().all(|(p, _)| length(p) == 2.0 && p.settings.width == 1080));
 }

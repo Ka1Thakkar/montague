@@ -15,6 +15,7 @@ use crate::export::{self, ExportError};
 use crate::preview::{Preview, decode};
 use crate::project::{MediaId, Project, ShortId};
 use crate::project::session::{Edit, Probe, Session, Snapshot};
+use crate::project::subtitles;
 use crate::proxy::{self, Proxies};
 
 #[derive(Default)]
@@ -301,6 +302,35 @@ pub fn timeline_open(app: AppHandle, workspace: State<'_, Workspace>, short: Opt
     inner.publish(&app, true)
 }
 
+/// What became of a part of the full video made into a short.
+#[derive(serde::Serialize)]
+pub struct Made {
+    /// How long the short is, seconds.
+    length: f64,
+    /// The scenes there, which aren't in it: they are drawn for a wide frame.
+    scenes: Vec<String>,
+}
+
+/// Makes a short from `ranges` of the full video, seconds, and opens it. When
+/// the full video has subtitles so does the short, in its own style.
+#[tauri::command]
+pub fn short_make(app: AppHandle, workspace: State<'_, Workspace>, speech: State<'_, crate::speech::Speech>, ranges: Vec<(f64, f64)>) -> Result<Made, String> {
+    let mut inner = workspace.lock();
+    let full = inner.session.project();
+    let subtitled = full.subtitles().is_some_and(|(t, _)| !t.hidden && !t.clips.is_empty());
+    let inside = |c: &crate::project::Clip| ranges.iter().any(|&(from, to)| c.start.as_secs_f64() < to && c.end().as_secs_f64() > from);
+    let scenes = full.tracks.iter().flat_map(|t| &t.clips).filter(|c| inside(c)).filter_map(|c| c.scene.as_ref()).map(|s| s.name.clone()).collect();
+    let made = inner.session.edit_then(&Edit::MakeShort { ranges: ranges.clone(), name: None }, |project| {
+        let (transcripts, _) = crate::subtitles::gather(project, &speech.transcripts);
+        let update = subtitles::update(project, &transcripts, false);
+        (subtitled && !update.is_empty()).then(|| update.edit(false))
+    });
+    made.map_err(|e| e.to_string())?;
+    let length = inner.session.project().duration().as_secs_f64();
+    inner.publish(&app, true)?;
+    Ok(Made { length, scenes })
+}
+
 /// The current snapshot, for the UI when it starts.
 #[tauri::command]
 pub fn project_snapshot(workspace: State<'_, Workspace>) -> Result<serde_json::Value, String> {
@@ -378,29 +408,84 @@ pub fn project_export(
     if !(replace && path.exists()) && options.subtitles == export::SubtitlesOut::File && subtitles.exists() {
         return Err(format!("{} already exists; pick another name", subtitles.display()));
     }
+    let project = workspace.lock().session.project().clone();
+    start_export(app, &exports, vec![(project, path)], options)
+}
+
+/// Renders every short that has something on it into the folder `dir`, each
+/// named after itself, one after another. As [`project_export`] otherwise.
+/// Without `replace`, when files by those names are there it only says which.
+#[tauri::command]
+pub fn shorts_export(
+    app: AppHandle,
+    workspace: State<'_, Workspace>,
+    exports: State<'_, Exports>,
+    dir: PathBuf,
+    options: export::Options,
+    replace: bool,
+) -> Result<Vec<String>, String> {
+    // A range is of one timeline.
+    let options = export::Options { from: None, to: None, ..options };
+    let jobs = export::shorts(workspace.lock().session.project(), &dir, options.format);
+    if jobs.is_empty() {
+        return Err("there is nothing on any of the shorts".into());
+    }
+    let written = |path: &PathBuf| std::iter::once(path.clone()).chain((options.subtitles == export::SubtitlesOut::File).then(|| export::subtitles_path(path)));
+    let there: Vec<String> = jobs.iter().flat_map(|(_, path)| written(path)).filter(|p| p.exists()).filter_map(|p| Some(p.file_name()?.to_string_lossy().into_owned())).collect();
+    if !replace && !there.is_empty() {
+        return Ok(there);
+    }
+    start_export(app, &exports, jobs, options)?;
+    Ok(Vec::new())
+}
+
+/// What was written, for the UI: the last file, and how many there are.
+#[derive(Clone, serde::Serialize)]
+struct Finished {
+    #[serde(flatten)]
+    last: export::Exported,
+    count: usize,
+}
+
+/// Renders `jobs` in the background, one after another.
+fn start_export(app: AppHandle, exports: &Exports, jobs: Vec<(Project, PathBuf)>, options: export::Options) -> Result<(), String> {
     let mut running = exports.lock();
     if running.is_some() {
         return Err("an export is already running".into());
     }
-    let project = Arc::new(workspace.lock().session.project().clone());
     let cancel = Arc::new(AtomicBool::new(false));
     *running = Some(cancel.clone());
     let thread_app = app.clone();
     let spawned = std::thread::Builder::new().name("montague-export".into()).spawn(move || {
         let app = thread_app;
         let mut reported = Instant::now() - Duration::from_secs(1);
-        let result = export::export(project, &path, &options, &mut |fraction| {
-            if reported.elapsed() >= Duration::from_millis(100) {
-                reported = Instant::now();
-                let _ = app.emit("export://progress", ExportProgress { fraction });
+        let count = jobs.len();
+        // Longer ones are more of the work.
+        let total: f64 = jobs.iter().map(|(p, _)| p.duration().as_secs_f64()).sum();
+        let mut before = 0.0;
+        let mut result = Err((ExportError::Empty, String::new()));
+        for (project, path) in jobs {
+            let length = project.duration().as_secs_f64();
+            let one = export::export(Arc::new(project), &path, &options, &mut |fraction| {
+                if reported.elapsed() >= Duration::from_millis(100) {
+                    reported = Instant::now();
+                    let _ = app.emit("export://progress", ExportProgress { fraction: (before + fraction * length) / total.max(f64::EPSILON) });
+                }
+                !cancel.load(Ordering::Relaxed)
+            });
+            before += length;
+            let name = if count > 1 { format!(" {}", path.file_name().unwrap_or_default().to_string_lossy()) } else { String::new() };
+            result = one.map_err(|e| (e, name));
+            // Those before it are finished files, and stay.
+            if result.is_err() {
+                break;
             }
-            !cancel.load(Ordering::Relaxed)
-        });
+        }
         app.state::<Exports>().lock().take();
         let _ = match result {
-            Ok(exported) => app.emit("export://done", exported),
-            Err(ExportError::Cancelled) => app.emit("export://cancelled", ()),
-            Err(e) => app.emit("export://failed", format!("could not export: {e}")),
+            Ok(last) => app.emit("export://done", Finished { last, count }),
+            Err((ExportError::Cancelled, _)) => app.emit("export://cancelled", ()),
+            Err((e, name)) => app.emit("export://failed", format!("could not export{name}: {e}")),
         };
     });
     if let Err(e) = spawned {

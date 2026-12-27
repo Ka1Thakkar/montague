@@ -1,6 +1,6 @@
 import { Icon } from "./Icon";
 import { Menu } from "./Menu";
-import { useCropGuide, useSafeAreas } from "./prefs";
+import { useCropGuide, useSafeAreas, useWholePicture } from "./prefs";
 import type { View } from "./view";
 
 /// Shapes other than the timeline's own that a video may also be cut for.
@@ -51,6 +51,7 @@ export function Guides({ width, height, view }: { width: number; height: number;
 export function GuidesMenu() {
   const [safe, setSafe] = useSafeAreas();
   const [crop, setCrop] = useCropGuide();
+  const [whole, setWhole] = useWholePicture();
   return (
     <Menu
       label={
@@ -65,6 +66,9 @@ export function GuidesMenu() {
         <>
           <button role="menuitemcheckbox" aria-checked={safe} onClick={() => setSafe(!safe)}>
             Safe areas <small>Action and title</small>
+          </button>
+          <button role="menuitemcheckbox" aria-checked={whole} onClick={() => setWhole(!whole)}>
+            Whole picture <small>When only a part shows</small>
           </button>
           <hr />
           {CROPS.map(([shape, use]) => (

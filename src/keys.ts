@@ -49,6 +49,7 @@ export function posed(clip: Clip, time: number, fps: number): Clip {
   return {
     ...clip,
     placement: {
+      ...p,
       x: now("x", p.x),
       y: now("y", p.y),
       scale: now("scale", p.scale),

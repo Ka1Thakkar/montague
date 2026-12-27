@@ -13,7 +13,7 @@ use crate::preview::decode::{self, Converter, Media, SeekResult};
 use crate::workspace::ProxyState;
 
 /// How tall the pictures are, pixels: a track's height on a sharp screen.
-const HEIGHT: f64 = 116.0;
+pub const HEIGHT: f64 = 116.0;
 
 /// Files kept open, as the pictures of one come many at a time.
 const OPEN: usize = 3;
@@ -29,8 +29,9 @@ pub struct Pictures {
 }
 
 impl Pictures {
-    /// The frame at media time `t` of the file at `path`, as a small JPEG.
-    pub fn at(&self, path: &Path, t: f64) -> Result<Vec<u8>, String> {
+    /// The frame at media time `t` of the file at `path`, as a JPEG `height`
+    /// pixels tall.
+    pub fn at(&self, path: &Path, t: f64, height: f64) -> Result<Vec<u8>, String> {
         // Taken out while in use, so a slow file doesn't hold up the others.
         let lock = || self.open.lock().unwrap_or_else(|e| e.into_inner());
         let known = {
@@ -62,7 +63,7 @@ impl Pictures {
         };
         let frame = frame.map_err(|e| e.to_string())?;
         let aspect = if frame.display_aspect > 0.0 { frame.display_aspect } else { 1.0 };
-        stills::jpeg(&frame, (HEIGHT * aspect).round() as u32).map_err(|e| e.to_string())
+        stills::jpeg(&frame, (height * aspect).round() as u32).map_err(|e| e.to_string())
     }
 }
 
@@ -98,12 +99,12 @@ pub async fn clip_waveform(app: AppHandle, media: PathBuf) -> Result<Response, S
 }
 
 /// The frame at `time` of a media file as a small JPEG, from its proxy when
-/// there is one.
+/// there is one: as tall as those on the timeline, or `height` pixels.
 #[tauri::command]
-pub async fn clip_picture(app: AppHandle, media: PathBuf, time: f64) -> Result<Response, String> {
+pub async fn clip_picture(app: AppHandle, media: PathBuf, time: f64, height: Option<f64>) -> Result<Response, String> {
     in_background(move || {
         let path = app.state::<ProxyState>().lookup(&media).unwrap_or(media);
-        app.state::<Pictures>().at(&path, time)
+        app.state::<Pictures>().at(&path, time, height.unwrap_or(HEIGHT).clamp(16.0, 1080.0))
     })
     .await
 }

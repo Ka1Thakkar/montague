@@ -19,24 +19,28 @@ const even = (v: number) => 2 * Math.round(v / 2);
 
 /// What to export, and as what.
 export function ExportDialog({
-  settings,
+  settings: open,
   fps,
   duration,
   marks,
-  subtitles,
+  subtitles: subtitled,
   timeline,
+  shorts,
   onExport,
   onClose,
 }: {
-  /// Which is exported, when there is more than one.
+  /// Which is open, when there is more than one.
   timeline?: string;
+  /// The shorts with something on them.
+  shorts: { settings: Settings; subtitles: boolean }[];
   settings: Settings;
   fps: number;
   duration: number;
   marks: { in: number | null; out: number | null };
   /// Whether there are any.
   subtitles: boolean;
-  onExport: (options: ExportOptions) => void;
+  /// With `all`, every short, and not the timeline that is open.
+  onExport: (options: ExportOptions, all: boolean) => void;
   onClose: () => void;
 }) {
   const [prefs, setPrefs] = useExportPrefs();
@@ -46,6 +50,9 @@ export function ExportDialog({
       .then(setFormats)
       .catch(() => setFormats(["h264"]));
   }, []);
+  const [all, setAll] = useState(false);
+  const settings = all ? shorts[0].settings : open;
+  const subtitles = all ? shorts.some((s) => s.subtitles) : subtitled;
   const [side, setSide] = useState<number | null>(null);
   const [from, to] = [Math.min(marks.in ?? 0, duration), Math.min(marks.out ?? duration, duration)];
   const marked = (marks.in !== null || marks.out !== null) && to > from;
@@ -56,10 +63,23 @@ export function ExportDialog({
   const own = Math.min(settings.width, settings.height);
   const size = (s: number) =>
     s === own ? `${settings.width & ~1}×${settings.height & ~1}` : `${even((settings.width * s) / own)}×${even((settings.height * s) / own)}`;
-  const ranged = marked && range;
+  const ranged = marked && range && !all;
   return (
     <Dialog title="Export" onClose={onClose}>
-      {timeline && <p className="help">Exporting {timeline}.</p>}
+      {timeline && <p className="help">{all ? "Exporting each short to a file named after it." : `Exporting ${timeline}.`}</p>}
+      {shorts.length > 0 && (
+        <div className="setrow">
+          <span>What</span>
+          <span className="segments" role="group" aria-label="What">
+            <button type="button" aria-pressed={!all} onClick={() => setAll(false)}>
+              This timeline
+            </button>
+            <button type="button" aria-pressed={all} onClick={() => setAll(true)}>
+              All shorts ({shorts.length})
+            </button>
+          </span>
+        </div>
+      )}
       <div className="setrow">
         <span>
           Format
@@ -122,7 +142,7 @@ export function ExportDialog({
           )}
         </>
       )}
-      <div className="setrow">
+      {!all && <div className="setrow">
         <span>
           Range
           <div className="help">{marked ? `${formatTime(ranged ? from : 0, fps)} to ${formatTime(ranged ? to : duration, fps)}` : "Mark a part with I and O to export only that."}</div>
@@ -135,7 +155,7 @@ export function ExportDialog({
             Marked part
           </button>
         </span>
-      </div>
+      </div>}
       <div className="dialog-actions">
         <button type="button" onClick={onClose}>
           Cancel
@@ -144,10 +164,10 @@ export function ExportDialog({
           className="primary"
           disabled={!formats?.length}
           onClick={() =>
-            onExport({ format, quality: prefs.quality, shortSide: picture ? side : null, from: ranged ? from : null, to: ranged ? to : null, subtitles: picture && subtitles ? prefs.subtitles : "off" })
+            onExport({ format, quality: prefs.quality, shortSide: picture ? side : null, from: ranged ? from : null, to: ranged ? to : null, subtitles: picture && subtitles ? prefs.subtitles : "off" }, all)
           }
         >
-          Choose where…
+          {all ? "Choose a folder…" : "Choose where…"}
         </button>
       </div>
     </Dialog>
