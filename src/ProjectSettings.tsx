@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Dialog } from "./Dialog";
-import { type Edit, fps, type Project, type Rate } from "./project";
+import { type Edit, fps, timelines, type Project, type Rate } from "./project";
 
 const SHAPES = [
   { name: "Wide", w: 16, h: 9 },
@@ -61,6 +61,11 @@ export function ProjectSettings({ project, onEdit, onClose }: { project: Project
   const hasClips = project.tracks.some((t) => t.clips.length > 0);
   return (
     <Dialog title="Project settings" onClose={onClose}>
+      {project.shorts.length > 0 && (
+        <p className="help">
+          {project.on === undefined ? "These are for the full video. Each short has its own." : `These are for the short “${timelines(project).find((t) => t.open)?.name}” only.`}
+        </p>
+      )}
       <div className="shapes" role="group" aria-label="Shape">
         {SHAPES.map((s) => (
           <button key={s.name} type="button" aria-pressed={s === shape} onClick={() => set(sized(s, valid ? side : 1080))}>

@@ -102,6 +102,7 @@ pub fn run() {
             preview::card_place,
             workspace::project_snapshot,
             workspace::project_play,
+            workspace::timeline_open,
             workspace::project_new,
             workspace::project_open,
             workspace::project_save,

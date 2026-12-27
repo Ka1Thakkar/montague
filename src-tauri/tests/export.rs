@@ -71,6 +71,70 @@ fn project(path: &Path) -> Project {
     p
 }
 
+/// A short's timeline exports in its own shape and length, and the full
+/// video's as if there were no shorts.
+#[test]
+fn each_timeline_exports_on_its_own() {
+    use montague_lib::project::session::{Edit, Probe, Session};
+    if !ffmpeg_available() {
+        return;
+    }
+    decode::init().unwrap();
+    let path = source();
+    let file = decode::probe(&path).unwrap();
+    let probe = || Probe { ..file.clone() };
+    let mut s = Session::default();
+    s.import(&[probe()]).unwrap();
+    let alone = s.project().clone();
+    s.edit(&Edit::AddShort { name: None }).unwrap();
+    s.edit(&Edit::SetFormat { width: 180, height: 320, rate: Rate { num: 30, den: 1 } }).unwrap();
+    s.import(&[probe()]).unwrap();
+    let clip = s.project().tracks[0].clips[0].id;
+    s.edit(&Edit::Trim { clip, edge: edit::Edge::End, to: 1.0 }).unwrap();
+
+    let make = |name: &str, p: &Project| {
+        let out = dir().join(name);
+        export(Arc::new(p.clone()), &out, &Options::default(), &mut |_| true).unwrap();
+        out
+    };
+    let short = make("a-short.mp4", s.project());
+    let (_, info) = decode::Media::open(&short).unwrap();
+    assert_eq!((info.width, info.height), (180, 320));
+    assert!((info.duration - 1.0).abs() < 0.1, "{}", info.duration);
+
+    s.open_timeline(None).unwrap();
+    assert!(s.project().shorts.len() == 1);
+    let mut full = s.project().clone();
+    full.shorts.clear();
+    assert!(full == alone, "the full video is as it was");
+
+    // Compared as pictures: encoding the same thing twice needn't give the
+    // same bytes everywhere.
+    let shown = |path: &Path| {
+        let (mut frames, _) = FrameSource::open(path).unwrap();
+        let mut shown = vec![frames.seek(0.0).unwrap().unwrap().frame];
+        while let Some(f) = frames.next(None).unwrap() {
+            shown.push(f);
+        }
+        shown
+    };
+    let with = shown(&make("with-a-short.mp4", s.project()));
+    let without = shown(&make("without.mp4", &alone));
+    assert_eq!((with.len(), without.len()), (120, 120));
+    for (i, (a, b)) in with.iter().zip(&without).enumerate() {
+        for (a, b) in a.planes.iter().zip(&b.planes) {
+            assert_eq!((a.width, a.height), (b.width, b.height));
+            let mut off = 0u64;
+            for row in 0..a.height as usize {
+                let line = |p: &montague_lib::preview::Plane| p.data[row * p.stride as usize..][..p.width as usize].to_vec();
+                off += line(a).iter().zip(line(b)).map(|(a, b)| u64::from(a.abs_diff(b))).sum::<u64>();
+            }
+            let mean = off as f64 / f64::from(a.width * a.height);
+            assert!(mean < 1.0, "frame {i} is off by {mean} on average");
+        }
+    }
+}
+
 /// Mean luma of a column band, for telling black bars from picture.
 fn luma(frame: &montague_lib::preview::VideoFrame, x0: u32, x1: u32) -> f64 {
     let y = &frame.planes[0];

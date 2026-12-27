@@ -47,7 +47,12 @@ impl From<io::Error> for StoreError {
 static SAVING: Mutex<()> = Mutex::new(());
 
 pub fn save(project: &Project, dir: &Path) -> Result<(), StoreError> {
-    let json = serde_json::to_vec_pretty(project).map_err(StoreError::Format)?;
+    // Files have the full video's timeline in its own place.
+    let mut project = std::borrow::Cow::Borrowed(project);
+    if project.on.is_some() {
+        project.to_mut().open(None).map_err(StoreError::Invalid)?;
+    }
+    let json = serde_json::to_vec_pretty(&project).map_err(StoreError::Format)?;
     let _guard = SAVING.lock().unwrap_or_else(|e| e.into_inner());
     let created = !dir.exists();
     fs::create_dir_all(dir)?;
@@ -107,5 +112,6 @@ pub fn load(dir: &Path) -> Result<Project, StoreError> {
     // Saved again, it may hold what older versions can't read.
     project.version = FORMAT_VERSION;
     project.validate().map_err(StoreError::Invalid)?;
+    project.open(None).map_err(StoreError::Invalid)?;
     Ok(project)
 }

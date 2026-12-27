@@ -24,9 +24,9 @@ use super::transition::Transition;
 
 /// 2 added scripts, 3 titles, whose clips have no media, 4 transitions,
 /// 5 speeds, 6 colour, 7 keyframes, 8 subtitles, 9 cards,
-/// 10 more kinds of them, 11 how they look, 12 their beats and cues, and
-/// 13 scenes.
-pub const FORMAT_VERSION: u32 = 13;
+/// 10 more kinds of them, 11 how they look, 12 their beats and cues,
+/// 13 scenes, and 14 shorts.
+pub const FORMAT_VERSION: u32 = 14;
 
 /// Ids fit in 53 bits so they survive a round trip through JavaScript
 /// numbers in the UI.
@@ -66,6 +66,7 @@ id!(TrackId, "track-");
 id!(ClipId, "clip-");
 id!(ScriptId, "script-");
 id!(MarkerId, "marker-");
+id!(ShortId, "short-");
 
 impl MediaId {
     /// What the clip of a title or a card has for media. No file ever gets this id.
@@ -472,10 +473,32 @@ impl Track {
     }
 }
 
+/// Another timeline of the project beside the full video's, such as one for
+/// a vertical video made from parts of it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Short {
+    pub id: ShortId,
+    pub name: String,
+    /// While this short is open, the full video's: see [`Project::on`].
+    pub settings: Settings,
+    pub tracks: Vec<Track>,
+}
+
+/// The settings and tracks are those of the open timeline, which is what is
+/// edited, played and exported.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Project {
     pub version: u32,
+    /// The short whose timeline is open, or none for the full video's. The
+    /// two have then traded places: the full video's settings and tracks are
+    /// in the short's entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<ShortId>,
+    /// In the order the user sees them.
+    #[serde(default)]
+    pub shorts: Vec<Short>,
     pub settings: Settings,
     /// How its cards look.
     #[serde(default)]
@@ -496,7 +519,7 @@ pub struct Project {
 
 impl Default for Project {
     fn default() -> Self {
-        Self { version: FORMAT_VERSION, settings: Settings::default(), look: CardLook::default(), media: BTreeMap::new(), tracks: Vec::new(), scripts: Vec::new(), markers: Vec::new(), cues: Vec::new() }
+        Self { version: FORMAT_VERSION, on: None, shorts: Vec::new(), settings: Settings::default(), look: CardLook::default(), media: BTreeMap::new(), tracks: Vec::new(), scripts: Vec::new(), markers: Vec::new(), cues: Vec::new() }
     }
 }
 
@@ -532,6 +555,13 @@ pub enum Op {
     RemoveMarker { id: MarkerId },
     /// Classifies a script's cue, or with no class forgets it.
     SetCue { key: CueKey, class: Option<CueClass> },
+    /// Opens a short's timeline, or the full video's. The ops after it are
+    /// for that one.
+    Open { short: Option<ShortId> },
+    AddShort { index: usize, short: Short },
+    /// Not while it is open.
+    RemoveShort { id: ShortId },
+    RenameShort { id: ShortId, name: String },
 }
 
 impl Op {
@@ -543,6 +573,7 @@ impl Op {
             Op::AddClip { clip, .. } => vec![clip.id.0],
             Op::AddScript { script, .. } => vec![script.id.0],
             Op::AddMarker { marker } => vec![marker.id.0],
+            Op::AddShort { short, .. } => std::iter::once(short.id.0).chain(short.tracks.iter().flat_map(|t| std::iter::once(t.id.0).chain(t.clips.iter().map(|c| c.id.0)))).collect(),
             _ => Vec::new(),
         }
     }
@@ -552,13 +583,15 @@ impl Op {
         let media = |id: MediaId| MediaId(f(id.0));
         let clip = |c: Clip| Clip { id: ClipId(f(c.id.0)), media: media(c.media), spoken: c.spoken.map(|s| s.map_media(&media)), card: c.card.map(|c| Card { picture: c.picture.map(media), beats: c.beats.into_iter().map(|b| b.map(|b| Beat { media: media(b.media), ..b })).collect(), ..c }), scene: c.scene.map(|s| Box::new(Scene { layers: s.layers.into_iter().map(|l| SceneLayer { media: l.media.map(media), ..l }).collect(), ..*s })), cue: c.cue.map(|k| CueKey { script: ScriptId(f(k.script.0)), ..k }), ..c };
         let subtitles = |s: Option<Subtitles>| s.map(|s| s.map_media(&media));
+        let on_track = |t: Track| Track { id: TrackId(f(t.id.0)), clips: t.clips.into_iter().map(clip).collect(), subtitles: subtitles(t.subtitles), ..t };
+        let short = |id: ShortId| ShortId(f(id.0));
         match self {
             Op::AddMedia { media } => Op::AddMedia { media: Media { id: MediaId(f(media.id.0)), ..media } },
             Op::RemoveMedia { id } => Op::RemoveMedia { id: MediaId(f(id.0)) },
             Op::SetMedia { media } => Op::SetMedia { media: Media { id: MediaId(f(media.id.0)), ..media } },
             Op::AddTrack { index, track } => Op::AddTrack {
                 index,
-                track: Track { id: TrackId(f(track.id.0)), clips: track.clips.into_iter().map(clip).collect(), subtitles: subtitles(track.subtitles), ..track },
+                track: on_track(track),
             },
             Op::RemoveTrack { id } => Op::RemoveTrack { id: TrackId(f(id.0)) },
             Op::SetTrack { id, name, muted, hidden, locked } => Op::SetTrack { id: TrackId(f(id.0)), name, muted, hidden, locked },
@@ -581,6 +614,10 @@ impl Op {
             },
             Op::RemoveMarker { id } => Op::RemoveMarker { id: MarkerId(f(id.0)) },
             Op::SetCue { key, class } => Op::SetCue { key: CueKey { script: ScriptId(f(key.script.0)), ..key }, class },
+            Op::Open { short: id } => Op::Open { short: id.map(short) },
+            Op::AddShort { index, short: s } => Op::AddShort { index, short: Short { id: short(s.id), tracks: s.tracks.into_iter().map(on_track).collect(), ..s } },
+            Op::RemoveShort { id } => Op::RemoveShort { id: short(id) },
+            Op::RenameShort { id, name } => Op::RenameShort { id: short(id), name },
         }
     }
 }
@@ -612,6 +649,9 @@ pub enum EditError {
     BadMarker(MarkerId),
     /// The script has no cue with this text (any more).
     UnknownCue(String),
+    UnknownShort(ShortId),
+    BadShortIndex(usize),
+    ShortOpen(ShortId),
 }
 
 impl fmt::Display for EditError {
@@ -639,6 +679,9 @@ impl fmt::Display for EditError {
             EditError::UnknownMarker(id) => write!(f, "no marker {id}"),
             EditError::BadMarker(id) => write!(f, "{id} is outside its media"),
             EditError::UnknownCue(text) => write!(f, "the script has no cue “{text}” any more"),
+            EditError::UnknownShort(_) => write!(f, "that short is gone"),
+            EditError::BadShortIndex(i) => write!(f, "no short position {i}"),
+            EditError::ShortOpen(id) => write!(f, "{id} is open"),
         }
     }
 }
@@ -701,9 +744,46 @@ impl Project {
         self.tracks.iter().map(Track::end).max().unwrap_or(Time::ZERO)
     }
 
+    /// The tracks of every timeline, the open one's first.
+    pub fn all_tracks(&self) -> impl Iterator<Item = &Track> {
+        self.tracks.iter().chain(self.shorts.iter().flat_map(|s| &s.tracks))
+    }
+
+    fn short_index(&self, id: ShortId) -> Result<usize, EditError> {
+        self.shorts.iter().position(|s| s.id == id).ok_or(EditError::UnknownShort(id))
+    }
+
+    pub fn short(&self, id: ShortId) -> Option<&Short> {
+        self.shorts.iter().find(|s| s.id == id)
+    }
+
+    /// The full video's settings, whichever timeline is open.
+    pub fn full_settings(&self) -> &Settings {
+        self.on.and_then(|id| self.short(id)).map_or(&self.settings, |s| &s.settings)
+    }
+
+    /// Opens the timeline of `short`, or the full video's. Nothing of the
+    /// project changes by it but which timeline edits are made to.
+    pub fn open(&mut self, short: Option<ShortId>) -> Result<(), EditError> {
+        if short == self.on {
+            return Ok(());
+        }
+        let to = short.map(|id| self.short_index(id)).transpose()?;
+        // Back through the full video's, which every short trades with.
+        let from = self.on.map(|id| self.short_index(id)).transpose()?;
+        for i in [from, to].into_iter().flatten() {
+            let s = &mut self.shorts[i];
+            std::mem::swap(&mut self.settings, &mut s.settings);
+            std::mem::swap(&mut self.tracks, &mut s.tracks);
+        }
+        self.on = short;
+        Ok(())
+    }
+
     fn id_in_use(&self, id: u64) -> bool {
         self.media.contains_key(&MediaId(id))
-            || self.tracks.iter().any(|t| t.id.0 == id || t.clips.iter().any(|c| c.id.0 == id))
+            || self.all_tracks().any(|t| t.id.0 == id || t.clips.iter().any(|c| c.id.0 == id))
+            || self.shorts.iter().any(|s| s.id.0 == id)
             || self.scripts.iter().any(|s| s.id.0 == id)
             || self.markers.iter().any(|m| m.id.0 == id)
     }
@@ -867,7 +947,7 @@ impl Project {
                 Ok(Op::RemoveMedia { id })
             }
             Op::RemoveMedia { id } => {
-                if self.tracks.iter().any(|t| t.clips.iter().any(|c| c.uses(id))) || self.markers.iter().any(|m| m.media == id) {
+                if self.all_tracks().any(|t| t.clips.iter().any(|c| c.uses(id))) || self.markers.iter().any(|m| m.media == id) {
                     return Err(EditError::MediaInUse(id));
                 }
                 let media = self.media.remove(&id).ok_or(EditError::UnknownMedia(id))?;
@@ -877,7 +957,7 @@ impl Project {
                 check_media(&media)?;
                 let id = media.id;
                 let old = self.media.insert(id, media).ok_or(EditError::UnknownMedia(id));
-                let clips = self.tracks.iter().flat_map(|t| t.clips.iter().filter(|c| c.uses(id)).map(move |c| (t, c)));
+                let clips = self.all_tracks().flat_map(|t| t.clips.iter().filter(|c| c.uses(id)).map(move |c| (t, c)));
                 let fits = old.as_ref().map_err(Clone::clone).and_then(|_| clips.into_iter().try_for_each(|(t, c)| self.check_clip(c, t)))
                     .and_then(|()| self.markers.iter().filter(|m| m.media == id).try_for_each(|m| self.check_marker(m)));
                 match (old, fits) {
@@ -896,21 +976,7 @@ impl Project {
                 if index > self.tracks.len() {
                     return Err(EditError::BadTrackIndex(index));
                 }
-                // New ids must be unused in the project and in the track.
-                let mut seen = HashSet::new();
-                for id in std::iter::once(track.id.0).chain(track.clips.iter().map(|c| c.id.0)) {
-                    self.check_new_id(id)?;
-                    if !seen.insert(id) {
-                        return Err(EditError::DuplicateId(id));
-                    }
-                }
-                check_subtitles(&track)?;
-                for (i, clip) in track.clips.iter().enumerate() {
-                    self.check_clip(clip, &track)?;
-                    if i > 0 && track.clips[i - 1].end() > clip.start {
-                        return Err(EditError::InvalidTrack(track.id));
-                    }
-                }
+                self.check_new_tracks(std::slice::from_ref(&track), HashSet::new())?;
                 let id = track.id;
                 self.tracks.insert(index, track);
                 Ok(Op::RemoveTrack { id })
@@ -1028,7 +1094,56 @@ impl Project {
                 };
                 Ok(Op::SetCue { key, class: old })
             }
+            Op::Open { short } => {
+                let old = self.on;
+                self.open(short)?;
+                Ok(Op::Open { short: old })
+            }
+            Op::AddShort { index, short } => {
+                if index > self.shorts.len() {
+                    return Err(EditError::BadShortIndex(index));
+                }
+                let id = short.id;
+                self.check_new_id(id.0)?;
+                check_settings(&short.settings)?;
+                self.check_new_tracks(&short.tracks, HashSet::from([id.0]))?;
+                self.shorts.insert(index, short);
+                Ok(Op::RemoveShort { id })
+            }
+            Op::RemoveShort { id } => {
+                let index = self.short_index(id)?;
+                if self.on == Some(id) {
+                    return Err(EditError::ShortOpen(id));
+                }
+                let short = self.shorts.remove(index);
+                Ok(Op::AddShort { index, short })
+            }
+            Op::RenameShort { id, name } => {
+                let index = self.short_index(id)?;
+                Ok(Op::RenameShort { id, name: std::mem::replace(&mut self.shorts[index].name, name) })
+            }
         }
+    }
+
+    /// Whether `tracks` could be added: their ids are unused, both in the
+    /// project and among themselves and `seen`, and their clips are valid.
+    fn check_new_tracks(&self, tracks: &[Track], mut seen: HashSet<u64>) -> Result<(), EditError> {
+        for track in tracks {
+            for id in std::iter::once(track.id.0).chain(track.clips.iter().map(|c| c.id.0)) {
+                self.check_new_id(id)?;
+                if !seen.insert(id) {
+                    return Err(EditError::DuplicateId(id));
+                }
+            }
+            check_subtitles(track)?;
+            for (i, clip) in track.clips.iter().enumerate() {
+                self.check_clip(clip, track)?;
+                if i > 0 && track.clips[i - 1].end() > clip.start {
+                    return Err(EditError::InvalidTrack(track.id));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Applies ops in order, all or nothing. Returns the inverse transaction.
@@ -1073,7 +1188,14 @@ impl Project {
             claim(marker.id.0)?;
             self.check_marker(marker)?;
         }
-        for track in &self.tracks {
+        if let Some(id) = self.on {
+            self.short_index(id)?;
+        }
+        for short in &self.shorts {
+            claim(short.id.0)?;
+            check_settings(&short.settings)?;
+        }
+        for track in self.all_tracks() {
             claim(track.id.0)?;
             check_subtitles(track)?;
             for (i, clip) in track.clips.iter().enumerate() {
@@ -1114,7 +1236,24 @@ fn check_media(m: &Media) -> Result<(), EditError> {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Transaction {
     pub label: String,
+    /// The timeline that is open when its ops start.
+    #[serde(default)]
+    pub on: Option<ShortId>,
     pub ops: Vec<Op>,
+}
+
+/// Applies `ops` starting on the timeline `on`, which the user may have left
+/// since. Returns what takes them back, and the timeline that starts on.
+fn run(project: &mut Project, on: Option<ShortId>, ops: Vec<Op>) -> Result<(Vec<Op>, Option<ShortId>), EditError> {
+    let was = project.on;
+    project.open(on)?;
+    match project.apply_all(ops) {
+        Ok(inverse) => Ok((inverse, project.on)),
+        Err(e) => {
+            project.open(was).expect("it was open before");
+            Err(e)
+        }
+    }
 }
 
 /// Undo and redo stacks of transactions.
@@ -1126,8 +1265,8 @@ pub struct History {
 
 impl History {
     pub fn apply(&mut self, project: &mut Project, tx: Transaction) -> Result<(), EditError> {
-        let inverse = project.apply_all(tx.ops)?;
-        self.undo.push(Transaction { label: tx.label, ops: inverse });
+        let (inverse, on) = run(project, tx.on, tx.ops)?;
+        self.undo.push(Transaction { label: tx.label, on, ops: inverse });
         self.redo.clear();
         Ok(())
     }
@@ -1144,15 +1283,15 @@ impl History {
     /// Undoes the last transaction; returns its label.
     pub fn undo(&mut self, project: &mut Project) -> Option<String> {
         let tx = self.undo.pop()?;
-        let redo = project.apply_all(tx.ops).expect("an inverse transaction applies");
-        self.redo.push(Transaction { label: tx.label.clone(), ops: redo });
+        let (redo, on) = run(project, tx.on, tx.ops).expect("an inverse transaction applies");
+        self.redo.push(Transaction { label: tx.label.clone(), on, ops: redo });
         Some(tx.label)
     }
 
     pub fn redo(&mut self, project: &mut Project) -> Option<String> {
         let tx = self.redo.pop()?;
-        let undo = project.apply_all(tx.ops).expect("a redo transaction applies");
-        self.undo.push(Transaction { label: tx.label.clone(), ops: undo });
+        let (undo, on) = run(project, tx.on, tx.ops).expect("a redo transaction applies");
+        self.undo.push(Transaction { label: tx.label.clone(), on, ops: undo });
         Some(tx.label)
     }
 

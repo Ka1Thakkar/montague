@@ -68,6 +68,8 @@ export function onlyIn(a: Project, b: Project): Span[] {
 
 export type Review = {
   changeset: Changeset;
+  /// The timeline it is shown on.
+  on: number | null;
   focus: Focus;
   /// The user asked to see these, rather than them having just arrived.
   asked: boolean;
@@ -141,7 +143,9 @@ export function useReview(session: number | null, project: Project | undefined, 
     setHidden(new Set());
   });
 
-  const waiting = changesets.filter((c) => c.proposals.length > 0);
+  // Only those for the open timeline are drawn over it.
+  const on = project?.on ?? null;
+  const waiting = changesets.filter((c) => c.proposals.length > 0 && c.on === on);
   const changeset =
     waiting.find((c) => c.id === picked?.changeset && !hidden.has(c.id)) ?? waiting.filter((c) => !hidden.has(c.id)).pop() ?? null;
   const proposal = changeset?.proposals.find((p) => changeset.id === picked?.changeset && p.id === picked.proposal)?.id ?? null;
@@ -157,19 +161,20 @@ export function useReview(session: number | null, project: Project | undefined, 
       const rearranged = !removed.length && !added.length && layout(project) !== layout(after);
       const lengths: [number, number] = [duration(project), duration(after)];
       const adjusted = adjustments(project, after);
-      setReview({ changeset, focus: { changeset: changeset.id, proposal }, asked, after, removed, added, rearranged, adjusted, lengths, withEarlier });
+      setReview({ changeset, on, focus: { changeset: changeset.id, proposal }, asked, after, removed, added, rearranged, adjusted, lengths, withEarlier });
     };
     // A proposal that no longer fits has nothing to show; the panel says why.
     load().catch(() => alive && setReview(null));
     return () => {
       alive = false;
     };
-  }, [project, changeset, proposal, asked]);
+  }, [project, on, changeset, proposal, asked]);
 
   const show = useCallback((focus: Focus) => {
     setHidden((h) => new Set([...h].filter((id) => id !== focus.changeset)));
     setPicked(focus);
   }, [setHidden, setPicked]);
   const hide = useCallback((id: number) => setHidden((h) => new Set(h).add(id)), [setHidden]);
-  return { review, show, hide };
+  // One made for the timeline that was open until now isn't drawn over this.
+  return { review: review?.on === on ? review : null, show, hide };
 }

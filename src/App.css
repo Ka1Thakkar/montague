@@ -817,6 +817,56 @@ input.timecode {
   background: var(--panel);
 }
 
+/* Which timeline is open (see TimelineTabs.tsx). */
+.tl-tabs {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+  height: 28px;
+  padding: 0 6px 0 10px;
+  border-bottom: 1px solid var(--ground);
+  border-radius: 8px 0 0;
+  background: var(--panel);
+}
+
+.tl-tabs .side-tabs {
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.tl-tabs [role="tab"] {
+  flex: none;
+  gap: 6px;
+}
+
+.tl-tabs [role="tab"][aria-selected="true"] {
+  box-shadow: inset 0 -2px var(--accent);
+}
+
+.tl-tabs [role="tab"] small {
+  color: var(--text-faint);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+.tl-tabs input {
+  flex: none;
+  align-self: center;
+  width: 140px;
+  height: 22px;
+}
+
+.tl-tabs > .icon {
+  flex: none;
+  height: 22px;
+}
+
+.tl-tabs + .tl-tools {
+  border-radius: 0;
+}
+
 .tl-tools > .divider {
   margin: 0 6px;
 }
@@ -3257,6 +3307,12 @@ button[hidden] {
   box-shadow: 0 12px 32px rgb(0 0 0 / 0.35);
 }
 
+/* Where it was asked for, rather than above a button. */
+.menu.at {
+  position: fixed;
+  bottom: auto;
+}
+
 .menu.left {
   left: 0;
 }
@@ -3652,6 +3708,11 @@ button[hidden] {
 
 .dialog p.help {
   margin: 10px 0 0;
+}
+
+/* What the dialog is about, under its title. */
+.dialog h2 + p.help {
+  margin: -2px 0 10px;
 }
 
 .dialog select {
@@ -4285,9 +4346,14 @@ div.insp-value {
   border-radius: 0;
 }
 
-.mac .app.solo :is(.bin-head, .agent-head, .tl-tools, .script-side .head:first-child),
+.mac .app.solo :is(.bin-head, .agent-head, .tl-tabs, .script-side .head:first-child),
 .mac .agent-window .agent-head {
   padding-left: 80px;
+}
+
+.app.solo .tl-tabs {
+  height: 34px;
+  border-radius: 0;
 }
 
 .app.solo :is(.bin, .tl-tools),

@@ -13,7 +13,7 @@ use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
 use crate::export::{self, ExportError};
 use crate::preview::{Preview, decode};
-use crate::project::{MediaId, Project};
+use crate::project::{MediaId, Project, ShortId};
 use crate::project::session::{Edit, Probe, Session, Snapshot};
 use crate::proxy::{self, Proxies};
 
@@ -285,6 +285,20 @@ pub fn project_play(app: AppHandle, workspace: State<'_, Workspace>, changeset: 
         Some(project) => app.state::<Preview>().set_project(project, Some(at)),
         None => Ok(()),
     }
+}
+
+/// Opens a short's timeline, or with none the full video's, at `at` seconds.
+/// Not async, so it stays in order with seeks.
+#[tauri::command]
+pub fn timeline_open(app: AppHandle, workspace: State<'_, Workspace>, short: Option<ShortId>, at: f64) -> Result<(), String> {
+    let mut inner = workspace.lock();
+    inner.session.open_timeline(short).map_err(|e| e.to_string())?;
+    // Proposals playing are for the timeline that was open.
+    inner.showing = None;
+    if let Some(project) = inner.next_to_play() {
+        app.state::<Preview>().set_project(project, Some(at))?;
+    }
+    inner.publish(&app, true)
 }
 
 /// The current snapshot, for the UI when it starts.

@@ -15,7 +15,7 @@ use super::changeset::{self, Changeset, Intent, Proposal, intent_ops};
 use super::edit;
 use super::grade::{Grade, GradeChange};
 use super::keys::{Ease, Key, Prop};
-use super::model::{Clip, ClipId, Crop, CueKey, EditError, History, Level, Media, MediaId, Placement, Op, Project, ScriptDoc, ScriptId, Settings, Track, TrackId, TrackKind, Transaction};
+use super::model::{Clip, ClipId, Crop, CueKey, EditError, History, Level, Media, MediaId, Placement, Op, Project, ScriptDoc, ScriptId, Settings, Short, ShortId, Track, TrackId, TrackKind, Transaction};
 use super::store::{self, StoreError};
 use super::speed::Speed;
 use super::subtitles::{self, NewLine, Spoken, Stretch, Subtitles};
@@ -299,6 +299,13 @@ pub enum Edit {
     AddTrack { track: TrackKind },
     /// Removes a track and what is on it.
     RemoveTrack { track: TrackId },
+    /// Adds an empty timeline for a vertical video and opens it. Without a
+    /// name it gets a number.
+    AddShort { name: Option<String> },
+    RenameShort { short: ShortId, name: String },
+    /// Takes a short off with all on its timeline. The full video opens if
+    /// it was open.
+    RemoveShort { short: ShortId },
     /// Renames a track, or turns its switches on or off.
     SetTrack {
         track: TrackId,
@@ -556,11 +563,19 @@ pub fn project_dir(path: &Path) -> PathBuf {
     }
 }
 
+/// See [`Session::version`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Version {
+    session: u64,
+    state: u64,
+    on: Option<ShortId>,
+}
+
 /// A save in progress: see [`Session::prepare_save`].
 pub struct PendingSave {
     pub dir: PathBuf,
     project: Project,
-    version: (u64, u64),
+    version: Version,
 }
 
 impl PendingSave {
@@ -705,9 +720,17 @@ impl Session {
     }
 
     /// Identifies this session and the project's state in it: equal versions
-    /// mean an identical project.
-    pub fn version(&self) -> (u64, u64) {
-        (self.id, self.state)
+    /// mean an identical project, with the same timeline open.
+    pub fn version(&self) -> Version {
+        Version { session: self.id, state: self.state, on: self.project.on }
+    }
+
+    /// Opens the timeline of `short`, or the full video's. Not an edit: there
+    /// is nothing to undo or save.
+    pub fn open_timeline(&mut self, short: Option<ShortId>) -> Result<(), SessionError> {
+        self.project.open(short)?;
+        self.typing = None;
+        Ok(())
     }
 
     /// Saves to `to` (Save As), or where it was last saved. Returns where.
@@ -733,18 +756,23 @@ impl Session {
     /// that was written; edits made during the write keep it dirty. Ignored
     /// if another project was opened meanwhile.
     pub fn finish_save(&mut self, save: &PendingSave) {
-        if save.version.0 == self.id {
+        if save.version.session == self.id {
             self.path = Some(save.dir.clone());
-            self.saved = Some(save.version.1);
+            self.saved = Some(save.version.state);
         }
     }
 
     fn commit(&mut self, label: &str, ops: Vec<Op>) -> Result<(), SessionError> {
+        self.commit_on(self.project.on, label, ops)
+    }
+
+    /// Applies `ops` to the timeline `on`, which opens.
+    fn commit_on(&mut self, on: Option<ShortId>, label: &str, ops: Vec<Op>) -> Result<(), SessionError> {
         if ops.is_empty() {
             return Ok(());
         }
         self.typing = None;
-        self.history.apply(&mut self.project, Transaction { label: label.into(), ops })?;
+        self.history.apply(&mut self.project, Transaction { label: label.into(), on, ops })?;
         self.undo_states.push(self.state);
         self.redo_states.clear();
         self.state = self.next_state;
@@ -799,7 +827,7 @@ impl Session {
         let mut draft = Draft::new(&self.project);
         for (i, (id, file)) in files.iter().enumerate() {
             let old = self.project.media.get(id).ok_or(EditError::UnknownMedia(*id))?;
-            let clips = || self.project.tracks.iter().flat_map(|t| t.clips.iter().map(move |c| (t.kind, c))).filter(|(_, c)| c.media == *id);
+            let clips = || self.project.all_tracks().flat_map(|t| t.clips.iter().map(move |c| (t.kind, c))).filter(|(_, c)| c.media == *id);
             let why = if file.still != old.still {
                 Some("one is a still image and the other isn't")
             } else if !file.has_video && clips().any(|(kind, _)| kind == TrackKind::Video) {
@@ -972,7 +1000,8 @@ impl Session {
         &self.changesets
     }
 
-    /// Starts a changeset for `author` to propose into.
+    /// Starts a changeset for `author` to propose into, for the timeline open
+    /// now.
     pub fn open_changeset(&mut self, title: &str, author: &str) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
@@ -999,15 +1028,17 @@ impl Session {
         let Some(proposal) = proposal else { return Ok(Preview { project: changeset.staged.clone(), with_earlier: false }) };
         let last = changeset.proposals.iter().position(|p| p.id == proposal).ok_or(SessionError::Nothing("that proposal is gone"))?;
         let upto = &changeset.proposals[..=last];
-        match self.with_proposals(&upto[last..]) {
+        match self.with_proposals(changeset.on, &upto[last..]) {
             Ok(draft) => Ok(Preview { project: draft.project, with_earlier: false }),
-            Err(_) => Ok(Preview { project: self.with_proposals(upto)?.project, with_earlier: true }),
+            Err(_) => Ok(Preview { project: self.with_proposals(changeset.on, upto)?.project, with_earlier: true }),
         }
     }
 
-    /// `proposals` worked out again on the project, without any others.
-    fn with_proposals<'a>(&self, proposals: impl IntoIterator<Item = &'a Proposal>) -> Result<Draft, SessionError> {
+    /// `proposals` worked out again on the project's timeline `on`, without
+    /// any others.
+    fn with_proposals<'a>(&self, on: Option<ShortId>, proposals: impl IntoIterator<Item = &'a Proposal>) -> Result<Draft, SessionError> {
         let mut draft = Draft::new(&self.project);
+        draft.apply([Op::Open { short: on }])?;
         for p in proposals {
             let conflict = |error: SessionError| SessionError::Conflict { label: p.label.clone(), error: Box::new(error) };
             match intent_ops(&draft.project, &p.intent, &p.made) {
@@ -1048,11 +1079,11 @@ impl Session {
             changeset.proposals.iter().flat_map(|p| p.ops.iter().cloned()).collect()
         } else {
             // Worked out again without the proposals left out.
-            self.with_proposals(changeset.proposals.iter().filter(chosen))?.ops
+            self.with_proposals(changeset.on, changeset.proposals.iter().filter(chosen))?.ops
         };
-        let title = changeset.title.clone();
+        let (title, on) = (changeset.title.clone(), changeset.on);
         self.changesets.retain(|c| c.id != id);
-        self.commit(&title, ops)
+        self.commit_on(on, &title, ops)
     }
 
     /// Brings the changesets up to date with the project after it changed.
@@ -1141,6 +1172,9 @@ pub(super) fn edit_ops(project: &Project, edit: &Edit) -> Result<(&'static str, 
             ("Add Track", vec![edit::add_track(project, *track, next_track_name(project, *track), index)])
         }
         Edit::RemoveTrack { track } => ("Delete Track", remove_track(project, *track)?),
+        Edit::AddShort { name } => ("New Short", add_short(project, name.as_deref())),
+        Edit::RenameShort { short, name } => ("Rename Short", rename_short(project, *short, name)?),
+        Edit::RemoveShort { short } => ("Delete Short", remove_short(project, *short)?),
         Edit::SetTrack { track, name, muted, hidden, locked } => {
             let t = project.track(*track).ok_or(EditError::UnknownTrack(*track))?;
             let name = name.as_deref().map(str::trim).filter(|n| !n.is_empty()).unwrap_or(&t.name).to_string();
@@ -1151,6 +1185,38 @@ pub(super) fn edit_ops(project: &Project, edit: &Edit) -> Result<(&'static str, 
         }
     };
     Ok((label, respect_locks(project, settle_subtitles(project, edit, ops))?))
+}
+
+/// The size a new short has.
+const SHORT_SIZE: (u32, u32) = (1080, 1920);
+
+fn add_short(project: &Project, name: Option<&str>) -> Vec<Op> {
+    let taken = |name: &str| project.shorts.iter().any(|s| s.name == name);
+    let name = name.map(str::trim).filter(|n| !n.is_empty()).map_or_else(
+        || (1..).map(|n| format!("Short {n}")).find(|n| !taken(n)).expect("there are more numbers than shorts"),
+        str::to_string,
+    );
+    let blank = blank_project();
+    // Chosen, so the first video put on it doesn't make it wide.
+    let settings = Settings { width: SHORT_SIZE.0, height: SHORT_SIZE.1, chosen: true, ..project.full_settings().clone() };
+    let id = ShortId(project.new_id());
+    let tracks = blank.tracks.into_iter().map(|t| Track { id: TrackId(project.new_id()), ..t }).collect();
+    vec![Op::AddShort { index: project.shorts.len(), short: Short { id, name, settings, tracks } }, Op::Open { short: Some(id) }]
+}
+
+fn rename_short(project: &Project, short: ShortId, name: &str) -> Result<Vec<Op>, SessionError> {
+    let old = project.short(short).ok_or(EditError::UnknownShort(short))?;
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(SessionError::Nothing("a short needs a name"));
+    }
+    Ok(if old.name == name { Vec::new() } else { vec![Op::RenameShort { id: short, name: name.into() }] })
+}
+
+fn remove_short(project: &Project, short: ShortId) -> Result<Vec<Op>, SessionError> {
+    project.short(short).ok_or(EditError::UnknownShort(short))?;
+    let close = (project.on == Some(short)).then_some(Op::Open { short: None });
+    Ok(close.into_iter().chain([Op::RemoveShort { id: short }]).collect())
 }
 
 fn set_format(project: &Project, width: u32, height: u32, rate: Rate) -> Result<Vec<Op>, SessionError> {
@@ -1458,7 +1524,7 @@ fn place_media(project: &Project, media: MediaId, at: Option<f64>, track: Option
 }
 
 fn remove_media(project: &Project, media: &[MediaId]) -> Result<Vec<Op>, SessionError> {
-    if project.tracks.iter().flat_map(|t| &t.clips).any(|c| media.iter().any(|&m| c.uses(m))) {
+    if project.all_tracks().flat_map(|t| &t.clips).any(|c| media.iter().any(|&m| c.uses(m))) {
         return Err(SessionError::Nothing("clips still use that file; delete them first"));
     }
     let markers = project.markers.iter().filter(|m| media.contains(&m.media)).map(|m| Op::RemoveMarker { id: m.id });

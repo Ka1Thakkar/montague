@@ -9,7 +9,7 @@ import { ScriptEditor, revealInScript } from "./ScriptEditor";
 import { ScriptRead, revealInRead } from "./ScriptRead";
 import { usePaceFromTakes, useScriptView, useVim, useWpm } from "./prefs";
 import { listen } from "@tauri-apps/api/event";
-import { clock, filled, markerTimes, secs, type Clip, type Cue, type CueEntry, type Pace, type CueKind, type Parsed, type Project, type ScriptDoc } from "./project";
+import { clock, filled, markerTimes, secs, timelines, type Clip, type Cue, type CueEntry, type Pace, type CueKind, type Parsed, type Project, type ScriptDoc } from "./project";
 import { Icon } from "./Icon";
 import { Splitter, type Sized } from "./Splitter";
 
@@ -217,13 +217,15 @@ export function ScriptPage({
     if (!project || !script) return null;
     const slots = markersOf(number).filter((m) => m.length != null);
     if (!slots.length) return null;
-    return slots.every((m) => filled(project, m)) ? "placed" : "waiting";
+    const all = timelines(project);
+    return slots.every((m) => all.some(({ tracks }) => filled({ ...project, tracks }, m))) ? "placed" : "waiting";
   };
-  /// The first clip made for cue `i`, if there is one.
-  const madeFor = (i: number) => {
+  /// The first clip made for cue `i` in `tracks`, the open timeline's unless
+  /// given, if there is one.
+  const madeFor = (i: number, tracks = project?.tracks) => {
     const all = parsed?.cues ?? [];
     const occurrence = all.slice(0, i).filter((c) => c.text === all[i].text).length;
-    const made = project?.tracks.flatMap((t) => t.clips).filter((c) => c.cue?.script === script?.id && c.cue?.text === all[i].text && c.cue.occurrence === occurrence) ?? [];
+    const made = tracks?.flatMap((t) => t.clips).filter((c) => c.cue?.script === script?.id && c.cue?.text === all[i].text && c.cue.occurrence === occurrence) ?? [];
     return made.sort((a, b) => a.start - b.start)[0];
   };
   const [tab, setTab] = useState<"cues" | "shots">("cues");
@@ -476,7 +478,8 @@ export function ScriptPage({
               : parsed?.cues.map((c, i) => {
                   const { entry, pending } = classOf(i);
                   const made = madeFor(i);
-                  const status = made ? MADE : shotOf(c.number) === "placed" ? SHOT.placed : entry ? STATUS[entry.kind] : UNKNOWN;
+                  const anywhere = made ?? (project && timelines(project).some((t) => madeFor(i, t.tracks)));
+                  const status = anywhere ? MADE : shotOf(c.number) === "placed" ? SHOT.placed : entry ? STATUS[entry.kind] : UNKNOWN;
                   return (
                     <CueRow
                       key={c.number}

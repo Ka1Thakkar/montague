@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use super::edit;
 use std::collections::HashMap;
 
-use super::model::{Clip, ClipId, CueEntry, CueKey, CueRef, EditError, Marker, MarkerId, MediaId, Op, Project, TrackKind};
+use super::model::{Clip, ClipId, CueEntry, CueKey, CueRef, EditError, Marker, MarkerId, MediaId, Op, Project, ShortId, TrackKind};
 use super::session::{Edit, SessionError, edit_ops, respect_locks, snap};
 use super::time::Time;
 
@@ -82,6 +82,8 @@ pub struct Changeset {
     pub title: String,
     /// Who proposed it, such as the agent's name.
     pub author: String,
+    /// The timeline it is for: a short's, or the full video's.
+    pub on: Option<ShortId>,
     pub proposals: Vec<Proposal>,
     /// The project with the proposals that fit applied: what the author
     /// sees and proposes against.
@@ -98,6 +100,7 @@ impl Changeset {
             id,
             title: title.into(),
             author: author.into(),
+            on: project.on,
             proposals: Vec::new(),
             staged: project.clone(),
             base: state,
@@ -112,8 +115,17 @@ impl Changeset {
             return;
         }
         let mut staged = project.clone();
+        // Its short may be gone, and then none of it fits.
+        let gone = staged.open(self.on).err();
+        if gone.is_some() {
+            staged.open(None).expect("the full video's timeline is always there");
+        }
         for p in &mut self.proposals {
             p.ops.clear();
+            if let Some(gone) = &gone {
+                p.conflict = Some(gone.to_string());
+                continue;
+            }
             p.conflict = match staged_ops(&staged, &p.intent, &p.made) {
                 Ok((ops, next)) => {
                     p.ops = ops;
@@ -177,7 +189,7 @@ fn named_clips(edit: &Edit) -> Vec<ClipId> {
         Edit::SetLevel { clips, .. } | Edit::Place { clips, .. } | Edit::Grade { clips, .. } | Edit::SetTitle { clips, .. } | Edit::SetCard { clips, .. } | Edit::SetLook { clips, .. } | Edit::SetTransition { clips, .. } | Edit::SetSpeed { clips, .. } | Edit::Key { clips, .. } | Edit::Unkey { clips, .. } | Edit::Ease { clips, .. } | Edit::Animate { clips, .. } | Edit::JoinSubtitles { clips } => clips.clone(),
         Edit::WordSubtitles { lines } => lines.iter().map(|(id, _)| *id).collect(),
         Edit::Freeze { clip, .. } => clip.iter().copied().collect(),
-        Edit::Subtitles { .. } | Edit::Restore { .. } | Edit::Paste { .. } | Edit::Overlay { .. } | Edit::PlaceMedia { .. } | Edit::RemoveMedia { .. } | Edit::SetFormat { .. } | Edit::AddTitle { .. } | Edit::AddCard { .. } | Edit::AddScene { .. } | Edit::AddTrack { .. } | Edit::RemoveTrack { .. } | Edit::SetTrack { .. } => Vec::new(),
+        Edit::Subtitles { .. } | Edit::Restore { .. } | Edit::Paste { .. } | Edit::Overlay { .. } | Edit::PlaceMedia { .. } | Edit::RemoveMedia { .. } | Edit::SetFormat { .. } | Edit::AddTitle { .. } | Edit::AddCard { .. } | Edit::AddScene { .. } | Edit::AddTrack { .. } | Edit::RemoveTrack { .. } | Edit::SetTrack { .. } | Edit::AddShort { .. } | Edit::RenameShort { .. } | Edit::RemoveShort { .. } => Vec::new(),
     }
 }
 
