@@ -546,14 +546,15 @@ fn words_are_coloured_in_the_same_frames_in_the_preview_and_the_export() {
     let mut session = Session::default();
     session.import(&[decode::probe(&source()).unwrap()]).unwrap();
     let media = *session.project().media.keys().next().unwrap();
-    // The second starts within a frame, and the third is on a row below.
-    let said = [(0.3, "MMMM"), (0.61, "WWWW"), (0.9, "MWMW")];
+    // Short enough for the first two to share a row in any font. The second
+    // starts within a frame, and the third is on a row below.
+    let said = [(0.3, "MMM"), (0.61, "WWW"), (0.9, "MWM")];
     let spoken = Spoken {
         parts: vec![Stretch { media, from: secs(0.3), to: secs(1.2) }],
         words: said.map(|(at, w)| SaidWord { media, at: secs(at), text: w.into() }).to_vec(),
         ..Default::default()
     };
-    let line = NewLine { start: 0.2, end: 1.2, text: "MMMM WWWW\nMWMW".into(), spoken: Some(spoken) };
+    let line = NewLine { start: 0.2, end: 1.2, text: "MMM WWW\nMWM".into(), spoken: Some(spoken) };
     session.edit(&Edit::Subtitles { add: vec![line], remove: vec![], ends: vec![], skip: vec![], fresh: false }).unwrap();
     let id = session.project().subtitles().unwrap().0.clips[0].id;
     // Solid behind, so that nothing else has the colour.
@@ -570,7 +571,7 @@ fn words_are_coloured_in_the_same_frames_in_the_preview_and_the_export() {
         let mut counts = [0; 3];
         points.iter().for_each(|p| counts[of(p)] += 1);
         let best = (0..3).max_by_key(|&i| counts[i]).unwrap();
-        (points.len() > 60).then(|| {
+        (points.len() > 40).then(|| {
             assert!(counts[best] * 10 > points.len() * 9, "one word at a time: {counts:?}");
             best
         })
