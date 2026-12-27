@@ -4,7 +4,7 @@ import { Icon } from "./Icon";
 import type { Carried } from "./carry";
 import { CARDS, Library, TITLES, TRANSITIONS, type WordsKind } from "./Library";
 import { useBinTab, type BinTab } from "./prefs";
-import { baseName, type CardLook, type Edit, type Media, type Project, secs, isDrawn, type Transition } from "./project";
+import { baseName, type CardLook, type Edit, type Media, type Project, secs, isDrawn, timelines, type Transition } from "./project";
 import { useShared } from "./shared";
 
 const TABS: [BinTab, string][] = [
@@ -105,7 +105,7 @@ export function MediaBin({
   const [query, setQuery] = useState("");
   const uses = useMemo(() => {
     const count = new Map<number, number>();
-    for (const t of project.tracks) for (const c of t.clips) {
+    for (const { tracks } of timelines(project)) for (const t of tracks) for (const c of t.clips) {
       const media = isDrawn(c) ? c.card?.picture : c.media;
       if (media) count.set(media, (count.get(media) ?? 0) + 1);
     }

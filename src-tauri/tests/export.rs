@@ -71,6 +71,43 @@ fn project(path: &Path) -> Project {
     p
 }
 
+/// A short's timeline exports in its own shape and length, and the full
+/// video's as if there were no shorts.
+#[test]
+fn each_timeline_exports_on_its_own() {
+    use montague_lib::project::session::{Edit, Probe, Session};
+    if !ffmpeg_available() {
+        return;
+    }
+    decode::init().unwrap();
+    let path = source();
+    let file = decode::probe(&path).unwrap();
+    let probe = || Probe { ..file.clone() };
+    let mut s = Session::default();
+    s.import(&[probe()]).unwrap();
+    let alone = s.project().clone();
+    s.edit(&Edit::AddShort { name: None }).unwrap();
+    s.edit(&Edit::SetFormat { width: 180, height: 320, rate: Rate { num: 30, den: 1 } }).unwrap();
+    s.import(&[probe()]).unwrap();
+    let clip = s.project().tracks[0].clips[0].id;
+    s.edit(&Edit::Trim { clip, edge: edit::Edge::End, to: 1.0 }).unwrap();
+
+    let make = |name: &str, p: &Project| {
+        let out = dir().join(name);
+        export(Arc::new(p.clone()), &out, &Options::default(), &mut |_| true).unwrap();
+        out
+    };
+    let short = make("a-short.mp4", s.project());
+    let (_, info) = decode::Media::open(&short).unwrap();
+    assert_eq!((info.width, info.height), (180, 320));
+    assert!((info.duration - 1.0).abs() < 0.1, "{}", info.duration);
+
+    s.open_timeline(None).unwrap();
+    assert!(s.project().shorts.len() == 1);
+    let (with, without) = (make("with-a-short.mp4", s.project()), make("without.mp4", &alone));
+    assert!(std::fs::read(with).unwrap() == std::fs::read(without).unwrap(), "the full video is as it was");
+}
+
 /// Mean luma of a column band, for telling black bars from picture.
 fn luma(frame: &montague_lib::preview::VideoFrame, x0: u32, x1: u32) -> f64 {
     let y = &frame.planes[0];

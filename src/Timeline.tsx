@@ -65,6 +65,8 @@ type Props = {
   dropAt: React.RefObject<((x: number, y: number, item: Carried) => Drop | null) | null>;
   /// The file being dragged here, and where it would land.
   dropping: (Drop & { item: Carried }) | null;
+  /// The strip that says which timeline is open.
+  tabs: ReactNode;
   /// Buttons for the bar above it, and what goes under that bar.
   tools: ReactNode;
   /// In a window of its own, with the tools for its title bar.
@@ -313,7 +315,7 @@ const TrackHead = memo(function TrackHead({ track, onEdit }: { track: Track; onE
   );
 });
 
-export function Timeline({ project, duration, fps, selection, onSelect, onSeek, onEdit, onTransition, marks, fitKey, cuts, changes, picture, dropAt, dropping, tools, solo, onDetach, notice }: Props) {
+export function Timeline({ project, duration, fps, selection, onSelect, onSeek, onEdit, onTransition, marks, fitKey, cuts, changes, picture, dropAt, dropping, tabs, tools, solo, onDetach, notice }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const [pps, setPps] = useState(50);
@@ -818,6 +820,7 @@ export function Timeline({ project, duration, fps, selection, onSelect, onSeek, 
 
   return (
     <div className="tl-main">
+      {tabs}
       <div className="tl-tools" data-tauri-drag-region={solo || undefined}>
         {tools}
         <span className="spacer" />

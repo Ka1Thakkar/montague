@@ -601,7 +601,9 @@ async fn an_agent_makes_the_cards_a_script_asks_for() {
     assert!(made["length"].as_f64().unwrap() > 5.0, "until after the last is said: {made}");
     assert_eq!(made["cueAlsoAt"].as_array().unwrap().len(), 1, "the footage is there twice: {made}");
     let card_of = |timeline: &Value| timeline["tracks"].as_array().unwrap().iter().flat_map(|t| t["clips"].as_array().unwrap().clone()).find(|c| !c["card"].is_null()).unwrap();
-    let clip = card_of(&ask("get_timeline", json!({})).await.unwrap());
+    let timeline = ask("get_timeline", json!({})).await.unwrap();
+    assert_eq!(timeline["timeline"], "the full video");
+    let clip = card_of(&timeline);
     assert_eq!((&clip["card"]["beats"], &clip["cue"]["number"]), (&json!([7.5, 8.5, 10.0]), &json!(1)), "{clip}");
     assert_eq!((&made["clip"], clip.get("title")), (&clip["id"], None));
     // Made once.

@@ -9,7 +9,7 @@ use std::time::Duration;
 use tauri::{AppHandle, Manager, State};
 
 use crate::project::recovery::{Recovery, Slot};
-use crate::project::session::Session;
+use crate::project::session::{Session, Version};
 use crate::workspace::Workspace;
 
 /// How often unsaved changes are copied.
@@ -32,7 +32,7 @@ pub fn setup(app: &AppHandle) -> Result<(), String> {
         .name("montague-recovery".into())
         .spawn(move || {
             // The version last copied, if a copy is on disk.
-            let mut copied: Option<(u64, u64)> = None;
+            let mut copied: Option<Version> = None;
             loop {
                 std::thread::sleep(EVERY);
                 let wanted = {

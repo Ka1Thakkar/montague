@@ -24,9 +24,12 @@ export function ExportDialog({
   duration,
   marks,
   subtitles,
+  timeline,
   onExport,
   onClose,
 }: {
+  /// Which is exported, when there is more than one.
+  timeline?: string;
   settings: Settings;
   fps: number;
   duration: number;
@@ -56,6 +59,7 @@ export function ExportDialog({
   const ranged = marked && range;
   return (
     <Dialog title="Export" onClose={onClose}>
+      {timeline && <p className="help">Exporting {timeline}.</p>}
       <div className="setrow">
         <span>
           Format

@@ -34,6 +34,8 @@ export const COMMANDS: [string, string, IconName, string?, string?][] = [
   ["import_on_top", "Add files on top at the playhead", "import", "⇧⌘I", "overlay b-roll"],
   ["add_video_track", "Add a video track", "tracks", undefined, "layer"],
   ["add_audio_track", "Add an audio track", "tracks", undefined, "sound music layer"],
+  ["new_short", "New short", "plus", undefined, "timeline vertical"],
+  ["delete_short", "Delete this short", "trash", undefined, "remove timeline"],
   ["export", "Export", "import", "⌘E", "render save video share"],
   ["project_settings", "Project settings", "settings", undefined, "frame size rate resolution format"],
   ["new", "New project", "plus", "⌘N"],

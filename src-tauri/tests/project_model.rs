@@ -232,7 +232,7 @@ fn every_edit_keeps_the_model_valid_and_undo_restores_it_exactly() {
                 continue;
             }
             let before = p.clone();
-            match history.apply(&mut p, Transaction { label: "edit".into(), ops }) {
+            match history.apply(&mut p, Transaction { label: "edit".into(), on: None, ops }) {
                 Ok(()) => {
                     applied_total += 1;
                     p.validate().expect("valid after an edit");
@@ -261,6 +261,78 @@ fn every_edit_keeps_the_model_valid_and_undo_restores_it_exactly() {
     let cases = cases().len();
     assert!(applied_total >= cases * 10, "only {applied_total} edits applied over {cases} cases");
     assert!(rejected_total >= cases, "only {rejected_total} edits rejected over {cases} cases");
+}
+
+/// Edits to several timelines, with others opened in between, undo and redo
+/// exactly, and each opens the timeline it was on.
+#[test]
+fn edits_to_several_timelines_undo_on_their_own() {
+    use montague_lib::project::{Short, ShortId};
+    let (mut applied_total, mut shorts_total) = (0, 0);
+    run("several timelines", |rng| {
+        let mut p = random_project(rng);
+        let mut history = History::default();
+        let mut states = vec![p.clone()];
+        for _ in 0..40 {
+            // The user opens another, which is no edit.
+            let any = |rng: &mut Rng, p: &Project| (!p.shorts.is_empty() && rng.chance(70)).then(|| p.shorts[rng.below(p.shorts.len() as u64) as usize].id);
+            if rng.chance(40) {
+                let to = any(rng, &p);
+                p.open(to).unwrap();
+            }
+            let ops = match rng.below(12) {
+                0 | 1 => {
+                    let id = ShortId(p.new_id());
+                    let tracks = [TrackKind::Video, TrackKind::Audio].map(|k| montague_lib::project::Track::new(TrackId(p.new_id()), k, "T")).to_vec();
+                    let short = Short { id, name: "S".into(), settings: p.settings.clone(), tracks };
+                    vec![Op::AddShort { index: rng.below(p.shorts.len() as u64 + 1) as usize, short }, Op::Open { short: Some(id) }]
+                }
+                2 => match any(rng, &p) {
+                    // Refused while it is open.
+                    Some(id) => vec![Op::RemoveShort { id }],
+                    None => Vec::new(),
+                },
+                3 => match any(rng, &p) {
+                    Some(id) => vec![Op::RenameShort { id, name: rng.below(100).to_string() }, Op::Open { short: None }],
+                    None => Vec::new(),
+                },
+                _ => random_edit(rng, &mut p),
+            };
+            if ops.is_empty() {
+                continue;
+            }
+            let before = p.clone();
+            let on = p.on;
+            match history.apply(&mut p, Transaction { label: "edit".into(), on, ops }) {
+                Ok(()) => {
+                    applied_total += 1;
+                    p.validate().expect("valid after an edit");
+                    states.push(p.clone());
+                }
+                Err(_) => assert_eq!(p, before, "a failed edit left changes behind"),
+            }
+        }
+        shorts_total += p.shorts.len();
+        // The same project whichever timeline is open.
+        let same = |a: &Project, b: &Project| {
+            let mut a = a.clone();
+            a.open(b.on).unwrap();
+            assert_eq!(&a, b);
+        };
+        for expected in states.iter().rev().skip(1) {
+            // Wherever the user is by then.
+            p.open(None).unwrap();
+            history.undo(&mut p).expect("undo");
+            same(&p, expected);
+        }
+        for expected in states.iter().skip(1) {
+            p.open(None).unwrap();
+            history.redo(&mut p).expect("redo");
+            assert_eq!(&p, expected, "redo ends where the edit did");
+        }
+    });
+    let cases = cases().len();
+    assert!(applied_total >= cases * 10 && shorts_total >= cases, "{applied_total} edits and {shorts_total} shorts over {cases} cases");
 }
 
 #[test]

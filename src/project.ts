@@ -163,9 +163,16 @@ export type CueEntry = CueKey & {
   /// For a screen or asset cue: the shot's seconds.
   length: number | null;
 };
+/// A timeline beside the full video's, with a size of its own.
+export type Short = { id: number; name: string; settings: Settings; tracks: Track[] };
 export type Project = {
   version: number;
+  /// The open timeline's, as `tracks` are.
   settings: Settings;
+  /// The short that is open, left out when the full video is. Its entry in
+  /// `shorts` then holds the full video's settings and tracks.
+  on?: number;
+  shorts: Short[];
   look: CardLook;
   // JSON object keys are strings.
   media: Record<string, Media>;
@@ -208,7 +215,14 @@ export type Proposal = {
   /// Why it no longer fits the project, if it doesn't.
   conflict: string | null;
 };
-export type Changeset = { id: number; title: string; author: string; proposals: Proposal[] };
+export type Changeset = {
+  id: number;
+  title: string;
+  author: string;
+  proposals: Proposal[];
+  /// The short its proposals are for, null for the full video.
+  on: number | null;
+};
 
 /// An edit the UI asks the backend for (see `Edit` in session.rs). Times are
 /// timeline seconds; the backend snaps them to frames.
@@ -255,7 +269,11 @@ export type Edit =
   | { kind: "paste"; clips: Copied[]; at: number; insert: boolean }
   | { kind: "addTrack"; track: TrackKind }
   | { kind: "removeTrack"; track: number }
-  | { kind: "setTrack"; track: number; name?: string; muted?: boolean; hidden?: boolean; locked?: boolean };
+  | { kind: "setTrack"; track: number; name?: string; muted?: boolean; hidden?: boolean; locked?: boolean }
+  /// A new, empty short, which is opened.
+  | { kind: "addShort"; name: string | null }
+  | { kind: "renameShort"; short: number; name: string }
+  | { kind: "removeShort"; short: number };
 
 export const secs = (flicks: number) => flicks / FLICKS_PER_SECOND;
 /// "1:05" for 65 seconds.
@@ -280,7 +298,18 @@ export function speedName(clip: Clip) {
 }
 export const fps = (rate: Rate) => rate.num / rate.den;
 
-export function duration(project: Project) {
+/// Every timeline, the full video's first, each with its own settings and
+/// tracks whichever is open.
+export function timelines(project: Project) {
+  const on = project.on ?? null;
+  const full = project.shorts.find((s) => s.id === on) ?? project;
+  return [
+    { id: null as number | null, name: "Full video", settings: full.settings, tracks: full.tracks, open: on === null },
+    ...project.shorts.map(({ id, name, ...held }) => ({ id: id as number | null, name, ...(id === on ? { settings: project.settings, tracks: project.tracks } : held), open: id === on })),
+  ];
+}
+
+export function duration(project: Pick<Project, "tracks">) {
   let end = 0;
   for (const t of project.tracks) {
     const last = t.clips[t.clips.length - 1];

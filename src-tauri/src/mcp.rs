@@ -1561,7 +1561,7 @@ impl Tools {
 
 #[tool_router]
 impl Tools {
-    #[tool(description = "The timeline as it would be with your proposed changes applied: settings, media files (ids, names, durations) and tracks with their clips. Times are seconds; a clip shows its media from sourceIn to sourceOut, placed from start to end on the timeline, at speed times normal (negative plays from sourceOut back to sourceIn). Also lists your open changeset.")]
+    #[tool(description = "The timeline as it would be with your proposed changes applied. A project has one for the full video and one for each short made from it; this is the one the user has open, or had when you made your first change, and all your changes go on it. Settings, media files (ids, names, durations) and tracks with their clips. Times are seconds; a clip shows its media from sourceIn to sourceOut, placed from start to end on the timeline, at speed times normal (negative plays from sourceOut back to sourceIn). Also lists your open changeset.")]
     fn get_timeline(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>) -> Result<CallToolResult, ErrorData> {
         let caller = caller(&context);
         let mut result = None;
@@ -1572,6 +1572,7 @@ impl Tools {
                 None => session.project(),
             };
             let mut value = describe(project);
+            value["timeline"] = json!(project.on.and_then(|id| project.short(id)).map_or("the full video", |s| &s.name));
             value["changeset"] = match changeset {
                 Some(c) => json!({
                     "id": c.id,
