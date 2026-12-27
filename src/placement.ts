@@ -33,17 +33,19 @@ export function sizeIn(scale: number, picture: number, frame: number) {
 /// frame's when it hasn't been moved. A card's place is its template's.
 export type OwnBox = { width: number; height: number; x: number; y: number };
 
-/// `clip`'s box, if it is a title or a card; null until it is known.
+/// `clip`'s box, if it is a title, a card or a scene; null until it is known.
 export function useOwnBox(clip: Clip | null, settings: { width: number; height: number } | undefined, look: CardLook | undefined) {
   const [box, setBox] = useState<OwnBox | null>(null);
   const [width, height] = [settings?.width, settings?.height];
   // The project is a new object after every edit; what it says often isn't
   // any different.
-  const key = clip && isDrawn(clip) ? JSON.stringify({ title: clip.title, card: clip.card, look: clip.card && look }) : null;
+  const key = clip && isDrawn(clip) ? JSON.stringify({ title: clip.title, card: clip.card, scene: !!clip.scene, look: clip.card && look }) : null;
   useEffect(() => {
     if (!key) return setBox(null);
     let alive = true;
-    const { title, card, look } = JSON.parse(key);
+    const { title, card, scene, look } = JSON.parse(key);
+    // A scene is as large as the frame.
+    if (scene) return setBox({ width: 1, height: 1, x: 0, y: 0 });
     const asked = card
       ? invoke<OwnBox>("card_place", { card, look, width, height })
       : invoke<[number, number]>("title_size", { title, width, height }).then(([width, height]) => ({ width, height, x: 0, y: 0 }));

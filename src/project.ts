@@ -35,6 +35,7 @@ export type Clip = {
   grade?: Grade;
   title?: Title;
   card?: Card;
+  scene?: Scene;
   /// How it comes on, from the clip before it when they meet, and goes off.
   enter?: Transition;
   exit?: Transition;
@@ -87,6 +88,23 @@ export type CardChange = Partial<Omit<Card, "template" | "look">>;
 export type CardStyle = "clean" | "paper" | "bold" | "plain";
 export type CardLook = { style: CardStyle; font: string; accent: string; ink: string; panel: string; corner: number };
 export type CardLookChange = Partial<CardLook>;
+/// An animated drawing the agent builds from layers (see scene.rs). A colour
+/// is one of the look's, by name, or its own.
+export type Paint = "accent" | "ink" | "panel" | `#${string}`;
+export type SceneLayer = {
+  name: string;
+  kind: "text" | "rectangle" | "ellipse" | "path" | "picture" | "group";
+  group?: string;
+  text?: string;
+  media?: number;
+  fill?: Paint;
+  stroke?: Paint;
+  hidden?: boolean;
+};
+export type Scene = { name: string; backdrop?: Paint; motion: Motion; layers: SceneLayer[] };
+export type LayerChange = { name: string; text?: string; fill?: Paint; stroke?: Paint; hidden?: boolean };
+/// A null backdrop takes it off.
+export type SceneChange = { motion?: Motion; backdrop?: Paint | null; layers?: LayerChange[] };
 /// What a new title starts as.
 export type TitleStyle = "title" | "card" | "lowerThird" | "caption";
 /// Where a clip's picture is drawn: its middle's distance from the frame's in
@@ -223,6 +241,7 @@ export type Edit =
   | { kind: "addCard"; at: number; template: Template; card?: CardChange }
   | { kind: "setCard"; clips: number[]; change: CardChange }
   | { kind: "setLook"; clips?: number[]; change?: CardLookChange; shared?: boolean }
+  | { kind: "setScene"; clip: number; change: SceneChange }
   | { kind: "joinSubtitles"; clips: number[] }
   /// Null is a plain cut. `length` is in seconds.
   | { kind: "setTransition"; clips: number[]; edge: "start" | "end"; transition: Partial<Omit<Transition, "kind">> & Pick<Transition, "kind"> | null }
@@ -274,11 +293,12 @@ export const baseName = (path: string) => path.split(/[\\/]/).pop() ?? path;
 
 /// Whether Montague draws a clip's picture, rather than it coming from a
 /// file. Mirrors `Clip::is_drawn`.
-export const isDrawn = (clip: Clip) => clip.title !== undefined || clip.card !== undefined;
+export const isDrawn = (clip: Clip) => clip.title !== undefined || clip.card !== undefined || clip.scene !== undefined;
 
 /// What a clip is called: its file, or the first line of a title or a card.
 /// Mirrors `Title::name`.
 export function clipName(project: Project, clip: Clip) {
+  if (clip.scene) return clip.scene.name.trim() || "Scene";
   const words = clip.title ?? clip.card;
   if (words) {
     // A list goes by its heading.

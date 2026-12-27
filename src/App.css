@@ -4918,3 +4918,79 @@ div.insp-value {
 .sub-line:focus-within {
   box-shadow: inset 0 0 0 1px var(--accent);
 }
+
+/* A scene's layers, the front one first. */
+.scene-layers {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  max-height: 320px;
+  margin: 4px -4px 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.scene-layers li > div:first-child {
+  display: flex;
+  align-items: center;
+}
+
+.scene-layers button {
+  height: 24px;
+  padding: 0 4px;
+  border: none;
+  background: none;
+}
+
+.scene-layers .layer-name {
+  flex: 1;
+  min-width: 0;
+  justify-content: flex-start;
+  gap: 8px;
+  color: var(--text-dim);
+}
+
+.scene-layers .layer-name:disabled {
+  opacity: 1;
+}
+
+.scene-layers .layer-name:not(:disabled):hover,
+.scene-layers .layer-name[aria-expanded="true"] {
+  color: var(--text);
+}
+
+.layer-name i {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border: 1px solid var(--text-faint);
+  border-radius: 2px;
+}
+
+.layer-name span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.scene-layers .layer-eye {
+  flex: none;
+  width: 24px;
+  justify-content: center;
+  color: var(--text-faint);
+}
+
+.scene-layers .layer-eye:hover {
+  color: var(--text);
+}
+
+.scene-layers .off .layer-name {
+  opacity: 0.45;
+}
+
+.layer-more {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
+  padding: 2px 4px 8px 22px;
+}

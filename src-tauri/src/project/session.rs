@@ -21,6 +21,7 @@ use super::speed::Speed;
 use super::subtitles::{self, NewLine, Spoken, Stretch, Subtitles};
 use super::card::{Card, CardChange, Template};
 use super::look::CardLookChange;
+use super::scene::{Scene, SceneChange};
 use super::time::{Rate, Time};
 use super::title::{Color, Title, TitleChange, TitleStyle};
 use super::transition::{Direction, Transition, TransitionKind};
@@ -30,6 +31,7 @@ pub const PROJECT_EXTENSION: &str = "montague";
 const TYPING_LABEL: &str = "Typing";
 const TITLE_LABEL: &str = "Change Title";
 const CARD_LABEL: &str = "Change Card";
+const SCENE_LABEL: &str = "Change Scene";
 
 /// How long a new title or card shows for, seconds.
 pub const TITLE_SECS: f64 = 4.0;
@@ -202,6 +204,18 @@ pub enum Edit {
     },
     /// Changes what cards say or how they move.
     SetCard { clips: Vec<ClipId>, change: CardChange },
+    /// Adds a scene over what is on the timeline at `at`, on a track chosen
+    /// as for `Overlay`.
+    AddScene {
+        at: f64,
+        length: f64,
+        scene: Box<Scene>,
+        /// The script's cue it is for.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cue: Option<CueKey>,
+    },
+    /// Changes a scene's layers, or how it comes on.
+    SetScene { clip: ClipId, change: Box<SceneChange> },
     /// Changes how all the project's cards look, or with `clips`, how those
     /// do from then on, whatever the others do. With `shared`, those look
     /// like the rest again.
@@ -585,6 +599,8 @@ enum Typed {
     Cards(Vec<ClipId>, CardChange),
     /// How these cards look, or all of them when there are none.
     Look(Vec<ClipId>, CardLookChange),
+    /// This scene, in these ways.
+    Scene(ClipId, SceneChange),
 }
 
 impl Typed {
@@ -595,6 +611,7 @@ impl Typed {
             (Typed::Titles(a, was), Typed::Titles(b, is)) => a == b && was.same_fields(is),
             (Typed::Cards(a, was), Typed::Cards(b, is)) => a == b && was.same_fields(is),
             (Typed::Look(a, was), Typed::Look(b, is)) => a == b && was.same_fields(is),
+            (Typed::Scene(a, was), Typed::Scene(b, is)) => a == b && was.same_fields(is),
             _ => false,
         }
     }
@@ -885,9 +902,10 @@ impl Session {
     pub fn edit(&mut self, edit: &Edit) -> Result<(), SessionError> {
         let (label, ops) = edit_ops(&self.project, edit)?;
         match edit {
-            Edit::SetTitle { .. } | Edit::SetCard { .. } | Edit::SetLook { .. } if ops.is_empty() => Ok(()),
+            Edit::SetTitle { .. } | Edit::SetCard { .. } | Edit::SetLook { .. } | Edit::SetScene { .. } if ops.is_empty() => Ok(()),
             Edit::SetTitle { clips, change } => self.type_into(Typed::Titles(clips.clone(), (**change).clone()), label, ops),
             Edit::SetCard { clips, change } => self.type_into(Typed::Cards(clips.clone(), change.clone()), label, ops),
+            Edit::SetScene { clip, change } => self.type_into(Typed::Scene(*clip, (**change).clone()), label, ops),
             Edit::SetLook { clips, change, shared: false } if change.style.is_none() && *change != CardLookChange::default() => {
                 self.type_into(Typed::Look(clips.clone(), change.clone()), label, ops)
             }
@@ -1102,6 +1120,8 @@ pub(super) fn edit_ops(project: &Project, edit: &Edit) -> Result<(&'static str, 
         Edit::SetTitle { clips, change } => (TITLE_LABEL, set_title(project, clips, change)?),
         Edit::AddCard { at, length, template, card, cue } => ("Add Card", add_card(project, *at, *length, *template, card, cue.as_ref())?),
         Edit::SetCard { clips, change } => (CARD_LABEL, set_card(project, clips, change)?),
+        Edit::AddScene { at, length, scene, cue } => ("Add Scene", add_scene(project, *at, *length, scene, cue.as_ref())?),
+        Edit::SetScene { clip, change } => (SCENE_LABEL, set_scene(project, *clip, change)?),
         Edit::SetLook { clips, change, shared } => ("Change Look", set_look(project, clips, change, *shared)?),
         Edit::SetTransition { clips, edge, transition } => {
             (if transition.is_some() { "Transition" } else { "Remove Transition" }, set_transition(project, clips, *edge, *transition)?)
@@ -1376,6 +1396,7 @@ fn overlay(project: &Project, media: MediaId, at: f64, from: Option<f64>, length
         grade: Default::default(),
         title: None,
         card: None,
+        scene: None,
         enter: None,
         exit: None,
         speed: Default::default(),
@@ -1472,17 +1493,38 @@ fn add_title(project: &Project, at: f64, length: Option<f64>, style: TitleStyle,
 }
 
 fn add_card(project: &Project, at: f64, length: Option<f64>, template: Template, change: &CardChange, cue: Option<&CueKey>) -> Result<Vec<Op>, SessionError> {
-    if let Some(key) = cue {
-        let script = project.script(key.script).ok_or(EditError::UnknownScript(key.script))?;
-        if !changeset::has_cue(&crate::script::parse(&script.source), key) {
-            return Err(EditError::UnknownCue(key.text.clone()).into());
-        }
-    }
+    check_cue(project, cue)?;
     let blank = drawn_clip(project, at, length)?;
     lay_on_top(project, Clip { card: Some(change.of(Card::new(template)).clamped()), cue: cue.cloned(), ..blank })
 }
 
-/// A clip with no media behind it, for a title or a card to go in.
+fn check_cue(project: &Project, cue: Option<&CueKey>) -> Result<(), SessionError> {
+    let Some(key) = cue else { return Ok(()) };
+    let script = project.script(key.script).ok_or(EditError::UnknownScript(key.script))?;
+    if !changeset::has_cue(&crate::script::parse(&script.source), key) {
+        return Err(EditError::UnknownCue(key.text.clone()).into());
+    }
+    Ok(())
+}
+
+fn add_scene(project: &Project, at: f64, length: f64, scene: &Scene, cue: Option<&CueKey>) -> Result<Vec<Op>, SessionError> {
+    check_cue(project, cue)?;
+    let blank = drawn_clip(project, at, Some(length))?;
+    lay_on_top(project, Clip { scene: Some(Box::new(scene.clone())), cue: cue.cloned(), ..blank })
+}
+
+/// Changes the scene `clip`, all of it when it was split.
+fn set_scene(project: &Project, clip: ClipId, change: &SceneChange) -> Result<Vec<Op>, SessionError> {
+    let found = project.clip(clip).and_then(|(track, c)| Some((track, c.scene.as_ref()?, track.card_run(c)?)));
+    let Some((track, now, run)) = found else { return Err(SessionError::Nothing("that clip isn't a scene")) };
+    let scene = change.of(now).map_err(EditError::BadScene)?;
+    if scene == **now {
+        return Ok(Vec::new());
+    }
+    Ok(track.clips[run].iter().map(|c| Op::SetClip { track: track.id, clip: Clip { scene: Some(Box::new(scene.clone())), ..c.clone() } }).collect())
+}
+
+/// A clip with no media behind it, for a title, a card or a scene to go in.
 fn drawn_clip(project: &Project, at: f64, length: Option<f64>) -> Result<Clip, SessionError> {
     let length = length.unwrap_or(TITLE_SECS);
     if [at, length].iter().any(|v| !v.is_finite() || *v > 1e6) {
@@ -1501,6 +1543,7 @@ fn drawn_clip(project: &Project, at: f64, length: Option<f64>) -> Result<Clip, S
         grade: Default::default(),
         title: None,
         card: None,
+        scene: None,
         enter: None,
         exit: None,
         speed: Default::default(),
@@ -1837,6 +1880,7 @@ fn set_subtitles(project: &Project, add: &[NewLine], remove: &[ClipId], ends: &[
             grade: Default::default(),
             title: Some(Title { text: line.text.clone(), ..look.title.clone() }.clamped()),
             card: None,
+            scene: None,
             enter: None,
             exit: None,
             speed: Default::default(),

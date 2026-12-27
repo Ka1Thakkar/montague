@@ -281,7 +281,7 @@ export function ScriptPage({
     return (
       <button
         className="cue-jump mono"
-        title={made ? "Show its card on the timeline" : "Show on the timeline"}
+        title={made ? `Show its ${made.scene ? "scene" : "card"} on the timeline` : "Show on the timeline"}
         onClick={(e) => {
           e.stopPropagation();
           onJump(secs(at));

@@ -162,7 +162,7 @@ pub struct OnScreen {
 }
 
 impl Track {
-    /// Where the card `clip` of this track is in its time on screen at `t`.
+    /// Where the card or scene `clip` of this track is in its time on screen at `t`.
     pub fn on_screen(&self, clip: &Clip, t: Time) -> Option<OnScreen> {
         let (first, last) = self.card_run(clip)?.into_inner();
         let next_comes = self.clips.get(last + 1).filter(|next| next.start == self.clips[last].end()).and_then(|next| next.enter);
@@ -174,12 +174,14 @@ impl Track {
         })
     }
 
-    /// Which clips of this track are the card `clip`: those of the same card
+    /// Which clips of this track are the card or scene `clip`: those of the same
     /// that follow right on from each other, as after a split, are one.
     pub fn card_run(&self, clip: &Clip) -> Option<RangeInclusive<usize>> {
-        let card = clip.card.as_ref()?;
+        if clip.card.is_none() && clip.scene.is_none() {
+            return None;
+        }
         let at = self.clips.iter().position(|c| c.id == clip.id)?;
-        let goes_on = |a: &Clip, b: &Clip| a.end() == b.start && b.enter.is_none() && [a, b].iter().all(|c| c.card.as_ref() == Some(card));
+        let goes_on = |a: &Clip, b: &Clip| a.end() == b.start && b.enter.is_none() && [a, b].iter().all(|c| c.card == clip.card && c.scene == clip.scene);
         let (mut first, mut last) = (at, at);
         while first > 0 && goes_on(&self.clips[first - 1], &self.clips[first]) {
             first -= 1;

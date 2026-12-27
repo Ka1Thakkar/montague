@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use super::beats::Beat;
 use super::card::Card;
+use super::scene::{Scene, SceneLayer};
 use super::look::CardLook;
 use super::keys::Keys;
 use super::speed::Speed;
@@ -23,8 +24,9 @@ use super::transition::Transition;
 
 /// 2 added scripts, 3 titles, whose clips have no media, 4 transitions,
 /// 5 speeds, 6 colour, 7 keyframes, 8 subtitles, 9 cards,
-/// 10 more kinds of them, 11 how they look, and 12 their beats and cues.
-pub const FORMAT_VERSION: u32 = 12;
+/// 10 more kinds of them, 11 how they look, 12 their beats and cues, and
+/// 13 scenes.
+pub const FORMAT_VERSION: u32 = 13;
 
 /// Ids fit in 53 bits so they survive a round trip through JavaScript
 /// numbers in the UI.
@@ -236,12 +238,12 @@ pub struct Track {
     pub clips: Vec<Clip>,
 }
 
-/// A span of media, a title or a card, placed on a track.
+/// A span of media, a title, a card or a scene, placed on a track.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Clip {
     pub id: ClipId,
-    /// [`MediaId::NONE`] for a title or a card.
+    /// [`MediaId::NONE`] for a title, a card or a scene.
     pub media: MediaId,
     /// Where the clip starts on the timeline.
     pub start: Time,
@@ -273,6 +275,9 @@ pub struct Clip {
     /// What it shows, for a card, which has no media either.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card: Option<Card>,
+    /// What it draws, for a scene, which has no media either.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene: Option<Box<Scene>>,
     /// How it comes on, from the clip before it when they meet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enter: Option<Transition>,
@@ -413,10 +418,10 @@ impl Clip {
         self.start + self.duration
     }
 
-    /// Whether Montague draws its picture, as for a title or a card, rather
-    /// than it coming from a file.
+    /// Whether Montague draws its picture, as for a title, a card or a scene,
+    /// rather than it coming from a file.
     pub fn is_drawn(&self) -> bool {
-        self.title.is_some() || self.card.is_some()
+        self.title.is_some() || self.card.is_some() || self.scene.is_some()
     }
 
     /// The photo in it, for a photo card that has one.
@@ -426,7 +431,7 @@ impl Clip {
 
     /// Whether it shows or plays anything of the file `media`.
     pub fn uses(&self, media: MediaId) -> bool {
-        self.media == media || self.photo() == Some(media)
+        self.media == media || self.photo() == Some(media) || self.scene.iter().any(|s| s.pictures().any(|p| p == media))
     }
 
     /// The media time shown at timeline time `t`, if the clip covers it.
@@ -545,7 +550,7 @@ impl Op {
     /// The op with every id it mentions passed through `f`.
     pub fn map_ids(self, f: &dyn Fn(u64) -> u64) -> Op {
         let media = |id: MediaId| MediaId(f(id.0));
-        let clip = |c: Clip| Clip { id: ClipId(f(c.id.0)), media: media(c.media), spoken: c.spoken.map(|s| s.map_media(&media)), card: c.card.map(|c| Card { picture: c.picture.map(media), beats: c.beats.into_iter().map(|b| b.map(|b| Beat { media: media(b.media), ..b })).collect(), ..c }), cue: c.cue.map(|k| CueKey { script: ScriptId(f(k.script.0)), ..k }), ..c };
+        let clip = |c: Clip| Clip { id: ClipId(f(c.id.0)), media: media(c.media), spoken: c.spoken.map(|s| s.map_media(&media)), card: c.card.map(|c| Card { picture: c.picture.map(media), beats: c.beats.into_iter().map(|b| b.map(|b| Beat { media: media(b.media), ..b })).collect(), ..c }), scene: c.scene.map(|s| Box::new(Scene { layers: s.layers.into_iter().map(|l| SceneLayer { media: l.media.map(media), ..l }).collect(), ..*s })), cue: c.cue.map(|k| CueKey { script: ScriptId(f(k.script.0)), ..k }), ..c };
         let subtitles = |s: Option<Subtitles>| s.map(|s| s.map_media(&media));
         match self {
             Op::AddMedia { media } => Op::AddMedia { media: Media { id: MediaId(f(media.id.0)), ..media } },
@@ -597,6 +602,8 @@ pub enum EditError {
     BadTrackIndex(usize),
     BadSettings,
     BadLook,
+    /// The scene can't be drawn: why.
+    BadScene(String),
     BadMedia(MediaId),
     InvalidTrack(TrackId),
     UnknownScript(ScriptId),
@@ -619,6 +626,7 @@ impl fmt::Display for EditError {
             EditError::BadRange(id) => write!(f, "{id} has an empty range or one outside its media"),
             EditError::BadTitle(id) => write!(f, "{id} has a title that can't be drawn"),
             EditError::BadCard(id) => write!(f, "{id} has a card that can't be drawn"),
+            EditError::BadScene(why) => write!(f, "{why}"),
             EditError::WrongTrackKind { clip, track } => write!(f, "{clip}'s media has nothing to play on {track}"),
             EditError::NotASubtitle(_) => write!(f, "only subtitles go on the subtitles track"),
             EditError::BadTrackIndex(i) => write!(f, "no track position {i}"),
@@ -781,6 +789,20 @@ impl Project {
         }
         // What there is to show and hear, and until when.
         let (has_video, has_audio, media_end) = match (&clip.title, &clip.card) {
+            (title, card) if clip.scene.is_some() => {
+                let scene = clip.scene.as_ref().expect("just checked");
+                if title.is_some() || card.is_some() || clip.media != MediaId::NONE || clip.sound {
+                    return Err(EditError::BadScene(format!("{} is a scene and something else", clip.id)));
+                }
+                scene.check().map_err(EditError::BadScene)?;
+                for id in scene.pictures() {
+                    let picture = self.media.get(&id).ok_or(EditError::UnknownMedia(id))?;
+                    if !picture.still || !picture.has_video {
+                        return Err(EditError::BadScene(format!("{id} isn't a still image")));
+                    }
+                }
+                (true, false, None)
+            }
             (Some(title), None) => {
                 if clip.media != MediaId::NONE || clip.sound || !title.valid() {
                     return Err(EditError::BadTitle(clip.id));
@@ -1165,7 +1187,7 @@ mod tests {
     }
 
     fn clip(id: u64, media: MediaId, start: i64, source_in: i64, duration: i64) -> Clip {
-        Clip { id: ClipId(id), media, start: Time(start), source_in: Time(source_in), duration: Time(duration), sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, card: None, enter: None, exit: None, speed: Default::default(), keys: Default::default(), spoken: None, cue: None }
+        Clip { id: ClipId(id), media, start: Time(start), source_in: Time(source_in), duration: Time(duration), sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, card: None, scene: None, enter: None, exit: None, speed: Default::default(), keys: Default::default(), spoken: None, cue: None }
     }
 
     #[test]
