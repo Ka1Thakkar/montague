@@ -104,8 +104,35 @@ fn each_timeline_exports_on_its_own() {
 
     s.open_timeline(None).unwrap();
     assert!(s.project().shorts.len() == 1);
-    let (with, without) = (make("with-a-short.mp4", s.project()), make("without.mp4", &alone));
-    assert!(std::fs::read(with).unwrap() == std::fs::read(without).unwrap(), "the full video is as it was");
+    let mut full = s.project().clone();
+    full.shorts.clear();
+    assert!(full == alone, "the full video is as it was");
+
+    // Compared as pictures: encoding the same thing twice needn't give the
+    // same bytes everywhere.
+    let shown = |path: &Path| {
+        let (mut frames, _) = FrameSource::open(path).unwrap();
+        let mut shown = vec![frames.seek(0.0).unwrap().unwrap().frame];
+        while let Some(f) = frames.next(None).unwrap() {
+            shown.push(f);
+        }
+        shown
+    };
+    let with = shown(&make("with-a-short.mp4", s.project()));
+    let without = shown(&make("without.mp4", &alone));
+    assert_eq!((with.len(), without.len()), (120, 120));
+    for (i, (a, b)) in with.iter().zip(&without).enumerate() {
+        for (a, b) in a.planes.iter().zip(&b.planes) {
+            assert_eq!((a.width, a.height), (b.width, b.height));
+            let mut off = 0u64;
+            for row in 0..a.height as usize {
+                let line = |p: &montague_lib::preview::Plane| p.data[row * p.stride as usize..][..p.width as usize].to_vec();
+                off += line(a).iter().zip(line(b)).map(|(a, b)| u64::from(a.abs_diff(b))).sum::<u64>();
+            }
+            let mean = off as f64 / f64::from(a.width * a.height);
+            assert!(mean < 1.0, "frame {i} is off by {mean} on average");
+        }
+    }
 }
 
 /// Mean luma of a column band, for telling black bars from picture.
