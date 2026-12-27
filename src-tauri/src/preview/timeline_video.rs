@@ -6,6 +6,7 @@
 //! timeline frame shows the media frame covering its time.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -17,7 +18,7 @@ use super::decode::{self, Error};
 use super::frames::{FrameSource, Prepared, ready_bytes};
 use super::cards::{self, Laid, Pose};
 use super::scenes::{self, LaidScene, ScenePose};
-use super::titles::{self, Drawn};
+use super::titles::{self, Drawn, Lit};
 use super::lut::Cube;
 use super::{Effect, Layer, Look, Picture, Trying, VideoFrame};
 use crate::project::{Card, CardLook, Clip, ClipId, Direction, MediaId, OnScreen, Passage, Placement, Project, Rate, Scene, Speed, Time, Title, TrackKind, TransitionKind};
@@ -106,6 +107,8 @@ struct Shape {
 /// A title as it was drawn, and what for.
 struct Kept {
     title: Title,
+    /// The word being said, when that has a colour.
+    lit: Option<Lit>,
     density: f64,
     drawn: Arc<Drawn>,
 }
@@ -148,6 +151,9 @@ pub struct TimelineVideo {
     /// When the parts of the cards that have beats come on (see
     /// [`Project::beat_times`]).
     beats: HashMap<ClipId, Vec<Option<f64>>>,
+    /// When the words of the subtitles are said (see
+    /// [`Project::words_said`]), when they are coloured as they are.
+    said: HashMap<ClipId, Vec<(Time, Range<usize>)>>,
     /// The blurred copies last put behind clips, and the frames they are of.
     backdrops: HashMap<ClipId, (Arc<VideoFrame>, Arc<VideoFrame>)>,
     shapes: HashMap<MediaId, Shape>,
@@ -181,6 +187,8 @@ struct Cut {
     look: CardLook,
     /// When the parts of a card come on.
     beats: Vec<Option<f64>>,
+    /// The word of a subtitle being said.
+    lit: Option<Lit>,
     /// The files of a scene's pictures.
     pictures: Vec<(MediaId, PathBuf)>,
 }
@@ -222,7 +230,7 @@ impl Preparer {
                     ready_t.lock().unwrap_or_else(|e| e.into_inner()).clear();
                     for cut in cuts {
                         let made = if let Some(title) = &cut.clip.title {
-                            Some(Ready::Title(Arc::new(titles::draw(title, cut.frame, titles::density(cut.clip.placement.scale)))))
+                            Some(Ready::Title(Arc::new(titles::draw_lit(title, cut.frame, titles::density(cut.clip.placement.scale), cut.lit.as_ref()))))
                         } else if let Some(card) = &cut.clip.card {
                             let photo = (!cut.path.as_os_str().is_empty()).then(|| decode::still(&cut.path).ok().map(Arc::new)).flatten();
                             Some(Ready::Card(Arc::new(cards::lay_out_timed(card, &cut.look, &cut.beats, cut.frame)), photo))
@@ -304,6 +312,8 @@ impl TimelineVideo {
         }
         let timed = |c: &&Clip| c.card.as_ref().is_some_and(|card| !card.beats.is_empty());
         let beats = project.tracks.iter().flat_map(|t| t.clips.iter().filter(timed).map(|c| (c.id, project.beat_times(t, c)))).collect();
+        let coloured = project.subtitles().filter(|(t, look)| look.colour_words && !t.hidden);
+        let said = coloured.into_iter().flat_map(|(t, _)| &t.clips).map(|c| (c.id, project.words_said(c))).collect();
         Self {
             project,
             rate,
@@ -314,6 +324,7 @@ impl TimelineVideo {
             cards: laid,
             scenes,
             beats,
+            said,
             backdrops: HashMap::new(),
             shapes,
             paths,
@@ -562,7 +573,7 @@ impl TimelineVideo {
             let at = (edge.0 + frame.0 - 1).div_euclid(frame.0);
             let t = Time::from_frames(at, self.rate);
             let mut coming = self.seen_at(t);
-            coming.retain(|c| !self.playing.iter().any(|p| p.clip == c.id) && !self.stills.contains_key(&c.media) && self.kept_title(c).is_none() && self.kept_card(c).is_none() && self.kept_scene(c).is_none());
+            coming.retain(|c| !self.playing.iter().any(|p| p.clip == c.id) && !self.stills.contains_key(&c.media) && self.kept_title(c, self.lit(c, t).as_ref()).is_none() && self.kept_card(c).is_none() && self.kept_scene(c).is_none());
             if coming.is_empty() {
                 continue;
             }
@@ -573,7 +584,7 @@ impl TimelineVideo {
                     let path = if kept { PathBuf::new() } else { self.path_of(&clip).ok()? };
                     let source_time = self.source_time(&clip, t);
                     let pictures = clip.scene.iter().flat_map(|s| s.pictures()).map(|p| Some((p, self.file(p).ok()?))).collect::<Option<_>>()?;
-                    Some(Cut { pictures, index: at, still: self.project.is_still(&clip), beats: self.beats_of(clip.id).to_vec(), clip, path, source_time, frame: frame_size(&self.project), look: self.project.look.clone() })
+                    Some(Cut { pictures, index: at, still: self.project.is_still(&clip), beats: self.beats_of(clip.id).to_vec(), lit: self.lit(&clip, t), clip, path, source_time, frame: frame_size(&self.project), look: self.project.look.clone() })
                 })
                 .collect();
         }
@@ -722,10 +733,20 @@ impl TimelineVideo {
         self.preparer.take(&cut).map(|ready| (cut, ready))
     }
 
-    /// `clip`'s title as last drawn, if it still looks like that.
-    fn kept_title(&self, clip: &Clip) -> Option<&Arc<Drawn>> {
+    /// The word of the subtitle `clip` being said in the frame at `t`: the
+    /// last to have started before that frame ends.
+    fn lit(&self, clip: &Clip, t: Time) -> Option<Lit> {
+        let said = self.said.get(&clip.id)?;
+        let started = said.partition_point(|(at, _)| *at < t + self.rate.frame());
+        let (_, part) = said.get(started.checked_sub(1)?)?;
+        Some(Lit { part: part.clone(), color: self.project.look.accent })
+    }
+
+    /// `clip`'s title as last drawn, if it still looks like that with this
+    /// `lit`.
+    fn kept_title(&self, clip: &Clip, lit: Option<&Lit>) -> Option<&Arc<Drawn>> {
         let kept = self.titles.get(&clip.id)?;
-        let same = clip.title.as_ref() == Some(&kept.title) && titles::density(clip.placement.scale) == kept.density;
+        let same = kept.lit.as_ref() == lit && clip.title.as_ref() == Some(&kept.title) && titles::density(clip.placement.scale) == kept.density;
         same.then_some(&kept.drawn)
     }
 
@@ -735,19 +756,20 @@ impl TimelineVideo {
             let playing = Playing { clip: clip.id, frame: drawn.frame.clone(), ahead: None, ended: true };
             (Got { playing, exact: true, decoded: u32::from(!cached), cached, prepared }, drawn.size)
         };
-        if let Some(drawn) = self.kept_title(clip) {
+        let lit = self.lit(clip, Time::from_frames(index, self.rate));
+        if let Some(drawn) = self.kept_title(clip, lit.as_ref()) {
             return got(drawn, true, false);
         }
         let density = titles::density(clip.placement.scale);
         let (drawn, prepared) = match self.take_prepared(clip, index) {
             Some((_, Ready::Title(drawn))) => (drawn, true),
-            _ => (Arc::new(titles::draw(title, frame_size(&self.project), density)), false),
+            _ => (Arc::new(titles::draw_lit(title, frame_size(&self.project), density, lit.as_ref())), false),
         };
         let kept: usize = self.titles.values().map(|k| ready_bytes(&k.drawn.frame)).sum();
         if kept + ready_bytes(&drawn.frame) > TITLE_BYTES {
             self.titles.retain(|id, _| on_screen.iter().any(|c| c.id == *id));
         }
-        self.titles.insert(clip.id, Kept { title: title.clone(), density, drawn: drawn.clone() });
+        self.titles.insert(clip.id, Kept { title: title.clone(), lit, density, drawn: drawn.clone() });
         got(&drawn, false, prepared)
     }
 

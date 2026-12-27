@@ -207,6 +207,10 @@ async fn an_agent_reads_and_searches_what_is_said() {
     let timeline = call(addr, "secret", "get_timeline", json!({})).await.unwrap();
     let track = &timeline["tracks"][0];
     assert_eq!((&track["subtitles"]["lines"], &track["subtitles"]["look"]["size"], &track["clips"]), (&json!(3), &json!(0.07), &json!([])));
+    assert_eq!(track["subtitles"]["colourWords"], false);
+    call(addr, "secret", "colour_words", json!({"on": true})).await.unwrap();
+    assert!(call(addr, "secret", "colour_words", json!({"on": true})).await.unwrap_err().contains("already coloured"));
+    assert_eq!(call(addr, "secret", "get_timeline", json!({})).await.unwrap()["tracks"][0]["subtitles"]["colourWords"], true);
     let id = desk.session.lock().unwrap().changesets()[0].id;
     desk.session.lock().unwrap().apply_changeset(id, None).unwrap();
     assert_eq!(desk.session.lock().unwrap().project().subtitles().unwrap().0.clips.len(), 3);

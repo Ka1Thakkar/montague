@@ -530,6 +530,109 @@ fn subtitles_go_in_the_picture_or_a_file_beside_it() {
     assert!(!dir().join(".filed.srt.part").exists());
 }
 
+/// Which word of a line is coloured is the same in every frame of the preview,
+/// played or sought, and of the export.
+#[test]
+fn words_are_coloured_in_the_same_frames_in_the_preview_and_the_export() {
+    use montague_lib::preview::renderer::Compositor;
+    use montague_lib::preview::timeline_video::TimelineVideo;
+    use montague_lib::project::session::{Edit, Session};
+    use montague_lib::project::subtitles::NewLine;
+    use montague_lib::project::{SaidWord, Spoken, Stretch, TitleChange};
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let mut session = Session::default();
+    session.import(&[decode::probe(&source()).unwrap()]).unwrap();
+    let media = *session.project().media.keys().next().unwrap();
+    // Short enough for the first two to share a row in any font. The second
+    // starts within a frame, and the third is on a row below.
+    let said = [(0.3, "MMM"), (0.61, "WWW"), (0.9, "MWM")];
+    let spoken = Spoken {
+        parts: vec![Stretch { media, from: secs(0.3), to: secs(1.2) }],
+        words: said.map(|(at, w)| SaidWord { media, at: secs(at), text: w.into() }).to_vec(),
+        ..Default::default()
+    };
+    let line = NewLine { start: 0.2, end: 1.2, text: "MMM WWW\nMWM".into(), spoken: Some(spoken) };
+    session.edit(&Edit::Subtitles { add: vec![line], remove: vec![], ends: vec![], skip: vec![], fresh: false }).unwrap();
+    let id = session.project().subtitles().unwrap().0.clips[0].id;
+    // Solid behind, so that nothing else has the colour.
+    let change = TitleChange { background: Some("#000000".parse().unwrap()), size: Some(0.12), ..Default::default() };
+    session.edit(&Edit::SetTitle { clips: vec![id], change: Box::new(change) }).unwrap();
+    session.edit(&Edit::ColourWords { on: true, words: vec![] }).unwrap();
+    let project = Arc::new(session.project().clone());
+    let (width, height) = (project.settings.width, project.settings.height);
+    let fps = project.settings.rate.fps();
+
+    /// Which word most of the coloured points are on, of a picture this big.
+    fn word(points: &[(u32, u32)], width: u32, top: u32) -> Option<usize> {
+        let of = |&(x, y): &(u32, u32)| if y >= top { 2 } else { usize::from(x >= width / 2) };
+        let mut counts = [0; 3];
+        points.iter().for_each(|p| counts[of(p)] += 1);
+        let best = (0..3).max_by_key(|&i| counts[i]).unwrap();
+        (points.len() > 40).then(|| {
+            assert!(counts[best] * 10 > points.len() * 9, "one word at a time: {counts:?}");
+            best
+        })
+    }
+    // Between the two rows: the line's middle.
+    let row = |height: u32| ((0.5 + session.project().subtitles().unwrap().1.placement.y) * f64::from(height)) as u32;
+    let mut compositor = Compositor::new(width, height).unwrap();
+    let mut seen = |picture| {
+        let image = compositor.draw(picture).unwrap();
+        let yellow = |x: u32, y: u32| {
+            let i = ((y * image.width + x) * 4) as usize;
+            image.data[i + 2] > 200 && image.data[i] < 130 && image.data[i + 1] > 150
+        };
+        let from = row(height) * 7 / 10;
+        let points: Vec<(u32, u32)> = (from..height).flat_map(|y| (0..width).map(move |x| (x, y))).filter(|&(x, y)| yellow(x, y)).collect();
+        points
+    };
+    let out = dir().join("words.mp4");
+    let _ = std::fs::remove_file(&out);
+    export(project.clone(), &out, &Options::default(), &mut |_| true).unwrap();
+    let mut exported = FrameSource::open(&out).unwrap().0;
+    let (mut played, mut sought) = (TimelineVideo::new(project.clone()), TimelineVideo::new(project.clone()));
+    let mut order = Vec::new();
+    for i in 0..(1.4 * fps) as i64 {
+        let t = i as f64 / fps;
+        // The black box, without the test picture's own colours round it.
+        let inside = |p: Vec<(u32, u32)>| {
+            let of = title_box(&project, width, height);
+            p.into_iter().filter(|&(x, y)| x > of.0 && x < of.2 && y > of.1 && y < of.3).collect::<Vec<_>>()
+        };
+        let shown = (0.2..1.2).contains(&(t + 1e-6));
+        let live = |points| if shown { word(&inside(points), width, row(height)) } else { None };
+        let a = live(seen(played.next(None).unwrap().unwrap().picture));
+        let b = live(seen(sought.seek(t + 1e-6, &|| false).unwrap().unwrap().picture));
+        let frame = exported.seek(t + 1e-6).unwrap().unwrap().frame;
+        let u = &frame.planes[1];
+        let points = (0..u.height).flat_map(|y| (0..u.width).map(move |x| (x, y))).filter(|&(x, y)| u.data[(y * u.stride + x) as usize] < 85).map(|(x, y)| (x * width / u.width, y * height / u.height)).collect();
+        let c = live(points);
+        // By the clock: a word counts from the frame it starts in.
+        let want = if shown { said.iter().rposition(|(at, _)| *at < t + 1.0 / fps - 1e-6) } else { None };
+        assert_eq!((a, b, c), (want, want, want), "frame {i} at {t}: played, sought and exported");
+        if order.last() != Some(&want) {
+            order.push(want);
+        }
+    }
+    assert_eq!(order, [None, Some(0), Some(1), Some(2), None]);
+}
+
+/// Where the words of the first subtitle are, in pixels.
+fn title_box(project: &Project, width: u32, height: u32) -> (u32, u32, u32, u32) {
+    let line = &project.subtitles().unwrap().0.clips[0];
+    let drawn = montague_lib::preview::titles::draw(line.title.as_ref().unwrap(), (width, height), 1.0);
+    let alpha = drawn.frame.alpha.as_ref().unwrap();
+    let solid = |x: u32, y: u32| alpha.data[(y * alpha.stride + x) as usize] == 255;
+    let (w, h) = (alpha.width, alpha.height);
+    let (left, right) = ((0..w).find(|&x| solid(x, h / 2)).unwrap(), (0..w).rfind(|&x| solid(x, h / 2)).unwrap());
+    let (top, bottom) = ((0..h).find(|&y| solid(w / 2, y)).unwrap(), (0..h).rfind(|&y| solid(w / 2, y)).unwrap());
+    let place = |v: u32, size: u32, all: u32, by: f64| ((0.5 + by) * f64::from(all) - f64::from(size) / 2.0) as u32 + v;
+    (place(left, w, width, 0.0), place(top, h, height, line.placement.y), place(right, w, width, 0.0), place(bottom, h, height, line.placement.y).min(height))
+}
+
 /// Whole pictures in a tall frame have a blurred copy above and below, which
 /// doesn't show through them as they fade.
 #[test]

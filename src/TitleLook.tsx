@@ -36,13 +36,14 @@ const LOOKS: Record<Style, TitleChange> = {
 const styleOf = (t: Title): Style | null => (alphaOf(t.background) > 0 ? "boxed" : t.outlineWidth > 0 ? "outline" : t.shadow > 0 ? "shadow" : null);
 
 /// How high up the frame the middle of the subtitles is, in percent, and
-/// where new ones are (see `Subtitles::new`).
-export type Height = { placement: Placement; shown: Placement; home: number; onTry: (y: number | null) => void; onSet: (y: number) => void };
+/// where new ones are (see `Subtitles::new`). And whether each word is
+/// coloured as it is said.
+export type Lines = { placement: Placement; shown: Placement; home: number; onTry: (y: number | null) => void; onSet: (y: number) => void; colourWords: boolean; onColourWords: (on: boolean) => void };
 const height = (y: number) => (0.5 - y) * 100;
 
 /// With several selected it starts from the first, and changes only what is
 /// touched.
-export function TitleLook({ title, count, subtitles, onChange }: { title: Title; count: number; subtitles?: Height; onChange: (change: TitleChange) => void }) {
+export function TitleLook({ title, count, subtitles, onChange }: { title: Title; count: number; subtitles?: Lines; onChange: (change: TitleChange) => void }) {
   const boxed = alphaOf(title.background) > 0;
   const size = (
     <Slide label="Size" unit="%" digits={1} min={1} max={100} from={(v) => 10 ** v} to={Math.log10} home={title.size * 100} step={0.1} value={title.size * 100} onSet={(v) => onChange({ size: v / 100 })} />
@@ -74,6 +75,7 @@ export function TitleLook({ title, count, subtitles, onChange }: { title: Title;
             onTry={(v) => subtitles.onTry(v === null ? null : 0.5 - v / 100)}
             onSet={(v) => subtitles.onSet(0.5 - v / 100)}
           />
+          <Check label="Colour each word as it is said" checked={subtitles.colourWords} onChange={subtitles.onColourWords} />
         </>
       )}
       <Font value={title.font} onChange={(font) => onChange({ font })} />

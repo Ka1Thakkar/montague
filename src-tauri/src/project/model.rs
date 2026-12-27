@@ -25,8 +25,9 @@ use super::transition::Transition;
 /// 2 added scripts, 3 titles, whose clips have no media, 4 transitions,
 /// 5 speeds, 6 colour, 7 keyframes, 8 subtitles, 9 cards,
 /// 10 more kinds of them, 11 how they look, 12 their beats and cues,
-/// 13 scenes, and 14 shorts.
-pub const FORMAT_VERSION: u32 = 15;
+/// 13 scenes, 14 shorts, 15 whole pictures over a blurred copy, and 16 the
+/// words of subtitles.
+pub const FORMAT_VERSION: u32 = 16;
 
 /// Ids fit in 53 bits so they survive a round trip through JavaScript
 /// numbers in the UI.

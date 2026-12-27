@@ -11,7 +11,7 @@ use montague_lib::preview::VideoFrame;
 use montague_lib::preview::decode::Media;
 use montague_lib::preview::renderer::{Compositor, Image};
 use montague_lib::preview::timeline_video::TimelineVideo;
-use montague_lib::preview::titles::{self, Drawn};
+use montague_lib::preview::titles::{self, Drawn, Lit};
 use montague_lib::project::session::{Edit, PlacementChange, Session};
 use montague_lib::project::{Align, Clip, Color, Project, Title, TitleChange, TitleStyle};
 
@@ -81,6 +81,30 @@ fn a_drawing_with_more_pixels_is_the_same_size_on_screen() {
     // One too large for a GPU is drawn with fewer pixels instead.
     let huge = titles::draw(&Title { size: 1.0, ..title("A\nB\nC\nD\nE") }, (3840, 2160), 4.0);
     assert!(huge.frame.planes[0].width.max(huge.frame.planes[0].height) <= 8192);
+}
+
+#[test]
+fn a_lit_word_changes_colour_and_nothing_else() {
+    let t = Title { outline_width: 0.05, shadow: 0.5, ..title("Hills AVAVA hills\nand fields") };
+    let plain = draw(&t);
+    let red = Color::new(255, 0, 0, 255);
+    let from = t.text.find("AVAVA").unwrap();
+    let lit = titles::draw_lit(&t, FRAME, 1.0, Some(&Lit { part: from..from + 5, color: red }));
+    assert_eq!((lit.size, lit.inner), (plain.size, plain.inner));
+    // Edges can round differently, by a step.
+    let (now, was) = (&lit.frame.alpha.as_ref().unwrap().data, &plain.frame.alpha.as_ref().unwrap().data);
+    assert_eq!(now.len(), was.len());
+    let most = now.iter().zip(was).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+    assert!(most <= 2, "no letter moved, but one point is off by {most}");
+    let columns = |frame: &VideoFrame| {
+        let v = &frame.planes[2];
+        let red: Vec<u32> = (0..v.height).flat_map(|y| (0..v.width).map(move |x| (x, y))).filter(|&(x, y)| v.data[(y * v.stride + x) as usize] > 200).map(|(x, _)| x).collect();
+        (red.len(), red.iter().min().copied(), red.iter().max().copied())
+    };
+    assert_eq!(columns(&plain.frame).0, 0);
+    let (count, left, right) = columns(&lit.frame);
+    let (first, _, last, _) = ink(&lit.frame).unwrap();
+    assert!(count > 500 && left.unwrap() > first + 60 && right.unwrap() + 60 < last, "{count} red from {left:?} to {right:?}, letters from {first} to {last}");
 }
 
 /// A session with one title on it, at the start.

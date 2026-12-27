@@ -57,6 +57,8 @@ type Props = {
   onSeek: (time: number) => void;
   /// Has the parts of a card come on as they are said.
   onTime: (clip: number) => void;
+  /// Has each word of the subtitles coloured as it is said, or not.
+  onColourWords: (on: boolean) => void;
   /// The transition last pressed on the timeline, to bring into view.
   asked: { clip: number; edge: ClipEdge } | null;
   onProject: () => void;
@@ -64,7 +66,7 @@ type Props = {
 
 /// With several clips selected each part starts from the first it's about,
 /// and changes only what is touched, on all of them.
-export function Inspector({ head, project, selection, away, making, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, onSeek, onTime, asked, onProject }: Props) {
+export function Inspector({ head, project, selection, away, making, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, onSeek, onTime, onColourWords, asked, onProject }: Props) {
   const all = (project?.tracks ?? []).flatMap((track) => track.clips.filter((c) => selection.has(c.id)).map((clip) => ({ clip, track })));
   const picked = all.filter(({ track }) => !track.locked);
   // Once a control has been used with the pointer, the keys go back to the
@@ -87,7 +89,7 @@ export function Inspector({ head, project, selection, away, making, tried, onTry
         {!project ? null : away ? (
           <p className="insp-empty">{making ? "This short isn't yours yet. Keep it to change its clips." : "This is the timeline as the agent would leave it. Switch it to Current to change your clips."}</p>
         ) : picked.length ? (
-          <Clips key={picked.map(({ clip }) => clip.id).join()} {...{ project, picked, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, onSeek, onTime, asked }} />
+          <Clips key={picked.map(({ clip }) => clip.id).join()} {...{ project, picked, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, onSeek, onTime, onColourWords, asked }} />
         ) : all.length ? (
           <p className="insp-empty">{all.length > 1 ? "These clips are on locked tracks." : `${all[0].track.name} is locked. Unlock it to change this clip.`}</p>
         ) : (
@@ -126,7 +128,7 @@ function About({ project, onProject }: { project: Project; onProject: () => void
 
 type Picked = { clip: Clip; track: Track }[];
 
-function Clips({ project, picked: kept, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, onSeek, onTime, asked }: Pick<Props, "tried" | "onTry" | "onPlace" | "onTryGrade" | "onGrade" | "onEdit" | "onSeek" | "onTime" | "asked"> & { project: Project; picked: Picked }) {
+function Clips({ project, picked: kept, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, onSeek, onTime, onColourWords, asked }: Pick<Props, "tried" | "onTry" | "onPlace" | "onTryGrade" | "onGrade" | "onEdit" | "onSeek" | "onTime" | "onColourWords" | "asked"> & { project: Project; picked: Picked }) {
   const fps = rateFps(project.settings.rate);
   // Those that change over time show how they are at the playhead.
   const moves = kept.some(({ clip }) => clip.keys);
@@ -171,7 +173,7 @@ function Clips({ project, picked: kept, tried, onTry, onPlace, onTryGrade, onGra
         </div>
       </div>
       {first.keys && <Keyframes {...{ clip: first, clips, time, fps, over, onEdit, onSeek }} />}
-      {lines.length > 0 && <Lines {...{ project, lines, tried, onTry, onPlace, onEdit }} />}
+      {lines.length > 0 && <Lines {...{ project, lines, tried, onTry, onPlace, onEdit, onColourWords }} />}
       {titles.length > 0 && (
         <Section name="Title" note={of(titles, clips)}>
           <TitleLook title={titles[0].title!} count={titles.length} onChange={(change) => onEdit({ kind: "setTitle", clips: ids(titles), change })} />
@@ -364,7 +366,7 @@ const SCENE_MOTIONS = [
 const CORNERS: Record<CardStyle, number> = { clean: 0.016, paper: 0.006, bold: 0, plain: 0 };
 
 /// How the subtitles look, all of them, and the words of the one selected.
-function Lines({ project, lines, tried, onTry, onPlace, onEdit }: { project: Project; lines: Clip[] } & Pick<Props, "tried" | "onTry" | "onPlace" | "onEdit">) {
+function Lines({ project, lines, tried, onTry, onPlace, onEdit, onColourWords }: { project: Project; lines: Clip[] } & Pick<Props, "tried" | "onTry" | "onPlace" | "onEdit" | "onColourWords">) {
   const [line] = lines;
   const { width, height } = project.settings;
   /// Height is tried on the line that can be seen.
@@ -383,6 +385,8 @@ function Lines({ project, lines, tried, onTry, onPlace, onEdit }: { project: Pro
           home: width / height < 0.8 ? 25 : 11,
           onTry: (y) => onTry(seen, y === null ? null : { ...line.placement, y }),
           onSet: (y) => onPlace([seen], { y }),
+          colourWords: project.tracks.find((t) => t.subtitles)?.subtitles?.colourWords ?? false,
+          onColourWords,
         }}
         onChange={(change) => onEdit({ kind: "setTitle", clips: ids(lines), change })}
       />
