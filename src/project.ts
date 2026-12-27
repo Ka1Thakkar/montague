@@ -109,11 +109,15 @@ export type SceneChange = { motion?: Motion; backdrop?: Paint | null; layers?: L
 export type TitleStyle = "title" | "card" | "lowerThird" | "caption";
 /// Where a clip's picture is drawn: its middle's distance from the frame's in
 /// frame widths and heights, its size where 1 fits the frame, degrees
-/// clockwise, how solid it is, and the parts cut off each side.
-export type Placement = { x: number; y: number; scale: number; rotation: number; opacity: number; crop: Crop };
+/// clockwise, how solid it is, the parts cut off each side, and whether a
+/// blurred copy fills what it leaves of the frame.
+export type Placement = { x: number; y: number; scale: number; rotation: number; opacity: number; crop: Crop; backdrop: boolean };
+/// Covering the frame, which shows the part of the picture around `x` and `y`
+/// (0 to 1 across and down it); or all of it, over a blurred copy.
+export type Framing = { as: "fill"; x: number; y: number } | { as: "whole" };
 export type Crop = { left: number; top: number; right: number; bottom: number };
 /// Sides and values left out stay as they are.
-export type PlacementChange = Partial<Omit<Placement, "crop">> & { crop?: Partial<Crop> };
+export type PlacementChange = Partial<Omit<Placement, "crop" | "backdrop">> & { crop?: Partial<Crop> };
 /// How a clip's colours are changed: stops of exposure, the rest from -1 to 1,
 /// and a `.cube` file, `amount` of which (0 to 1) comes first. See grade.rs.
 export type Grade = {
@@ -241,6 +245,8 @@ export type Edit =
   /// What is left out of `change` stays as it is, or with `reset` goes back
   /// to filling the frame.
   | { kind: "place"; clips: number[]; change: PlacementChange; reset: boolean; at?: number }
+  /// Fits footage to the frame, in place of where it was put.
+  | { kind: "frame"; clips: number[]; framing: Framing }
   /// With `reset`, what is left out goes back to as shot.
   | { kind: "grade"; clips: number[]; change: GradeChange; reset: boolean; at?: number }
   /// Adds keyframes at `at`, or with `on` false takes them away; left out,
@@ -285,6 +291,13 @@ export const clock = (seconds: number) => {
 export const speedOf = (clip: Clip) => (clip.speed ?? 1000) / 1000;
 /// Where the media a clip plays ends, in the media. Mirrors speed.rs.
 export const sourceOut = (clip: Clip) => clip.sourceIn + Math.floor((clip.duration * Math.abs(clip.speed ?? 1000)) / 1000);
+/// The media time a clip shows at timeline second `time`, flicks.
+export function playedAt(clip: Clip, time: number, fps: number) {
+  const speed = speedOf(clip);
+  const into = Math.max(0, Math.min(time * FLICKS_PER_SECOND - clip.start, clip.duration));
+  // Backwards, it starts with the last frame, which begins before the end.
+  return speed < 0 ? Math.max(clip.sourceIn, sourceOut(clip) + into * speed - FLICKS_PER_SECOND / fps) : clip.sourceIn + into * speed;
+}
 /// When a clip shows media time `m`, on the timeline.
 export function shownAt(clip: Clip, m: number) {
   const speed = speedOf(clip);

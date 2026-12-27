@@ -26,7 +26,7 @@ use super::transition::Transition;
 /// 5 speeds, 6 colour, 7 keyframes, 8 subtitles, 9 cards,
 /// 10 more kinds of them, 11 how they look, 12 their beats and cues,
 /// 13 scenes, and 14 shorts.
-pub const FORMAT_VERSION: u32 = 14;
+pub const FORMAT_VERSION: u32 = 15;
 
 /// Ids fit in 53 bits so they survive a round trip through JavaScript
 /// numbers in the UI.
@@ -313,6 +313,9 @@ pub struct Placement {
     /// 1 is solid and 0 can't be seen.
     pub opacity: f64,
     pub crop: Crop,
+    /// What it leaves of the frame is filled with a blurred, larger copy of
+    /// it, for footage.
+    pub backdrop: bool,
 }
 
 /// How much of a picture is cut off at each side, as parts of its width or
@@ -328,7 +331,7 @@ pub struct Crop {
 
 impl Default for Placement {
     fn default() -> Self {
-        Self { x: 0.0, y: 0.0, scale: 1.0, rotation: 0.0, opacity: 1.0, crop: Crop::default() }
+        Self { x: 0.0, y: 0.0, scale: 1.0, rotation: 0.0, opacity: 1.0, crop: Crop::default(), backdrop: false }
     }
 }
 
@@ -356,6 +359,7 @@ impl Placement {
             rotation,
             opacity: self.opacity.clamp(0.0, 1.0),
             crop: Crop { left, top, right, bottom },
+            backdrop: self.backdrop,
         }
     }
 

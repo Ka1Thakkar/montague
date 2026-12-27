@@ -529,3 +529,44 @@ fn subtitles_go_in_the_picture_or_a_file_beside_it() {
     assert_eq!(std::fs::read_to_string(file).unwrap(), "1\n00:00:00,000 --> 00:00:00,600\nMMMM\nMMMM\n\n");
     assert!(!dir().join(".filed.srt.part").exists());
 }
+
+/// Whole pictures in a tall frame have a blurred copy above and below, which
+/// doesn't show through them as they fade.
+#[test]
+fn a_whole_picture_is_over_a_blurred_copy() {
+    if !ffmpeg_available() {
+        return;
+    }
+    use montague_lib::preview::renderer::Compositor;
+    use montague_lib::preview::timeline_video::TimelineVideo;
+    use montague_lib::project::framing::Framing;
+    use montague_lib::project::session::{Edit, PlacementChange, Session};
+    let orange = decode::probe(&swatch("backed.png", "0xff8000", "rgb24")).unwrap();
+    let mut s = Session::default();
+    s.import(&[orange]).unwrap();
+    s.edit(&Edit::SetFormat { width: 180, height: 320, rate: Rate { num: 30, den: 1 } }).unwrap();
+    let clip = s.project().tracks.iter().find_map(|t| t.clips.first()).unwrap().id;
+    let see = |s: &Session| {
+        let shown = TimelineVideo::new(Arc::new(s.project().clone())).seek(0.5, &|| false).unwrap().unwrap();
+        let image = Compositor::new(180, 320).unwrap().draw(shown.picture).unwrap();
+        move |y: u32| {
+            let i = ((y * image.width + 90) * 4) as usize;
+            [image.data[i + 2], image.data[i + 1], image.data[i]]
+        }
+    };
+    let is = |got: [u8; 3], want: [u8; 3], what: &str| assert!(got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 6), "{what}: {got:?}, want {want:?}");
+    let before = see(&s);
+    is(before(20), [0, 0, 0], "nothing is there yet");
+    s.edit(&Edit::Frame { clips: vec![clip], framing: Framing::Whole }).unwrap();
+    let whole = see(&s);
+    is(whole(160), [255, 128, 0], "the picture");
+    is(whole(20), [153, 77, 0], "above it");
+    is(whole(300), [153, 77, 0], "below it");
+    s.edit(&Edit::Place { clips: vec![clip], change: PlacementChange { opacity: Some(0.5), ..Default::default() }, reset: false, at: None }).unwrap();
+    let faded = see(&s);
+    is(faded(160), [128, 64, 0], "the picture, half there over black");
+    is(faded(20), [77, 38, 0], "its copy, half there");
+    s.edit(&Edit::Frame { clips: vec![clip], framing: Framing::CENTRE }).unwrap();
+    let filled = see(&s);
+    is(filled(20), [128, 64, 0], "filled, there is no copy");
+}

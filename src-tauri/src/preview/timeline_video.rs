@@ -12,6 +12,7 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
+use super::backdrop;
 use super::decode::{self, Error};
 use super::frames::{FrameSource, Prepared, ready_bytes};
 use super::cards::{self, Laid, Pose};
@@ -147,6 +148,8 @@ pub struct TimelineVideo {
     /// When the parts of the cards that have beats come on (see
     /// [`Project::beat_times`]).
     beats: HashMap<ClipId, Vec<Option<f64>>>,
+    /// The blurred copies last put behind clips, and the frames they are of.
+    backdrops: HashMap<ClipId, (Arc<VideoFrame>, Arc<VideoFrame>)>,
     shapes: HashMap<MediaId, Shape>,
     paths: Option<MediaPaths>,
     tick: u64,
@@ -311,6 +314,7 @@ impl TimelineVideo {
             cards: laid,
             scenes,
             beats,
+            backdrops: HashMap::new(),
             shapes,
             paths,
             tick: 0,
@@ -429,7 +433,10 @@ impl TimelineVideo {
     /// Whether `shot` fills the frame, as far as is known before decoding it.
     fn likely_covers(&self, shot: &Shot) -> bool {
         let shape = self.shape(&shot.clip);
-        shape.solid && shot.effect.window.is_none() && shot.placement.covers(shape.aspect, self.aspect)
+        // With a copy behind it, unless a transition is pushing it across.
+        let still = (shot.placement.x, shot.placement.y) == (shot.clip.placement.x, shot.clip.placement.y);
+        let backed = shot.placement.backdrop && still && shot.placement.opacity >= 1.0;
+        shape.solid && shot.effect.window.is_none() && (backed || shot.placement.covers(shape.aspect, self.aspect))
     }
 
     /// The clips at `t` likely to be seen, top to bottom.
@@ -636,7 +643,9 @@ impl TimelineVideo {
                 self.shapes.insert(clip.media, Shape { aspect: frame.display_aspect, solid: frame.alpha.is_none() });
             }
             let look = self.look(clip);
+            let behind = if own_size.is_none() { self.behind(shot, &frame, &look) } else { Vec::new() };
             layers.push(Layer { frame, placement, own_size, look, effect: shot.effect });
+            layers.extend(behind);
             // Below what its card says.
             if let Some((placement, frame)) = photo {
                 layers.push(Layer { frame, placement, own_size: None, look: Look::default(), effect: shot.effect });
@@ -646,9 +655,38 @@ impl TimelineVideo {
                 break;
             }
         }
+        self.backdrops.retain(|id, _| on_screen.contains(id));
         layers.reverse();
         let picture = Arc::new(Picture { layers, aspect: self.aspect });
         Ok(Shown { picture, time: t.as_secs_f64(), exact, decoded, cached, prepared })
+    }
+
+    /// What is drawn behind `shot`'s own picture, `frame`, where it has a
+    /// blurred copy to fill what it leaves of the frame.
+    fn behind(&mut self, shot: &Shot, frame: &Arc<VideoFrame>, look: &Look) -> Vec<Layer> {
+        let (p, own) = (shot.placement, shot.clip.placement);
+        if !p.backdrop || frame.alpha.is_some() || own.covers(frame.display_aspect, self.aspect) {
+            return Vec::new();
+        }
+        let made = match self.backdrops.get(&shot.clip.id) {
+            Some((of, made)) if Arc::ptr_eq(of, frame) => made.clone(),
+            _ => Arc::new(backdrop::of(frame, self.aspect)),
+        };
+        self.backdrops.insert(shot.clip.id, (frame.clone(), made.clone()));
+        // As large as the frame, and pushed along with the picture.
+        let placement = Placement { x: p.x - own.x, y: p.y - own.y, opacity: p.opacity, ..Placement::default() };
+        let layer = |effect| Layer { frame: made.clone(), placement, own_size: Some((1.0, 1.0)), look: look.clone(), effect };
+        if p.opacity >= 1.0 || p.rotation != 0.0 {
+            return vec![layer(shot.effect)];
+        }
+        // Fading, it would show through the picture, so only around it.
+        let (w, h) = p.size(frame.display_aspect, self.aspect);
+        let edge = |middle: f64, size: f64, part: f64| (0.5 + middle + size * (part - 0.5)).clamp(0.0, 1.0);
+        let (left, right) = (edge(p.x, w, p.crop.left), edge(p.x, w, 1.0 - p.crop.right));
+        let (top, bottom) = (edge(p.y, h, p.crop.top), edge(p.y, h, 1.0 - p.crop.bottom));
+        let around = [[0.0, 0.0, 1.0, top], [0.0, bottom, 1.0, 1.0], [0.0, top, left, bottom], [right, top, 1.0, bottom]];
+        let seen = around.into_iter().filter(|[l, t, r, b]| l < r && t < b);
+        seen.map(|window| layer(Effect { window: Some(window), ..shot.effect })).collect()
     }
 
     /// Playing on through the same clip: decodes forward from where it is.

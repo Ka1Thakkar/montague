@@ -11,6 +11,7 @@
 //! - render: owns the wgpu device; draws the latest frame.
 
 pub mod audio;
+mod backdrop;
 pub mod cards;
 pub mod scenes;
 pub mod decode;

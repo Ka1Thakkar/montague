@@ -138,6 +138,17 @@ impl Format {
         }
     }
 
+    /// What its files' names end in.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Format::H264 | Format::Hevc => "mp4",
+            Format::ProRes => "mov",
+            Format::M4a => "m4a",
+            Format::Mp3 => "mp3",
+            Format::Wav => "wav",
+        }
+    }
+
     fn codec_name(self) -> &'static str {
         match self {
             Format::Hevc => "HEVC",
@@ -231,6 +242,30 @@ pub enum SubtitlesOut {
 /// The subtitles file that goes with the video `out`.
 pub fn subtitles_path(out: &Path) -> PathBuf {
     out.with_extension("srt")
+}
+
+/// The shorts of `project` that have something on them, each as the project
+/// with it open, and the file in `dir` it goes to: its own name, without what
+/// a file's can't have, and a number where two would be the same.
+pub fn shorts(project: &Project, dir: &Path, format: Format) -> Vec<(Project, PathBuf)> {
+    let mut taken: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for short in &project.shorts {
+        let mut p = project.clone();
+        if p.open(Some(short.id)).is_err() || p.duration() <= Time::ZERO {
+            continue;
+        }
+        let clean: String = short.name.chars().map(|c| if c.is_control() || "\\/:*?\"<>|".contains(c) { '-' } else { c }).collect();
+        // A leading dot would hide it.
+        let clean = clean.trim().trim_start_matches('.').trim_end_matches('.');
+        let clean = if clean.is_empty() { "Short" } else { clean };
+        let free = |name: &String| !taken.contains(&name.to_lowercase());
+        let name = std::iter::once(clean.to_string()).chain((2..).map(|n| format!("{clean} {n}"))).find(free).expect("there are more numbers than shorts");
+        taken.push(name.to_lowercase());
+        // Not `with_extension`, which takes what follows a dot in the name.
+        out.push((p, dir.join(format!("{name}.{}", format.extension()))));
+    }
+    out
 }
 
 /// What was written.

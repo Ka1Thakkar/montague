@@ -419,3 +419,33 @@ fn updating_settles_whatever_was_edited() {
         }
     }
 }
+
+#[test]
+fn a_short_made_from_the_video_has_its_own_subtitles_with_words_put_right() {
+    let mut f = film();
+    f.update(false);
+    let line = f.lines().into_iter().find(|c| c.title.as_ref().unwrap().text.contains("leaf log")).unwrap();
+    let text = line.title.as_ref().unwrap().text.replace("leaf log", "Leaflog");
+    let change = Box::new(TitleChange { text: Some(text), ..Default::default() });
+    f.edit(Edit::SetTitle { clips: vec![line.id], change });
+    // One taken out isn't in the short either.
+    let gone = f.lines().into_iter().find(|c| c.start >= line.end()).unwrap();
+    f.edit(Edit::Delete { clips: vec![gone.id], ripple: false });
+    let before = f.project().clone();
+
+    let (from, to) = (line.start.as_secs_f64(), gone.end().as_secs_f64());
+    let transcripts = f.transcripts.clone();
+    let make = Edit::MakeShort { ranges: vec![(from, to)], name: None };
+    f.session.edit_then(&make, |p| Some(update(p, &transcripts, false).edit(false))).unwrap();
+    f.project().validate().unwrap();
+    assert!(f.project().on.is_some());
+    assert!(f.texts().join(" ").contains("Leaflog"), "{:?}", f.texts());
+    assert!(f.lines().iter().all(|c| c.end() <= f.project().duration() && c.id != line.id));
+    assert!(f.lines().iter().all(|c| c.end().as_secs_f64() < gone.start.as_secs_f64() - from + 0.1), "{:?}", f.texts());
+    assert_eq!(f.update(false), (0, 0), "they are up to date");
+
+    // One step back undoes all of it.
+    f.session.undo().unwrap();
+    assert_eq!(f.project().tracks, before.tracks);
+    assert!(f.project().shorts.is_empty());
+}

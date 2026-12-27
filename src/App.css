@@ -3442,6 +3442,58 @@ button[hidden] {
   touch-action: none;
 }
 
+/* All of a picture, in the room beside a frame that shows a part of it. */
+.whole-side {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: calc((100cqw - min(100cqw, 100cqh * var(--ratio))) / 2);
+  container-type: size;
+  display: grid;
+  place-items: center;
+}
+
+.whole-picture {
+  position: relative;
+  width: min(100cqw - 24px, 320px, 60cqh * var(--aspect));
+  overflow: hidden;
+  border-radius: 4px;
+  outline: 1px solid var(--line-strong);
+  cursor: grab;
+  pointer-events: auto;
+  touch-action: none;
+}
+
+.whole-picture[hidden] {
+  display: none;
+}
+
+.whole-picture:active {
+  cursor: grabbing;
+}
+
+.whole-picture canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* What is cut off is dimmed. */
+.whole-part {
+  position: absolute;
+  outline: 1.5px solid var(--accent);
+  outline-offset: -1.5px;
+  box-shadow: 0 0 0 100vmax rgba(0, 0, 0, 0.55);
+}
+
+/* Too little room to choose a part in. */
+@container (max-width: 130px) {
+  .whole-picture {
+    display: none;
+  }
+}
+
 .place-corner,
 .place-turn {
   position: absolute;
@@ -4284,6 +4336,13 @@ div.insp-value {
 
 .insp-do {
   justify-self: start;
+}
+
+.insp-help {
+  margin: 0;
+  color: var(--text-faint);
+  font-size: 11px;
+  line-height: 1.45;
 }
 
 .insp-rows textarea {

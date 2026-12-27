@@ -21,7 +21,7 @@ import { AgentPanel } from "./AgentPanel";
 import { SpeechStatus, useSpeech } from "./Speech";
 import { SECTIONS, Settings, type Section } from "./Settings";
 import { loadTheme, saveTheme, THEMES } from "./theme";
-import { SPEEDS, useBin, useBinTab, useSide, type Side, useProxiesPref, useSafeAreas, useSpeed } from "./prefs";
+import { SPEEDS, useBin, useBinTab, useSide, type Side, useProxiesPref, useSafeAreas, useSpeed, useWholePicture } from "./prefs";
 import { nextShuttleRate } from "./shuttle";
 import { Guides, GuidesMenu } from "./Guides";
 import { useView } from "./view";
@@ -32,6 +32,7 @@ import { Meters } from "./Meters";
 import { Menu } from "./Menu";
 import { keyTimes, posed, type Prop } from "./keys";
 import { Placer } from "./Placer";
+import { WholePicture } from "./WholePicture";
 import { TitleMenu } from "./TitleMenu";
 import { refreshPictures, retryMedia } from "./clipMedia";
 import { ExportDialog } from "./ExportDialog";
@@ -46,7 +47,12 @@ import { editorUndo, flushScript } from "./ScriptEditor";
 import { Icon } from "./Icon";
 import "./App.css";
 
-type Exported = { path: string; frames: number; width: number; height: number; encoder: string; subtitles: string | null };
+type Exported = { path: string; frames: number; width: number; height: number; encoder: string; subtitles: string | null; count: number };
+/// What `short_make` made: how long it is, seconds, and the scenes left out.
+type Made = { length: number; scenes: string[] };
+const subtitled = (t: Pick<Project, "tracks">) => t.tracks.some((t) => t.subtitles && t.clips.length > 0);
+/// The longest YouTube takes as a short, seconds.
+const LONGEST_SHORT = 180;
 const MEDIA_EXTENSIONS = [
   "mp4", "mov", "m4v", "mkv", "webm", "avi", "mxf",
   "mp3", "wav", "m4a", "aac", "flac", "ogg", "opus", "aif", "aiff",
@@ -70,7 +76,7 @@ const PAGE_KEY = "montague.page";
 type Page = "script" | "edit";
 /// Menu actions that act on the timeline; on the Script page they'd change
 /// something out of sight, so they wait for the Edit page.
-const TIMELINE_ACTIONS = new Set(["import_on_top", "add_title", "make_subtitles", "split", "delete", "ripple_delete", "detach_sound", "freeze", "keyframe", "next_keyframe", "previous_keyframe", "paste_insert", "duplicate", "mark_in", "mark_out", "clear_marks", "go_in", "go_out", "toggle_loop", "toggle_safe_areas", "new_short", "delete_short"]);
+const TIMELINE_ACTIONS = new Set(["import_on_top", "add_title", "make_subtitles", "split", "delete", "ripple_delete", "detach_sound", "freeze", "keyframe", "next_keyframe", "previous_keyframe", "paste_insert", "duplicate", "mark_in", "mark_out", "clear_marks", "go_in", "go_out", "toggle_loop", "toggle_safe_areas", "new_short", "make_short", "delete_short"]);
 
 /// Menu actions that open something over the main window's page.
 const DIALOG_ACTIONS = new Set(["export", "project_settings", "settings"]);
@@ -150,6 +156,8 @@ function App({ panel }: { panel?: Panel }) {
   const [error, setError] = useState<string | null>(null);
   /// Fraction done of the export running in the background, if any.
   const [exporting, setExporting] = useState<number | null>(null);
+  /// Something to know that isn't wrong.
+  const [notice, setNotice] = useState<string | null>(null);
   const [exported, setExported] = useState<Exported | null>(null);
   /// Range marks (timeline seconds) and whether playback loops over them.
   const [marks, setMarks] = useShared<Marks>("marks", () => NO_MARKS);
@@ -231,6 +239,8 @@ function App({ panel }: { panel?: Panel }) {
   const fps = project ? rateFps(project.settings.rate) : 30;
   const duration = project ? projectDuration(project) : 0;
   const hasClips = duration > 0;
+  /// A part of the full video is marked, to make a short from.
+  const marked = on === null && (marks.in !== null || marks.out !== null) && Math.min(marks.out ?? duration, duration) > (marks.in ?? 0);
   const name = projectName(snapshot?.path ?? null);
   const { view, toggle: toggleZoom } = useView(holeRef, project?.settings ?? null, main && previewHost === "main" && page === "edit");
 
@@ -542,6 +552,23 @@ function App({ panel }: { panel?: Panel }) {
     leave("new");
     invoke("project_edit", { edit: { kind: "addShort", name: null } }).catch(notLeft);
   };
+  /// Makes a short from the marked part of the full video.
+  const makeShort = () => {
+    if (!latest.current.marked) return;
+    const { marks, snapshot } = latest.current;
+    const whole = projectDuration(snapshot!.project);
+    const range = [marks.in ?? 0, Math.min(marks.out ?? whole, whole)];
+    showCurrent();
+    setNotice(null);
+    leave("new");
+    invoke<Made>("short_make", { ranges: [range] }).then(({ length, scenes }) => {
+      const about = [
+        scenes.length > 0 && `Left out ${scenes.length > 1 ? "the scenes" : "the scene"} ${scenes.map((s) => `“${s}”`).join(", ")}, drawn for the full video's shape.`,
+        length > LONGEST_SHORT && "It is over 3 minutes, which is too long for a YouTube short.",
+      ].filter(Boolean);
+      if (about.length) setNotice(about.join(" "));
+    }, notLeft);
+  };
   const renameShort = (short: number, name: string) => invoke("project_edit", { edit: { kind: "renameShort", short, name } }).catch(fail);
   const removeShort = (short: number) => {
     // The open one gives way to the full video.
@@ -661,8 +688,38 @@ function App({ panel }: { panel?: Panel }) {
     if (typeof path === "string") await invoke("media_relink", { media: media.id, path }).catch(fail);
   };
 
-  const exportVideo = useCallback(async (options: ExportOptions) => {
+  /// Exports every short into a folder.
+  const exportShorts = async (options: ExportOptions) => {
+    const dir = await open({ title: "Export All Shorts To", directory: true });
+    if (typeof dir !== "string") return;
+    const start = async (replace: boolean) => {
+      setExported(null);
+      setExporting(0);
+      const there = await invoke<string[]>("shorts_export", { dir, options, replace }).catch((e) => {
+        setExporting(null);
+        throw e;
+      });
+      // It asks before it starts.
+      if (there.length) setExporting(null);
+      return there;
+    };
+    try {
+      const there = await start(false);
+      if (there.length) {
+        const names = there.length > 5 ? [...there.slice(0, 5), `and ${there.length - 5} more`] : there;
+        const replace = await ask(`That folder already has:\n${names.join("\n")}\n\nReplace ${there.length > 1 ? "them" : "it"}?`, { title: "Replace files", kind: "warning", okLabel: "Replace" });
+        if (!replace) return;
+        await start(true);
+      }
+      setDialog(null);
+    } catch (e) {
+      fail(e);
+    }
+  };
+
+  const exportVideo = useCallback(async (options: ExportOptions, all: boolean) => {
     if (!latest.current.hasClips || latest.current.exporting !== null) return;
+    if (all) return exportShorts(options);
     const { name, extension } = EXPORT_FORMATS[options.format];
     const short = latest.current.snapshot?.project.shorts.find((s) => s.id === latest.current.snapshot?.project.on);
     const path = await save({
@@ -951,6 +1008,7 @@ function App({ panel }: { panel?: Panel }) {
     add_video_track: () => edit({ kind: "addTrack", track: "video" }),
     add_audio_track: () => edit({ kind: "addTrack", track: "audio" }),
     new_short: newShort,
+    make_short: makeShort,
     delete_short: () => {
       const short = latest.current.snapshot?.project.on;
       if (short !== undefined) removeShort(short);
@@ -995,8 +1053,8 @@ function App({ panel }: { panel?: Panel }) {
       .then((w) => w?.setFocus())
       .catch(fail);
   };
-  const latest = useRef({ snapshot, selection, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, writing, useProxies, safeAreas, settings, dialog, covered, proposedShown, reviewKey, playable, shownDuration, left, opening, openTimeline });
-  latest.current = { snapshot, selection, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, writing, useProxies, safeAreas, settings, dialog, covered, proposedShown, reviewKey, playable, shownDuration, left, opening, openTimeline };
+  const latest = useRef({ snapshot, selection, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, writing, useProxies, safeAreas, settings, dialog, covered, proposedShown, reviewKey, playable, shownDuration, left, opening, openTimeline, marked });
+  latest.current = { snapshot, selection, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, writing, useProxies, safeAreas, settings, dialog, covered, proposedShown, reviewKey, playable, shownDuration, left, opening, openTimeline, marked };
 
   useEffect(() => {
     const changes = listen<Snapshot>("project://changed", (e) => applySnapshot(e.payload));
@@ -1258,6 +1316,7 @@ function App({ panel }: { panel?: Panel }) {
   const placedAt = usePlayback((p) => (onScreen && only?.keys ? p.time : 0));
   const placing = onScreen && only ? posed(only, placedAt, fps) : null;
 
+  const [wholePicture] = useWholePicture();
   const ownBox = useOwnBox(placing, project?.settings, project?.look);
 
   /// Opens the agent panel, wherever it is.
@@ -1294,7 +1353,7 @@ function App({ panel }: { panel?: Panel }) {
     if (!project) return [];
     const theme = loadTheme();
     const timeline = !writing;
-    const usable: Record<string, boolean> = { select_all: timeline, undo: !!snapshot?.undo, redo: !!snapshot?.redo, export: hasClips && exporting === null, play: playable, split: hasClips, freeze: hasClips, make_subtitles: hasClips, delete: selection.size > 0, ripple_delete: selection.size > 0, copy: timeline && selection.size > 0, cut: timeline && selection.size > 0, duplicate: selection.size > 0, paste: timeline && clipboard !== null, paste_insert: clipboard !== null, detach_sound: selectedVideoWithSound, delete_short: on !== null };
+    const usable: Record<string, boolean> = { select_all: timeline, undo: !!snapshot?.undo, redo: !!snapshot?.redo, export: hasClips && exporting === null, play: playable, split: hasClips, freeze: hasClips, make_subtitles: hasClips, delete: selection.size > 0, ripple_delete: selection.size > 0, copy: timeline && selection.size > 0, cut: timeline && selection.size > 0, duplicate: selection.size > 0, paste: timeline && clipboard !== null, paste_insert: clipboard !== null, detach_sound: selectedVideoWithSound, delete_short: on !== null, make_short: marked };
     const act = (id: string) => () => {
       if (!main && DIALOG_ACTIONS.has(id)) return inMain(id);
       if (page === "script" && TIMELINE_ACTIONS.has(id)) setPage("edit");
@@ -1445,7 +1504,7 @@ function App({ panel }: { panel?: Panel }) {
 <section className="timeline-pane" aria-label="Timeline">
             {snapshot && shown && (
               <Timeline
-                tabs={<TimelineTabs key={session} project={snapshot.project} solo={!main} onOpen={openTimeline} onNew={newShort} onRename={renameShort} onRemove={removeShort} />}
+                tabs={<TimelineTabs key={session} project={snapshot.project} solo={!main} marked={marked} onOpen={openTimeline} onNew={marked ? makeShort : newShort} onRename={renameShort} onRemove={removeShort} />}
                 project={shown}
                 duration={shownDuration}
                 fps={fps}
@@ -1594,6 +1653,10 @@ function App({ panel }: { panel?: Panel }) {
         <div className="toast error" role="alert" onClick={() => setError(null)}>
           {error}
         </div>
+      ) || notice && (
+        <div className="toast" role="status" onClick={() => setNotice(null)}>
+          {notice}
+        </div>
       );
 
   if (panel)
@@ -1644,7 +1707,7 @@ function App({ panel }: { panel?: Panel }) {
           )}
           {exported && (
             <span className="job">
-              <span className="dot ok" /> Exported {exported.width > 0 && `${exported.width}×${exported.height} `}to {exported.path.split(/[\\/]/).pop()}{exported.subtitles && ", with an .srt file beside it"}
+              <span className="dot ok" /> Exported {exported.count > 1 ? `${exported.count} shorts` : <>{exported.width > 0 && `${exported.width}×${exported.height} `}to {exported.path.split(/[\\/]/).pop()}{exported.subtitles && ", with an .srt file beside it"}</>}
               <button onClick={() => revealItemInDir(exported.path).catch(fail)}>{finder}</button>
               <button className="ghost" onClick={() => setExported(null)} aria-label="Dismiss">
                 ×
@@ -1739,6 +1802,9 @@ function App({ panel }: { panel?: Panel }) {
                     onTry={(placement) => attempt(placing.id, placement)}
                     onPlace={(change) => place([placing.id], change)}
                   />
+                )}
+                {wholePicture && playable && !proposedShown && view.zoom === 1 && previewHost === "main" && project && (
+                  <WholePicture project={project} chosen={only?.id ?? null} fps={fps} tried={tried} onTry={attempt} onPlace={(clip, change) => place([clip], change)} />
                 )}
                 {previewHost !== "main" && (
                   <div className="away">
@@ -1877,7 +1943,7 @@ function App({ panel }: { panel?: Panel }) {
       {palette}
       {dialog === "project" && project && <ProjectSettings project={project} onEdit={setFormat} onClose={() => setDialog(null)} />}
       {dialog === "export" && project && (
-        <ExportDialog timeline={project.shorts.length ? (on === null ? "the full video" : `the short “${timelines(project).find((t) => t.open)?.name}”`) : undefined} settings={project.settings} fps={fps} duration={duration} marks={marks} subtitles={project.tracks.some((t) => t.subtitles && t.clips.length > 0)} onExport={exportVideo} onClose={() => setDialog(null)} />
+        <ExportDialog timeline={project.shorts.length ? (on === null ? "the full video" : `the short “${timelines(project).find((t) => t.open)?.name}”`) : undefined} settings={project.settings} fps={fps} duration={duration} marks={marks} subtitles={subtitled(project)} shorts={timelines(project).filter((t) => t.id !== null && projectDuration(t) > 0).map((t) => ({ settings: t.settings, subtitles: subtitled(t) }))} onExport={exportVideo} onClose={() => setDialog(null)} />
       )}
       {settings && (
         <Settings

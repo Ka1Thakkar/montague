@@ -7,9 +7,9 @@ import { Icon } from "./Icon";
 import { animated, easeAt, EASES, into, keyed, keyTimes, PICTURE_PROPS, posed, slack, type Ease, type Prop } from "./keys";
 import { CARDS } from "./Library";
 import { Thumb } from "./MediaBin";
-import { FILLING, fillScale, LARGEST, samePlacement, shapeOf, SMALLEST, type Tried } from "./placement";
+import { FILLING, fillScale, LARGEST, samePlacement, shapeOf, sizeIn, SMALLEST, type Tried } from "./placement";
 import { position, usePlayback } from "./playback";
-import { baseName, clipName, isDrawn, FLICKS_PER_SECOND, formatTime, fps as rateFps, secs, speedOf, type CardChange, type CardLookChange, type CardStyle, type Clip, type Edit, type Grade, type GradeChange, type Motion, type Placement, type PlacementChange, type Paint, type Project, type SceneChange, type SceneLayer, type Template, type Track, type Transition } from "./project";
+import { baseName, clipName, isDrawn, FLICKS_PER_SECOND, formatTime, fps as rateFps, secs, speedOf, type CardChange, type CardLookChange, type CardStyle, type Clip, type Edit, type Framing, type Grade, type GradeChange, type Motion, type Placement, type PlacementChange, type Paint, type Project, type SceneChange, type SceneLayer, type Template, type Track, type Transition } from "./project";
 import { useFolded } from "./prefs";
 import { Colour as Swatch, Font, LiveText, TitleLook } from "./TitleLook";
 import { transitionAt } from "./transitions";
@@ -178,7 +178,7 @@ function Clips({ project, picked: kept, tried, onTry, onPlace, onTryGrade, onGra
       {cards.length > 0 && <CardWords project={project} cards={cards} note={of(cards, clips)} onChange={(change) => onEdit({ kind: "setCard", clips: ids(cards), change })} onTime={onTime} />}
       {cards.length > 0 && <Look project={project} cards={cards} onEdit={onEdit} />}
       {scene && <Layers project={project} clip={scene} onChange={(change) => onEdit({ kind: "setScene", clip: scene.id, change })} />}
-      {pictures.length > 0 && <Picture {...{ project, clips: pictures, note: of(pictures, clips), tried, onTry, onPlace }} />}
+      {pictures.length > 0 && <Picture {...{ project, clips: pictures, note: of(pictures, clips), tried, onTry, onPlace, onEdit }} />}
       {footage.length > 0 && <Colour clips={footage} note={of(footage, clips)} onTry={onTryGrade} onGrade={onGrade} />}
       {moving.length > 0 && <Speed clips={moving} onEdit={onEdit} />}
       {heard.length > 0 && <Sound clips={heard} onEdit={onEdit} />}
@@ -425,11 +425,65 @@ const ids = (clips: Clip[]) => clips.map((c) => c.id);
 /// How many of the selected clips a section is about, when not all.
 const of = (some: Clip[], all: Clip[]) => (some.length < all.length ? `${some.length} of ${all.length}` : null);
 
-function Picture({ project, clips, note, tried, onTry, onPlace }: { project: Project; clips: Clip[]; note: string | null } & Pick<Props, "tried" | "onTry" | "onPlace">) {
+/// The parts of a picture that fill a frame of another shape.
+const SHOWN = {
+  x: [
+    [0, "Left"],
+    [0.5, "Centre"],
+    [1, "Right"],
+  ],
+  y: [
+    [0, "Top"],
+    [0.5, "Middle"],
+    [1, "Bottom"],
+  ],
+} as const;
+
+/// How footage fits a frame of another shape.
+function Frame({ project, clips, now, onEdit }: { project: Project; clips: Clip[]; now: Placement } & Pick<Props, "onEdit">) {
+  const frame = project.settings.width / project.settings.height;
+  const picture = shapeOf(project, clips[0]);
+  const { width, height } = sizeIn(now.scale, picture, frame);
+  const near = (a: number, b: number) => Math.abs(a - b) < 1e-3;
+  const plain = now.rotation === 0 && Object.values(now.crop).every((c) => c === 0);
+  const filled = plain && near(now.scale, fillScale(picture, frame)) && Math.abs(now.x) <= (width - 1) / 2 + 1e-3 && Math.abs(now.y) <= (height - 1) / 2 + 1e-3;
+  const whole = plain && now.backdrop && near(now.scale, 1) && near(now.x, 0) && near(now.y, 0);
+  /// The way there is more of the picture than shows.
+  const along = picture > frame ? "x" : "y";
+  const most = ((along === "x" ? width : height) - 1) / 2;
+  const part = filled ? (SHOWN[along].find(([at]) => near(now[along], (1 - 2 * at) * most))?.[0] ?? null) : null;
+  const set = (framing: Framing) => onEdit({ kind: "frame", clips: ids(clips), framing });
+  return (
+    <>
+      <Row label="Framing">
+        <Choices
+          label="Framing"
+          options={[
+            ["fill", "Fill", "Covers the frame, which shows a part of the picture"],
+            ["whole", "Whole picture", "All of it, over a blurred copy"],
+          ]}
+          value={filled ? "fill" : whole ? "whole" : null}
+          onPick={(as) => set(as === "fill" ? { as, x: 0.5, y: 0.5 } : { as })}
+        />
+      </Row>
+      {filled && (
+        <>
+          <Row label="Shows">
+            <Choices label="Shows" options={SHOWN[along]} value={part} onPick={(at) => set({ as: "fill", x: 0.5, y: 0.5, [along]: at })} />
+          </Row>
+          <p className="insp-help">Filling enlarges the picture, so 1080p footage looks softer than 4K.</p>
+        </>
+      )}
+    </>
+  );
+}
+
+function Picture({ project, clips, note, tried, onTry, onPlace, onEdit }: { project: Project; clips: Clip[]; note: string | null } & Pick<Props, "tried" | "onTry" | "onPlace" | "onEdit">) {
   const { settings: frame } = project;
   const [clip] = clips;
   const now = (tried?.clip === clip.id && tried.placement) || clip.placement;
-  const fill = isDrawn(clip) ? 1 : fillScale(shapeOf(project, clip), frame.width / frame.height);
+  /// The footage that doesn't have the frame's shape.
+  const unlike = clips.filter((c) => !isDrawn(c) && fillScale(shapeOf(project, c), frame.width / frame.height) > 1.001);
   const set = (change: PlacementChange) => onPlace(ids(clips), change);
   const attempt = (change: PlacementChange | null) =>
     onTry(clip.id, change && { ...clip.placement, ...change, crop: { ...clip.placement.crop, ...change.crop } });
@@ -446,6 +500,7 @@ function Picture({ project, clips, note, tried, onTry, onPlace }: { project: Pro
   const far = { x: frame.width * 4, y: frame.height * 4 };
   return (
     <Section name="Picture" note={note} onReset={clips.every((c) => samePlacement(c.placement, FILLING) && !animated(c, PICTURE_PROPS)) ? undefined : () => onPlace(ids(clips), {}, true)}>
+      {unlike.length > 0 && <Frame project={project} clips={unlike} now={unlike[0] === clip ? now : unlike[0].placement} onEdit={onEdit} />}
       <Row label="Position" keys={["x", "y"]}>
         <Amount label="X" prefix="X" home={0} min={-far.x} max={far.x} step={1} {...part((p) => p.x * frame.width, (v) => ({ x: v / frame.width }))} />
         <Amount label="Y" prefix="Y" home={0} min={-far.y} max={far.y} step={1} {...part((p) => p.y * frame.height, (v) => ({ y: v / frame.height }))} />
@@ -484,12 +539,6 @@ function Picture({ project, clips, note, tried, onTry, onPlace }: { project: Pro
           ))}
         </div>
       </Row>
-      {/* Several clips may each need a size of their own. */}
-      {clips.length === 1 && fill > 1.001 && Math.abs(now.scale - fill) > 1e-3 && (
-        <button className="insp-do" onClick={() => set({ scale: fill, x: 0, y: 0 })} title="Make it big enough to leave no bars">
-          Fill the frame
-        </button>
-      )}
     </Section>
   );
 }

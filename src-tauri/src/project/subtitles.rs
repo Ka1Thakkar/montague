@@ -381,8 +381,14 @@ pub fn update(project: &Project, transcripts: &Transcripts, fresh: bool) -> Upda
     let words = Words::new(transcripts);
     let voices = heard(project, &words);
     let track = project.subtitles().map(|(t, _)| t).filter(|_| !fresh);
-    let fixes = corrections(track, project, &words);
-    let skipped = project.subtitles().filter(|_| !fresh).map_or(&[][..], |(_, s)| &s.skipped);
+    // Words put right on another timeline are right here too, but this
+    // one's own go first.
+    let others = || project.shorts.iter().flat_map(|s| &s.tracks).filter(|t| t.subtitles.is_some() && !fresh);
+    let mut fixes: HashMap<Which, String> = others().flat_map(|t| corrections(Some(t), project, &words)).collect();
+    fixes.extend(corrections(track, project, &words));
+    // The first lines here leave out what the others do.
+    let theirs: Vec<Stretch> = if track.is_none() { others().filter_map(|t| t.subtitles.as_ref()).flat_map(|s| s.skipped.clone()).collect() } else { Vec::new() };
+    let skipped = project.subtitles().filter(|_| !fresh).map_or(&theirs[..], |(_, s)| &s.skipped);
     let skips = |h: &Heard| {
         let t = Time((h.from.0 + h.to.0) / 2);
         skipped.iter().any(|p| p.media == h.which.0 && p.from <= t && t < p.to)
@@ -401,7 +407,7 @@ pub fn update(project: &Project, transcripts: &Transcripts, fresh: bool) -> Upda
         said: Vec<(usize, usize)>,
     }
     let mut kept: Vec<Kept> = Vec::new();
-    let mut out = Update::default();
+    let mut out = Update { skip: theirs.clone(), ..Update::default() };
     for clip in track.into_iter().flat_map(|t| &t.clips) {
         let Some(spoken) = &clip.spoken else {
             // Written by hand: nothing to go by, so it stays.

@@ -265,7 +265,8 @@ fn the_timeline_gets_small_pictures_of_the_right_frames() {
     if !ffmpeg_available() {
         return;
     }
-    let pictures = montague_lib::clip_art::Pictures::default();
+    use montague_lib::clip_art::{HEIGHT, Pictures};
+    let pictures = Pictures::default();
     let size = |jpeg: &[u8], name: &str| {
         let file = dir().join(name);
         std::fs::write(&file, jpeg).unwrap();
@@ -273,18 +274,18 @@ fn the_timeline_gets_small_pictures_of_the_right_frames() {
         (info.width, info.height)
     };
     let small = generate("pictures.mp4", "320x180", "25", "2");
-    let first = pictures.at(&small, 0.0).unwrap();
+    let first = pictures.at(&small, 0.0, HEIGHT).unwrap();
     assert_eq!(size(&first, "picture.jpg"), (206, 116));
     // Within one frame it's the same picture, and later another; past the
     // end, the last one.
-    let later = pictures.at(&small, 1.0).unwrap();
-    assert_eq!(later, pictures.at(&small, 1.02).unwrap());
+    let later = pictures.at(&small, 1.0, HEIGHT).unwrap();
+    assert_eq!(later, pictures.at(&small, 1.02, HEIGHT).unwrap());
     assert_ne!(later, first);
-    assert_eq!(pictures.at(&small, 1.97).unwrap(), pictures.at(&small, 9.0).unwrap());
+    assert_eq!(pictures.at(&small, 1.97, HEIGHT).unwrap(), pictures.at(&small, 9.0, HEIGHT).unwrap());
     // Back again, after other files took its place.
     for i in 0..4 {
-        pictures.at(&generate(&format!("other{i}.mp4"), "320x180", "25", "1"), 0.5).unwrap();
+        pictures.at(&generate(&format!("other{i}.mp4"), "320x180", "25", "1"), 0.5, HEIGHT).unwrap();
     }
-    assert_eq!(pictures.at(&small, 0.0).unwrap(), first);
-    assert!(pictures.at(Path::new("/nowhere.mp4"), 0.0).is_err());
+    assert_eq!(pictures.at(&small, 0.0, HEIGHT).unwrap(), first);
+    assert!(pictures.at(Path::new("/nowhere.mp4"), 0.0, HEIGHT).is_err());
 }
