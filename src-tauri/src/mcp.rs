@@ -660,6 +660,15 @@ pub struct MakeSubtitles {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct ColourWords {
+    on: bool,
+    /// The short it is on, from list_shorts, or 0 for the full video. When left
+    /// out, the timeline the user has open, or had when you first changed it.
+    short: Option<u64>,
+    label: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct GetSubtitles {
     /// The short it is on, from list_shorts, or 0 for the full video. When left
     /// out, the timeline the user has open, or had when you first changed it.
@@ -1568,7 +1577,7 @@ fn describe(project: &Project) -> serde_json::Value {
             "hidden": t.hidden,
             "locked": t.locked,
             // Many, and all alike: get_subtitles lists them.
-            "subtitles": t.subtitles.as_ref().map(|s| json!({ "lines": t.clips.len(), "look": s.title, "picture": s.placement })),
+            "subtitles": t.subtitles.as_ref().map(|s| json!({ "lines": t.clips.len(), "look": s.title, "picture": s.placement, "colourWords": s.colour_words })),
             "clips": t.clips.iter().enumerate().filter(|_| t.subtitles.is_none()).map(|(i, c)| given(json!({
                 "id": c.id.0,
                 "media": (!c.is_drawn()).then_some(c.media.0),
@@ -2784,6 +2793,19 @@ impl Tools {
     fn fix_subtitles(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<FixSubtitles>) -> Result<CallToolResult, ErrorData> {
         let lines = p.lines.into_iter().map(|l| (ClipId(l.id), l.text)).collect();
         self.propose_edit(&context, None, p.label, "Fix subtitles", Edit::WordSubtitles { lines })
+    }
+
+    #[tool(description = "Propose colouring each word of the subtitles as it is said, in the accent colour of the project's look (see set_look), or stopping that. A tall timeline's subtitles start out with it on, others with it off: colourWords in get_timeline says.")]
+    fn colour_words(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<ColourWords>) -> Result<CallToolResult, ErrorData> {
+        let project = match self.staged(&context, &Where::short(p.short)) {
+            Ok(project) => project,
+            Err(why) => return refuse(why),
+        };
+        let Some(transcripts) = self.desk.transcripts() else { return refuse("transcripts aren't available") };
+        match crate::subtitles::colour_words(&project, transcripts, p.on) {
+            Ok(edit) => self.propose_edit(&context, p.short, p.label, if p.on { "Colour words as they are said" } else { "Stop colouring words" }, edit),
+            Err(why) => refuse(why),
+        }
     }
 
     #[tool(description = "Propose splitting a subtitle in two after some of its words.")]

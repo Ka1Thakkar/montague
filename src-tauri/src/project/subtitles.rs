@@ -25,6 +25,9 @@ pub struct Subtitles {
     pub title: Title,
     #[serde(default)]
     pub placement: Placement,
+    /// Each word takes the accent colour of the project's look as it is said.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub colour_words: bool,
     /// Speech whose lines were deleted, so it doesn't get them again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<Stretch>,
@@ -36,6 +39,29 @@ pub struct Stretch {
     pub media: MediaId,
     pub from: Time,
     pub to: Time,
+}
+
+/// A word as it was heard. Written as a list, as there are many.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "(MediaId, Time, String)", from = "(MediaId, Time, String)")]
+pub struct SaidWord {
+    pub media: MediaId,
+    /// When it starts, in the media's own time.
+    pub at: Time,
+    /// As the transcript has it, whatever the line says now.
+    pub text: String,
+}
+
+impl From<SaidWord> for (MediaId, Time, String) {
+    fn from(w: SaidWord) -> Self {
+        (w.media, w.at, w.text)
+    }
+}
+
+impl From<(MediaId, Time, String)> for SaidWord {
+    fn from((media, at, text): (MediaId, Time, String)) -> Self {
+        Self { media, at, text }
+    }
 }
 
 /// The speech a subtitle puts in words.
@@ -50,11 +76,16 @@ pub struct Spoken {
     /// The user moved or trimmed it, so it needn't match the speech exactly.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub timed: bool,
+    /// Its words, in the order they are heard. None in lines made before
+    /// they were kept, until [`missing_words`] finds them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<SaidWord>,
 }
 
 impl Spoken {
     pub(super) fn map_media(self, f: &dyn Fn(MediaId) -> MediaId) -> Self {
-        Self { parts: self.parts.into_iter().map(|p| Stretch { media: f(p.media), ..p }).collect(), ..self }
+        let words = self.words.into_iter().map(|w| SaidWord { media: f(w.media), ..w }).collect();
+        Self { parts: self.parts.into_iter().map(|p| Stretch { media: f(p.media), ..p }).collect(), words, ..self }
     }
 
     /// What is said before and after the moment `at` of `media`, when it is
@@ -80,7 +111,8 @@ impl Spoken {
         }
         head.retain(|p| p.from < p.to);
         tail.retain(|p| p.from < p.to);
-        (Self { parts: head, ..self.clone() }, Self { parts: tail, ..self.clone() })
+        let (before, after) = self.words.iter().cloned().partition(|w| head.iter().any(|p| p.media == w.media && p.from <= w.at && w.at < p.to));
+        (Self { parts: head, words: before, ..self.clone() }, Self { parts: tail, words: after, ..self.clone() })
     }
 }
 
@@ -97,7 +129,7 @@ impl Subtitles {
         };
         // Clear of what the apps for vertical video put along the bottom.
         let placement = Placement { y: if tall { 0.25 } else { 0.39 }, ..Placement::default() };
-        Self { title, placement, skipped: Vec::new() }
+        Self { title, placement, colour_words: tall, skipped: Vec::new() }
     }
 
     pub(super) fn valid(&self) -> bool {
@@ -113,6 +145,40 @@ impl Project {
     /// The track the subtitles are on.
     pub fn subtitles(&self) -> Option<(&Track, &Subtitles)> {
         self.tracks.iter().find_map(|t| Some((t, t.subtitles.as_ref()?)))
+    }
+
+    /// When the words of the subtitle `line` are said, in timeline time, and
+    /// which part of its text each is. They follow the cut, and words the
+    /// user put right go with those they replaced. One no longer heard under
+    /// the line is left out.
+    pub fn words_said(&self, line: &Clip) -> Vec<(Time, Range<usize>)> {
+        let (Some(spoken), Some(title)) = (&line.spoken, &line.title) else { return Vec::new() };
+        let text = title.text.as_str();
+        let now: Vec<&str> = text.split_whitespace().collect();
+        let place = |w: &str| w.as_ptr() as usize - text.as_ptr() as usize;
+        let said: Vec<&str> = spoken.words.iter().map(|w| w.text.as_str()).collect();
+        let under: Vec<&Clip> = self.tracks.iter().flat_map(|t| &t.clips).filter(|c| !c.is_drawn() && c.start < line.end() && c.end() > line.start).collect();
+        let trim = Time::from_secs_f64(TRIMMED);
+        let when = |word: &SaidWord, from: Time| {
+            let there = || under.iter().filter(|c| c.media == word.media);
+            let heard = there().any(|c| c.sound);
+            let starts = there().filter(|c| c.sound || !heard).filter_map(|c| {
+                let cut = !c.speed.reversed() && word.at < c.source_in && c.source_in - word.at < trim;
+                if cut { Some(c.start) } else { c.shows_at(word.at) }
+            });
+            starts.filter(|&t| t >= from && t < line.end()).min()
+        };
+        let mut out: Vec<(Time, Range<usize>)> = Vec::new();
+        let mut next = 0;
+        for (word, is) in spoken.words.iter().zip(line_up(&said, &now)) {
+            let count = is.split_whitespace().count();
+            let Some((first, last)) = now[next..next + count].first().zip(now[next..next + count].last()) else { continue };
+            next += count;
+            if let Some(at) = when(word, out.last().map_or(Time(i64::MIN), |l| l.0)) {
+                out.push((at, place(first)..place(last) + last.len()));
+            }
+        }
+        out
     }
 }
 
@@ -153,6 +219,9 @@ const LINGER: f64 = 0.3;
 const PAUSE: f64 = 0.8;
 /// A gap between lines shorter than this only flickers, seconds.
 const FLICKER: f64 = 0.3;
+
+/// A word with less than this cut off its start is still heard, seconds.
+const TRIMMED: f64 = 0.25;
 
 /// Transcripts by the media they are of.
 pub type Transcripts = HashMap<MediaId, Arc<Transcript>>;
@@ -496,6 +565,7 @@ pub fn update(project: &Project, transcripts: &Transcripts, fresh: bool) -> Upda
                 parts: parts(said),
                 fixed: said.iter().any(|h| fixes.contains_key(&h.which)),
                 timed: below < said.len(),
+                words: said.iter().map(|h| SaidWord { media: h.which.0, at: h.from, text: words.text(h.which).into() }).collect(),
             };
             taken.push((start, end));
             here.push(NewLine { start, end, text: rows(&text, shape.row()), spoken: Some(spoken) });
@@ -645,6 +715,24 @@ fn parts(said: &[Heard]) -> Vec<Stretch> {
         p.to = p.to.max(p.from + Time(2));
     }
     out
+}
+
+/// The words of the lines that don't have theirs yet, for those whose
+/// transcript is there to say.
+pub fn missing_words(project: &Project, transcripts: &Transcripts) -> Vec<(ClipId, Vec<SaidWord>)> {
+    let words = Words::new(transcripts);
+    let lines = project.subtitles().into_iter().flat_map(|(t, _)| &t.clips);
+    lines
+        .filter_map(|c| Some((c, c.spoken.as_ref().filter(|s| s.words.is_empty())?)))
+        .filter_map(|(c, spoken)| {
+            let found: Vec<SaidWord> = words
+                .of(spoken, project)?
+                .into_iter()
+                .filter_map(|(media, i)| words.all.get(&media)?.get(i).map(|w| SaidWord { media, at: Time::from_secs_f64(w.start), text: w.text.clone() }))
+                .collect();
+            (!found.is_empty()).then_some((c.id, found))
+        })
+        .collect()
 }
 
 /// When a line is best split so that its first `count` words are in the first

@@ -30,7 +30,7 @@ pub use scene::{LayerChange, LayerKind, LayerProp, Paint, Posed, Scene, SceneCha
 pub use grade::{Grade, GradeChange, Lut};
 pub use keys::{Ease, Key, Keys, Prop};
 pub use speed::Speed;
-pub use subtitles::{Spoken, Stretch, Subtitles};
+pub use subtitles::{SaidWord, Spoken, Stretch, Subtitles};
 pub use time::{Rate, Time};
 pub use title::{Align, Color, Title, TitleChange, TitleStyle};
 pub use transition::{Direction, Passage, Transition, TransitionKind};

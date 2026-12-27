@@ -19,7 +19,7 @@ use super::keys::{Ease, Key, Prop};
 use super::model::{Clip, ClipId, Crop, CueKey, EditError, History, Level, Media, MediaId, Placement, Op, Project, ScriptDoc, ScriptId, Settings, Short, ShortId, Track, TrackId, TrackKind, Transaction};
 use super::store::{self, StoreError};
 use super::speed::Speed;
-use super::subtitles::{self, NewLine, Spoken, Stretch, Subtitles};
+use super::subtitles::{self, NewLine, SaidWord, Spoken, Stretch, Subtitles};
 use super::card::{Card, CardChange, Template};
 use super::look::CardLookChange;
 use super::scene::{Scene, SceneChange};
@@ -294,6 +294,14 @@ pub enum Edit {
     },
     /// Changes what subtitles say.
     WordSubtitles { lines: Vec<(ClipId, String)> },
+    /// Whether each word of the subtitles is coloured as it is said. `words`
+    /// are those of lines that don't have theirs yet, as found by
+    /// [`subtitles::missing_words`].
+    ColourWords {
+        on: bool,
+        #[serde(default)]
+        words: Vec<(ClipId, Vec<SaidWord>)>,
+    },
     /// Makes one line of subtitles that follow each other.
     JoinSubtitles { clips: Vec<ClipId> },
     /// Adds an empty track: video above the others, audio below.
@@ -1201,6 +1209,7 @@ pub(super) fn edit_ops(project: &Project, edit: &Edit) -> Result<(&'static str, 
         }
         Edit::SplitSubtitle { clip, words, at } => ("Split Subtitle", split_subtitle(project, *clip, *words, *at)?),
         Edit::WordSubtitles { lines } => ("Change Subtitles", word_subtitles(project, lines)?),
+        Edit::ColourWords { on, words } => (if *on { "Colour Words" } else { "Stop Colouring Words" }, colour_words(project, *on, words)?),
         Edit::JoinSubtitles { clips } => ("Join Subtitles", join_subtitles(project, clips)?),
         Edit::AddTrack { track } => {
             let index = if *track == TrackKind::Video { edit::top(project) } else { project.tracks.len() };
@@ -2093,6 +2102,24 @@ fn word_subtitles(project: &Project, lines: &[(ClipId, String)]) -> Result<Vec<O
     Ok(ops)
 }
 
+fn colour_words(project: &Project, on: bool, words: &[(ClipId, Vec<SaidWord>)]) -> Result<Vec<Op>, SessionError> {
+    let (track, look) = project.subtitles().ok_or(SessionError::Nothing("there are no subtitles"))?;
+    let mut ops = Vec::new();
+    if look.colour_words != on {
+        ops.push(Op::SetSubtitles { track: track.id, subtitles: Some(Subtitles { colour_words: on, ..look.clone() }) });
+    }
+    for (id, words) in words {
+        let (track, c, _) = subtitle(project, *id)?;
+        if let Some(spoken) = c.spoken.clone().filter(|s| s.words.is_empty() && !words.is_empty()) {
+            ops.push(Op::SetClip { track: track.id, clip: Clip { spoken: Some(Spoken { words: words.clone(), ..spoken }), ..c.clone() } });
+        }
+    }
+    if ops.is_empty() {
+        return Err(SessionError::Nothing(if on { "the words are already coloured as they are said" } else { "the words aren't coloured" }));
+    }
+    Ok(ops)
+}
+
 fn join_subtitles(project: &Project, clips: &[ClipId]) -> Result<Vec<Op>, SessionError> {
     for &id in clips {
         subtitle(project, id)?;
@@ -2112,6 +2139,7 @@ fn join_subtitles(project: &Project, clips: &[ClipId]) -> Result<Vec<Op>, Sessio
         // Words of the user's own among them count as corrections.
         fixed: spoken.iter().any(|s| s.fixed) || spoken.len() < lines.len(),
         timed: spoken.iter().any(|s| s.timed),
+        words: spoken.iter().flat_map(|s| s.words.clone()).collect(),
     });
     let title = first.title.clone().map(|t| Title { text: subtitles::rows(&texts.join(" "), subtitles::row(project)), ..t }.clamped());
     let mut ops: Vec<Op> = lines[1..].iter().map(|(_, c)| Op::RemoveClip { id: c.id }).collect();

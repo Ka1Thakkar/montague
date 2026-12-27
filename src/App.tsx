@@ -1520,6 +1520,7 @@ function App({ panel }: { panel?: Panel }) {
               onEdit={edit}
               onSeek={seekTo}
               onTime={(clip) => invoke("card_time", { clip }).catch(fail)}
+              onColourWords={(on) => invoke("subtitles_colour_words", { on }).catch(fail)}
               asked={asked}
               onProject={() => (main ? setDialog("project") : inMain("project_settings"))}
             />

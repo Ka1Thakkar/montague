@@ -114,6 +114,7 @@ pub fn run() {
             workspace::project_edit,
             subtitles::subtitles_status,
             subtitles::subtitles_update,
+            subtitles::subtitles_colour_words,
             subtitles::subtitle_split,
             beats::card_time,
             workspace::project_undo,

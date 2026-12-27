@@ -6,7 +6,7 @@ use montague_lib::index::transcript::{Segment, Transcript, Word};
 use montague_lib::project::changeset::Intent;
 use montague_lib::project::edit::Edge;
 use montague_lib::project::session::{Edit, PlacementChange, Probe, Session};
-use montague_lib::project::subtitles::{NewLine, Transcripts, split_time, srt, update};
+use montague_lib::project::subtitles::{NewLine, Transcripts, missing_words, split_time, srt, update};
 use montague_lib::project::{Clip, ClipId, MediaId, Project, Time, TitleChange, TrackKind};
 
 const SAID: &str = "I read a lot, and I forget almost all of it. So I started writing one line for every chapter. | Just one. No highlights, no system. | A year later I had four hundred lines, and I remembered the books. | That is what leaf log does. | You finish a chapter, it asks you one question. And your answer is the note.";
@@ -294,6 +294,108 @@ fn splitting_and_joining_keep_the_speech_with_the_words() {
     f.edit(Edit::Split { at: middle, clips: vec![joined.id] });
     let halves = f.texts()[3..5].join(" ");
     assert_eq!(halves, "A year later I had four hundred lines, and I remembered the books.");
+}
+
+impl Film {
+    /// The words of line `i` and when each is said, timeline seconds.
+    fn said(&self, i: usize) -> Vec<(f64, String)> {
+        let line = &self.lines()[i];
+        let text = &line.title.as_ref().unwrap().text;
+        self.project().words_said(line).into_iter().map(|(at, part)| ((at.as_secs_f64() * 1000.0).round() / 1000.0, text[part].to_string())).collect()
+    }
+}
+
+fn words(said: &[(f64, &str)]) -> Vec<(f64, String)> {
+    said.iter().map(|&(t, w)| (t, w.to_string())).collect()
+}
+
+#[test]
+fn a_line_knows_when_its_words_are_said_whatever_is_cut_or_put_right() {
+    let mut f = film();
+    f.update(false);
+    // From the start of the transcript: a word every 0.3 s from 0.5 s on.
+    let first = f.said(0);
+    assert_eq!(first[..4], words(&[(0.5, "I"), (0.8, "read"), (1.1, "a"), (1.4, "lot,")]));
+    assert_eq!(first.len(), 11);
+
+    // Sound cut out before a line moves it and its words alike.
+    let before = f.said(4);
+    f.cut(f.when("Just").0 - 0.2, f.when("system.").1 + 0.2);
+    f.update(false);
+    let after = f.said(3);
+    assert_eq!(after.iter().map(|w| &w.1).collect::<Vec<_>>(), before.iter().map(|w| &w.1).collect::<Vec<_>>());
+    let moved = before[0].0 - after[0].0;
+    assert!(moved > 2.0 && before.iter().zip(&after).all(|(b, a)| (b.0 - a.0 - moved).abs() < 0.002), "{before:?} {after:?}");
+
+    // Words put right are said when those they replace were.
+    assert_eq!(f.said(3).iter().map(|w| w.1.as_str()).collect::<Vec<_>>(), ["That", "is", "what", "leaf", "log", "does."]);
+    let was = f.said(3);
+    f.say(3, "That is what\nLeaflogue really does.");
+    let now = f.said(3);
+    assert_eq!(now.iter().map(|w| w.1.as_str()).collect::<Vec<_>>(), ["That", "is", "what", "Leaflogue", "really", "does."]);
+    assert_eq!((now[3].0, now[5].0), (was[3].0, was[5].0));
+    f.say(3, "");
+    assert!(f.said(3).is_empty());
+}
+
+#[test]
+fn words_keep_their_times_through_speeds_splits_and_joins() {
+    let mut f = film();
+    f.update(false);
+    let whole = f.said(3);
+    let line = f.lines()[3].clone();
+    let at = split_time(f.project(), &f.transcripts, &line, 8);
+    f.edit(Edit::SplitSubtitle { clip: line.id, words: 8, at });
+    assert_eq!((f.said(3), f.said(4)), (whole[..8].to_vec(), whole[8..].to_vec()));
+    let pair = f.lines()[3..5].iter().map(|c| c.id).collect();
+    f.edit(Edit::JoinSubtitles { clips: pair });
+    assert_eq!(f.said(3), whole);
+
+    // At twice the speed everything comes in half the time.
+    let mut fast = film();
+    let clips = vec![fast.footage()[0].id];
+    fast.edit(Edit::SetSpeed { clips, speed: Some(2.0), reverse: None, ripple: true });
+    fast.update(false);
+    let all = |f: &Film| (0..f.lines().len()).flat_map(|i| f.said(i)).collect::<Vec<_>>();
+    let (slow, quick) = (all(&f), all(&fast));
+    assert_eq!(slow.len(), quick.len());
+    assert!(slow.iter().zip(&quick).all(|(a, b)| a.1 == b.1 && (a.0 / 2.0 - b.0).abs() < 0.002), "{quick:?}");
+}
+
+#[test]
+fn words_are_coloured_when_asked_and_from_the_start_in_a_tall_picture() {
+    let mut f = film();
+    f.update(false);
+    let coloured = |f: &Film| f.project().subtitles().unwrap().1.colour_words;
+    assert!(!coloured(&f), "not in a wide one");
+    assert!(missing_words(f.project(), &f.transcripts).is_empty(), "each line has its words");
+
+    // Lines from before their words were kept get them as it is switched on.
+    let mut old = serde_json::to_value(f.project()).unwrap();
+    let clips = old["tracks"][0]["clips"].as_array_mut().unwrap();
+    for c in clips {
+        assert!(c["spoken"].as_object_mut().unwrap().remove("words").is_some());
+    }
+    let before = f.lines();
+    f.session = Session::recovered(serde_json::from_value(old).unwrap(), None);
+    assert!(f.said(0).is_empty());
+    let found = missing_words(f.project(), &f.transcripts);
+    assert_eq!(found.len(), 7);
+    f.edit(Edit::ColourWords { on: true, words: found });
+    assert!(coloured(&f));
+    assert_eq!(f.lines(), before);
+    assert_eq!(f.update(false), (0, 0));
+    assert!(f.session.edit(&Edit::ColourWords { on: true, words: vec![] }).is_err(), "it is on already");
+    f.session.undo().unwrap();
+    assert!(!coloured(&f) && f.said(0).is_empty(), "one step");
+
+    let mut tall = film();
+    let rate = tall.project().settings.rate;
+    tall.edit(Edit::SetFormat { width: 1080, height: 1920, rate });
+    tall.update(false);
+    assert!(coloured(&tall));
+    tall.edit(Edit::ColourWords { on: false, words: vec![] });
+    assert!(!coloured(&tall));
 }
 
 #[test]

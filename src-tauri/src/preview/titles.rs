@@ -2,6 +2,7 @@
 //! with Vello, into a frame with see-through parts that goes on screen like
 //! any other layer. A title is drawn once and kept until it changes.
 
+use std::ops::Range;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use parley::{
@@ -36,6 +37,15 @@ pub struct Drawn {
     pub inner: (f64, f64),
 }
 
+/// Part of a title's text in a colour of its own, such as the word being
+/// said.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lit {
+    /// Where it is in the text, in bytes.
+    pub part: Range<usize>,
+    pub color: Color,
+}
+
 /// How many pixels to draw a title with for each of the timeline's, when it
 /// is placed at `scale`, so enlarging it doesn't blur it. In steps, so that
 /// resizing it doesn't redraw it all the time.
@@ -51,7 +61,8 @@ pub fn density(scale: f64) -> f64 {
 
 pub(super) struct Fonts {
     pub fonts: FontContext,
-    layouts: LayoutContext<()>,
+    /// For titles, whose letters are lit or not.
+    layouts: LayoutContext<bool>,
     /// For cards, whose letters each belong to a part.
     pub cards: LayoutContext<usize>,
 }
@@ -75,7 +86,7 @@ pub fn families() -> Vec<String> {
 
 /// Where everything goes, in the timeline's pixels.
 struct Plan {
-    layout: Layout<()>,
+    layout: Layout<bool>,
     /// The size of the letters.
     size: f64,
     /// The whole drawing.
@@ -88,7 +99,7 @@ struct Plan {
     behind: Option<Rect>,
 }
 
-fn plan(title: &Title, frame: (u32, u32)) -> Plan {
+fn plan(title: &Title, frame: (u32, u32), lit: Option<&Lit>) -> Plan {
     let (frame_w, frame_h) = (f64::from(frame.0), f64::from(frame.1));
     let size = title.size * frame_w.min(frame_h);
     let boxed = title.background.a > 0 && !title.fill;
@@ -117,6 +128,9 @@ fn plan(title: &Title, frame: (u32, u32)) -> Plan {
         if !second.is_empty() {
             builder.push(StyleProperty::FontSize(size as f32 * DETAIL), second.clone());
             builder.push(StyleProperty::FontWeight(FontWeight::new(f32::from(title.weight.min(400)))), second);
+        }
+        if let Some(lit) = lit {
+            builder.push(StyleProperty::Brush(true), lit.part.clone());
         }
         builder.build(&text)
     });
@@ -170,14 +184,19 @@ fn shadow_drop(size: f64) -> f64 {
 
 /// How big `title`'s box is in a frame of this size, as parts of it.
 pub fn inner_size(title: &Title, frame: (u32, u32)) -> (f64, f64) {
-    let inner = plan(title, frame).inner;
+    let inner = plan(title, frame, None).inner;
     (inner.0 / f64::from(frame.0), inner.1 / f64::from(frame.1))
 }
 
 /// Draws `title` for a timeline of this size in pixels, with `density`
 /// pixels for each of the timeline's.
 pub fn draw(title: &Title, frame: (u32, u32), density: f64) -> Drawn {
-    let plan = plan(title, frame);
+    draw_lit(title, frame, density, None)
+}
+
+/// The same, with part of its text `lit`.
+pub fn draw_lit(title: &Title, frame: (u32, u32), density: f64, lit: Option<&Lit>) -> Drawn {
+    let plan = plan(title, frame, lit);
     let (w, h) = plan.whole;
     let density = density.min(LARGEST / w.max(h));
     let pixels = |v: f64| (v * density).round().clamp(1.0, LARGEST) as u16;
@@ -204,7 +223,7 @@ pub fn draw(title: &Title, frame: (u32, u32), density: f64) -> Drawn {
     if outlined {
         words.stroke(title.outline, outline);
     }
-    words.fill(title.color);
+    words.fill(title.color, lit.map_or(title.color, |l| l.color));
     ctx.flush();
     let mut pixmap = Pixmap::new(width, height);
     ctx.render(&mut pixmap, &mut resources);
@@ -238,15 +257,13 @@ struct Words<'a> {
 }
 
 impl Words<'_> {
-    fn fill(&mut self, color: Color) {
-        self.ctx.set_paint(paint(color));
-        self.each_run(None);
+    fn fill(&mut self, color: Color, lit: Color) {
+        self.each_run(None, color, lit);
     }
 
     /// Around the letters, `width` out from their edges.
     fn stroke(&mut self, color: Color, width: f64) {
-        self.ctx.set_paint(paint(color));
-        self.each_run(Some(width));
+        self.each_run(Some(width), color, color);
     }
 
     fn shadow(&mut self, strength: f64, outline: Option<f64>) {
@@ -263,17 +280,18 @@ impl Words<'_> {
         if let Some(width) = outline {
             self.stroke(Color::BLACK, width);
         }
-        self.fill(Color::BLACK);
+        self.fill(Color::BLACK, Color::BLACK);
         self.ctx.pop_layer();
     }
 
     /// Paints the letters, or with `around`, a line that far out from their
-    /// edges.
-    fn each_run(&mut self, around: Option<f64>) {
+    /// edges: in `color`, and those that are lit in `lit`.
+    fn each_run(&mut self, around: Option<f64>, color: Color, lit: Color) {
         let (left, top) = (self.plan.origin.0 as f32, self.plan.origin.1 as f32);
         for line in self.plan.layout.lines() {
             for item in line.items() {
                 let PositionedLayoutItem::GlyphRun(glyphs) = item else { continue };
+                self.ctx.set_paint(paint(if glyphs.style().brush { lit } else { color }));
                 paint_run(self.ctx, self.resources, &glyphs, (left, top), around);
             }
         }

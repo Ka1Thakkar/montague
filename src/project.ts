@@ -49,7 +49,8 @@ export type Clip = {
 };
 /// See subtitles.rs: parts of media in their own time, in flicks.
 export type Stretch = { media: number; from: number; to: number };
-export type Spoken = { parts: Stretch[]; fixed?: boolean; timed?: boolean };
+/// `words` are the media, when in it, and the word as it was heard.
+export type Spoken = { parts: Stretch[]; fixed?: boolean; timed?: boolean; words?: [number, number, string][] };
 /// See transition.rs. `length` is in flicks.
 export type Transition = { kind: "dissolve" | "dip" | "wipe" | "push"; length: number; direction: "left" | "right" | "up" | "down"; color: string };
 export type Align = "left" | "center" | "right";
@@ -139,7 +140,7 @@ export type Level = { gain: number; fadeIn: number; fadeOut: number };
 export type TrackKind = "video" | "audio";
 export type Track = { id: number; kind: TrackKind; name: string; muted: boolean; hidden: boolean; locked: boolean; clips: Clip[]; subtitles?: SubtitlesLook };
 /// How all the lines of a subtitles track look.
-export type SubtitlesLook = { title: Title; placement: Placement; skipped?: Stretch[] };
+export type SubtitlesLook = { title: Title; placement: Placement; colourWords?: boolean; skipped?: Stretch[] };
 /// A clip on the clipboard, and the track it came from.
 export type Copied = { track: number; kind: TrackKind; clip: Clip };
 /// A script, as the Markdown it was written in.

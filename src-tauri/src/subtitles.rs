@@ -79,6 +79,30 @@ pub async fn subtitles_update(app: AppHandle, workspace: State<'_, Workspace>, s
     Ok(status)
 }
 
+/// The edit that has the words of `project`'s subtitles coloured as they are
+/// said, or no longer.
+pub fn colour_words(project: &Project, transcripts: &Transcripts, on: bool) -> Result<Edit, String> {
+    let (track, _) = project.subtitles().ok_or("there are no subtitles")?;
+    if !on {
+        return Ok(Edit::ColourWords { on, words: Vec::new() });
+    }
+    let (found, _) = gather(project, transcripts);
+    let words = subtitles::missing_words(project, &found);
+    let timed = |c: &crate::project::Clip| c.spoken.as_ref().is_some_and(|s| !s.words.is_empty());
+    if words.is_empty() && !track.clips.is_empty() && !track.clips.iter().any(timed) {
+        return Err("there is no transcript to say when these words are said".into());
+    }
+    Ok(Edit::ColourWords { on, words })
+}
+
+#[tauri::command]
+pub fn subtitles_colour_words(app: AppHandle, workspace: State<'_, Workspace>, speech: State<'_, Speech>, on: bool) -> Result<(), String> {
+    let mut inner = workspace.lock();
+    let edit = colour_words(inner.session.project(), &speech.transcripts, on)?;
+    inner.session.edit(&edit).map_err(|e| e.to_string())?;
+    inner.publish(&app, true)
+}
+
 /// Splits a subtitle after its first `words` words, where they end in the
 /// sound if the transcript says.
 #[tauri::command]
