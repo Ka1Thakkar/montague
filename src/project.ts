@@ -1,6 +1,7 @@
 // The project as the backend sends it (see src-tauri/src/project). Times are
 // integer flicks; the UI converts to seconds only for display and input.
 
+import { invoke } from "@tauri-apps/api/core";
 import type { Ease, Keys, Prop } from "./keys";
 
 export const FLICKS_PER_SECOND = 705_600_000;
@@ -211,7 +212,9 @@ export type Intent =
   | { kind: "edit"; edit: Edit }
   | { kind: "place"; media: number; ranges: [number, number][] }
   | { kind: "setCues"; cues: CueEntry[] }
-  | { kind: "fill"; marker: number; media: number; from: number };
+  | { kind: "fill"; marker: number; media: number; from: number }
+  /// Stretches of media, seconds of its own time.
+  | { kind: "makeShort"; name: string; parts: { media: number; from: number; to: number }[] };
 export type Proposal = {
   id: number;
   label: string;
@@ -226,7 +229,15 @@ export type Changeset = {
   proposals: Proposal[];
   /// The short its proposals are for, null for the full video.
   on: number | null;
+  /// The short they would make, `length` seconds long.
+  makes?: { id: number; name: string; length: number; firstLine: string | null } | null;
 };
+
+/// Whether the short a changeset is for can still be made.
+export const canMake = (c: Changeset) => !!c.makes && c.proposals.every((p) => p.intent.kind !== "makeShort" || !p.conflict);
+
+/// Keeps a proposed short, with everything proposed for it that still fits.
+export const keepShort = (c: Changeset) => invoke("changeset_apply", { id: c.id, only: c.proposals.filter((p) => !p.conflict).map((p) => p.id) });
 
 /// An edit the UI asks the backend for (see `Edit` in session.rs). Times are
 /// timeline seconds; the backend snaps them to frames.

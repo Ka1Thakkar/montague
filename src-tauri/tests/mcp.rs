@@ -674,3 +674,88 @@ async fn an_agent_makes_the_cards_a_script_asks_for() {
     transcripts.stop();
     let _ = std::fs::remove_dir_all(&cache);
 }
+
+#[tokio::test]
+async fn an_agent_proposes_shorts() {
+    if !ffmpeg_available() {
+        return;
+    }
+    decode::init().unwrap();
+    let path = footage();
+    let cache = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("montague-mcp-shorts-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache);
+    std::fs::create_dir_all(&cache).unwrap();
+    let transcript = Transcript {
+        language: "en".into(),
+        model: "cached".into(),
+        segments: vec![
+            Segment { start: 0.2, end: 1.9, text: " Never start mid sentence.".into(), words: vec![word(0.2, 0.5, " Never"), word(0.6, 0.9, " start"), word(1.0, 1.3, " mid"), word(1.4, 1.9, " sentence.")] },
+            Segment { start: 3.6, end: 4.9, text: " This works alone.".into(), words: vec![word(3.6, 3.9, " This"), word(4.0, 4.4, " works"), word(4.5, 4.9, " alone.")] },
+        ],
+    };
+    let key = montague_lib::index::cache_key(&path).unwrap();
+    std::fs::write(cache.join(format!("{key}.cached.json")), serde_json::to_vec(&Some(&transcript)).unwrap()).unwrap();
+    let transcripts = Transcripts::start(cache.clone(), |_| {});
+    transcripts.set_model(Some(("cached".into(), "/nowhere/model.bin".into())));
+    transcripts.request(&path);
+    assert_eq!(transcripts.wait(&path, std::time::Duration::from_secs(10)), Some(Status::Ready));
+
+    let desk = Arc::new(TestDesk { transcripts: Some(transcripts.clone()), ..TestDesk::default() });
+    desk.session.lock().unwrap().import(&[decode::probe(&path).unwrap()]).unwrap();
+    let callers = Arc::new(Callers::default());
+    callers.allow("secret", "Claude Code");
+    let server = mcp::serve(desk.clone(), callers, 0).await.unwrap();
+    let addr = server.addr;
+    let ask = |tool: &'static str, args: Value| async move { call(addr, "secret", tool, args).await };
+    let media = ask("get_timeline", json!({})).await.unwrap()["media"][0]["id"].as_u64().unwrap();
+
+    // Moved to whole words, with a little room around them, and subtitled.
+    let good = ask("make_short", json!({"name": "Works alone", "reason": "It makes sense by itself", "parts": [{"media": media, "start": 3.7, "end": 4.7}]})).await.unwrap();
+    assert_eq!((&good["says"], &good["subtitles"], &good["brokenSentences"]), (&json!("This works alone."), &json!(true), &json!([])), "{good}");
+    let length = good["length"].as_f64().unwrap();
+    assert!((1.6..1.8).contains(&length), "{good}");
+    // One that starts and ends inside a sentence says so.
+    let bad = ask("make_short", json!({"name": "Broken", "reason": "", "subtitles": false, "parts": [{"media": media, "start": 0.7, "end": 1.5}]})).await.unwrap();
+    assert_eq!(bad["brokenSentences"], json!([{ "part": 0, "startsAfter": "Never" }, { "part": 0, "endsBefore": "sentence." }]), "{bad}");
+    assert_eq!(bad["subtitles"], false);
+    for parts in [json!([]), json!([{"media": media, "start": 3.0, "end": 2.0}]), json!([{"media": media, "start": 50.0, "end": 60.0}]), json!([{"media": 999, "start": 1.0, "end": 2.0}])] {
+        assert!(ask("make_short", json!({"name": "No", "reason": "", "parts": parts})).await.is_err());
+    }
+    assert_eq!(desk.session.lock().unwrap().changesets().len(), 2);
+
+    let shorts = ask("list_shorts", json!({})).await.unwrap()["shorts"].clone();
+    let names: Vec<(&str, bool)> = shorts.as_array().unwrap().iter().map(|s| (s["name"].as_str().unwrap(), s["proposed"].as_bool().unwrap())).collect();
+    assert_eq!(names, [("Works alone", true), ("Broken", true)]);
+    assert_eq!(ask("remove_short", json!({"short": bad["short"]})).await.unwrap()["takenBack"], bad["short"]);
+    assert_eq!(desk.session.lock().unwrap().changesets().len(), 1);
+
+    // The full video is still the usual one; `short` and clips reach the other.
+    assert_eq!(ask("get_timeline", json!({})).await.unwrap()["timeline"], "the full video");
+    let short = good["short"].clone();
+    let timeline = ask("get_timeline", json!({"short": short})).await.unwrap();
+    assert_eq!((&timeline["timeline"], &timeline["short"], &timeline["changeset"]["title"]), (&json!("Works alone"), &short, &json!("Works alone")));
+    let framed = ask("set_framing", json!({"clips": [good["clips"][0]["id"]], "framing": "fill", "x": 0.2})).await.unwrap();
+    assert_eq!((&framed["changeset"], &framed["timeline"]), (&good["changeset"], &json!("Works alone")));
+    let cut = ask("cut_media_ranges", json!({"media": media, "ranges": [{"start": 2.2, "end": 3.0}]})).await.unwrap();
+    assert_eq!(cut["timeline"], "the full video");
+    assert_ne!(cut["changeset"], good["changeset"]);
+    let lines = ask("get_subtitles", json!({"short": short})).await.unwrap()["lines"].clone();
+    ask("fix_subtitles", json!({"lines": [{"id": lines[0]["id"], "text": "This works by itself."}]})).await.unwrap();
+    assert!(ask("get_timeline", json!({"short": 12345})).await.unwrap_err().contains("list_shorts"));
+    let frames = call_raw(addr, "secret", "get_frames", json!({"times": [0.5], "short": short, "width": 256})).await;
+    assert_ne!(frames["isError"], json!(true), "{frames}");
+
+    // Kept, it is one of the project's; deleting it is for the user.
+    let id = good["changeset"].as_u64().unwrap();
+    desk.session.lock().unwrap().apply_changeset(id, None).unwrap();
+    let shorts = ask("list_shorts", json!({})).await.unwrap()["shorts"].clone();
+    assert_eq!((&shorts[0]["id"], &shorts[0]["proposed"], &shorts[0]["open"]), (&short, &json!(false), &json!(true)));
+    assert_eq!(ask("get_subtitles", json!({"short": short})).await.unwrap()["lines"][0]["text"], "This works by itself.");
+    let removing = ask("remove_short", json!({"short": short})).await.unwrap();
+    assert_eq!(removing["timeline"], "the full video");
+    assert_eq!(desk.session.lock().unwrap().project().shorts.len(), 1);
+
+    server.stop();
+    transcripts.stop();
+    let _ = std::fs::remove_dir_all(&cache);
+}

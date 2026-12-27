@@ -430,6 +430,8 @@ pub enum SessionError {
     Store(StoreError),
     /// The edit makes sense but has nothing to act on.
     Nothing(&'static str),
+    /// What it needs isn't there any more.
+    Missing(&'static str),
     UnknownChangeset(u64),
     /// It would change something on this track, which is locked.
     Locked(String),
@@ -442,7 +444,7 @@ impl std::fmt::Display for SessionError {
         match self {
             SessionError::Edit(e) => e.fmt(f),
             SessionError::Store(e) => e.fmt(f),
-            SessionError::Nothing(why) => f.write_str(why),
+            SessionError::Nothing(why) | SessionError::Missing(why) => f.write_str(why),
             SessionError::Locked(track) => write!(f, "{track} is locked"),
             SessionError::UnknownChangeset(id) => write!(f, "no changeset {id}"),
             SessionError::Conflict { label, error } => write!(f, "\"{label}\" no longer fits the project: {error}"),
@@ -1029,10 +1031,17 @@ impl Session {
     /// Starts a changeset for `author` to propose into, for the timeline open
     /// now.
     pub fn open_changeset(&mut self, title: &str, author: &str) -> u64 {
+        self.open_changeset_on(self.project.on, title, author).expect("it is open")
+    }
+
+    /// Starts a changeset for the timeline `on`, whichever is open.
+    pub fn open_changeset_on(&mut self, on: Option<ShortId>, title: &str, author: &str) -> Result<u64, SessionError> {
+        let mut project = self.project.clone();
+        project.open(on)?;
         let id = self.next_id;
         self.next_id += 1;
-        self.changesets.push(Changeset::new(id, title, author, &self.project, self.state));
-        id
+        self.changesets.push(Changeset::new(id, title, author, &project, self.state));
+        Ok(id)
     }
 
     fn changeset(&self, id: u64) -> Result<&Changeset, SessionError> {
@@ -1067,7 +1076,7 @@ impl Session {
         draft.apply([Op::Open { short: on }])?;
         for p in proposals {
             let conflict = |error: SessionError| SessionError::Conflict { label: p.label.clone(), error: Box::new(error) };
-            match intent_ops(&draft.project, &p.intent, &p.made) {
+            match intent_ops(&draft.project, p.on, &p.intent, &p.made) {
                 Ok(ops) => draft.apply(ops).map_err(|e| conflict(e.into()))?,
                 Err(SessionError::Nothing(_)) => {}
                 Err(e) => return Err(conflict(e)),
@@ -1240,7 +1249,7 @@ fn new_short(project: &Project, name: Option<&str>, tracks: Vec<Track>) -> Vec<O
     vec![Op::AddShort { index: project.shorts.len(), short: Short { id, name, settings, tracks } }, Op::Open { short: Some(id) }]
 }
 
-fn make_short(project: &Project, ranges: &[(f64, f64)], name: Option<&str>) -> Result<Vec<Op>, SessionError> {
+pub(super) fn make_short(project: &Project, ranges: &[(f64, f64)], name: Option<&str>) -> Result<Vec<Op>, SessionError> {
     if project.on.is_some() {
         return Err(SessionError::Nothing("a short is made from the full video: open that first"));
     }

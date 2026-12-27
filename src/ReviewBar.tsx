@@ -1,7 +1,7 @@
 // Above the timeline while proposals wait: which ones it's showing, what
 // they'd do, and a switch between the timeline now and as they'd leave it.
 
-import { clock } from "./project";
+import { clock, type Changeset } from "./project";
 import { Icon } from "./Icon";
 import type { Focus, Review } from "./review";
 
@@ -68,6 +68,31 @@ export function ReviewBar({
         </button>
       </div>
       <button className="ghost icon" onClick={onHide} aria-label="Hide suggestions" title="Hide on the timeline; they stay in the agent panel">
+        <Icon name="close" />
+      </button>
+    </div>
+  );
+}
+
+/// In its place while a short that was proposed is shown: there is no timeline
+/// as it is to compare with, only whether to keep it.
+export function NewShortBar({ changeset, onKeep, onReject, onHide }: { changeset: Changeset; onKeep: () => void; onReject: () => void; onHide: () => void }) {
+  const { name, length: seconds } = changeset.makes!;
+  return (
+    <div className="review-bar">
+      <span className="dot wait" aria-hidden />
+      <span className="review-what">
+        <b>{name}</b>
+        <span className="dim"> proposed short · {length(seconds)}</span>
+      </span>
+      <span className="spacer" />
+      <button onClick={onReject} title="Drop this short; the full video stays as it is">
+        Reject
+      </button>
+      <button className="primary" onClick={onKeep} title="Add it to the project's shorts, as one undo step">
+        Keep
+      </button>
+      <button className="ghost icon" onClick={onHide} aria-label="Back to the timeline" title="Back to the timeline; it stays in the tabs and the agent panel">
         <Icon name="close" />
       </button>
     </div>

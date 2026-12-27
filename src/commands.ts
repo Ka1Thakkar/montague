@@ -35,6 +35,7 @@ export const COMMANDS: [string, string, IconName, string?, string?][] = [
   ["add_video_track", "Add a video track", "tracks", undefined, "layer"],
   ["add_audio_track", "Add an audio track", "tracks", undefined, "sound music layer"],
   ["make_short", "Make a short from the marked part", "plus", undefined, "new timeline vertical clip marks"],
+  ["find_shorts", "Find shorts with the agent", "search", undefined, "best moments vertical clips suggest"],
   ["new_short", "New short", "plus", undefined, "timeline vertical empty"],
   ["delete_short", "Delete this short", "trash", undefined, "remove timeline"],
   ["export", "Export", "import", "⌘E", "render save video share"],
