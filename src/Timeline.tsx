@@ -3,6 +3,7 @@ import { Filmstrip, NARROW, Waveform } from "./ClipArt";
 import { Icon } from "./Icon";
 import { keyTimes, type Prop } from "./keys";
 import { onTime, position, usePlayback } from "./playback";
+import { Markers } from "./Markers";
 import type { Span } from "./review";
 import type { Carried } from "./carry";
 import { joins, passages, suits, type Join } from "./transitions";
@@ -25,12 +26,27 @@ const TITLE_SECS = 4;
 /// A press on a clip becomes a drag after moving this far, px.
 const DRAG_PX = 3;
 
+const ROLL = "Drag to trim; ⌥-drag to move the cut between two clips";
+
 type Part = "body" | "start" | "end";
 
 /// What a drag in progress would do, shown before it is sent.
 type Drag =
   | { kind: "move"; ids: Set<number>; by: number; track: number | null; snap: number | null }
-  | { kind: "trim"; id: number; edge: "start" | "end"; to: number; snap: number | null };
+  | { kind: "trim"; id: number; edge: "start" | "end"; to: number; snap: number | null }
+  /// `by` is how much later in their media they would start, seconds of the
+  /// timeline.
+  | { kind: "slip"; ids: Set<number>; by: number; snap: null }
+  /// The cut between two clips.
+  | { kind: "roll"; left: number; right: number; to: number; snap: number | null };
+
+/// Which end of a clip the drag moves, and to when.
+const trimOf = (drag: Drag | null, id: number) =>
+  drag?.kind === "trim" && drag.id === id
+    ? { edge: drag.edge, to: drag.to }
+    : drag?.kind === "roll" && (drag.left === id || drag.right === id)
+      ? { edge: drag.left === id ? ("end" as const) : ("start" as const), to: drag.to }
+      : null;
 
 /// Where a file dragged from the project's media would land: on `track`, or
 /// where there is room when null.
@@ -51,6 +67,9 @@ type Props = {
   onTransition: (clip: number, edge: "start" | "end") => void;
   /// Range marks, timeline seconds.
   marks: { in: number | null; out: number | null };
+  /// The marker whose name is being typed.
+  naming: number | null;
+  onNaming: (marker: number | null) => void;
   /// Changes when a different project is loaded, to zoom it to fit.
   fitKey: string;
   /// What cuts took out, each marked where it was, to bring back.
@@ -83,6 +102,17 @@ function role(track: Track, tracks: Track[]): keyof typeof ROW {
   if (track.subtitles) return "subtitles";
   if (track === last(tracks.filter((t) => t.kind === "video"))) return "main";
   return track.clips.length && track.clips.every(isDrawn) ? "titles" : "video";
+}
+
+const slippable = (project: Project, clip: Clip) => !isDrawn(clip) && speedOf(clip) !== 0 && !!project.media[String(clip.media)] && !project.media[String(clip.media)].still;
+
+/// How much more a clip has to show before and after what it plays, seconds
+/// of the timeline. Without end for what is the same throughout.
+function moreOf(project: Project, clip: Clip) {
+  if (!slippable(project, clip)) return { before: Infinity, after: Infinity };
+  const speed = speedOf(clip);
+  const [first, last] = [secs(clip.sourceIn), secs(project.media[String(clip.media)].duration - sourceOut(clip))].map((s) => Math.max(0, s / Math.abs(speed)));
+  return speed < 0 ? { before: last, after: first } : { before: first, after: last };
 }
 
 /// How far in the timeline is zoomed: all of it on the left, single frames
@@ -188,6 +218,7 @@ const ClipBlock = memo(function ClipBlock({
   to,
   trimmed,
   trimming,
+  slipped,
   fps,
   onGrab,
   onSeek,
@@ -212,6 +243,8 @@ const ClipBlock = memo(function ClipBlock({
   to: number;
   trimmed: number;
   trimming: boolean;
+  /// How far a drag has slipped it, seconds.
+  slipped: number | null;
   fps: number;
   onGrab: (e: React.PointerEvent, clip: Clip, track: number, part: Part) => void;
 } & Pick<Props, "onSeek" | "onSelect" | "onEdit">) {
@@ -231,7 +264,7 @@ const ClipBlock = memo(function ClipBlock({
       title={
         isTitle
           ? `${name}\n${length.toFixed(2)} s`
-          : `${name}\n${length.toFixed(2)} s from ${secs(clip.sourceIn).toFixed(2)} s${speedName(clip) ? `, ${speedName(clip)}` : ""}${kind === "video" && !sound ? "\nno sound" : ""}`
+          : `${name}\n${length.toFixed(2)} s from ${secs(clip.sourceIn).toFixed(2)} s${speedName(clip) ? `, ${speedName(clip)}` : ""}${kind === "video" && !sound ? "\nno sound" : ""}${media && !media.still && speedOf(clip) !== 0 ? "\n⌥-drag to slip: show another part of it" : ""}`
       }
       onPointerDown={grab("body")}
     >
@@ -240,6 +273,7 @@ const ClipBlock = memo(function ClipBlock({
       {!narrow && (
         <span className="tl-clip-name">
           {isTitle && !clip.spoken && <Icon name="text" />}
+          {slipped !== null && <b className="tl-clip-speed">{`${slipped < 0 ? "−" : "+"}${Math.abs(slipped).toFixed(2)} s`}</b>}
           {speedName(clip) && <b className="tl-clip-speed">{speedName(clip)}</b>}
           {name}
         </span>
@@ -249,8 +283,8 @@ const ClipBlock = memo(function ClipBlock({
       {audible && clip.level.fadeOut > 0 && <span className="tl-fade out" style={{ width: Math.min(length, secs(clip.level.fadeOut)) * pps }} />}
       {length * pps >= 16 && (
         <>
-          <div className="tl-trim start" onPointerDown={grab("start")} />
-          <div className="tl-trim end" onPointerDown={grab("end")} />
+          <div className="tl-trim start" title={ROLL} onPointerDown={grab("start")} />
+          <div className="tl-trim end" title={ROLL} onPointerDown={grab("end")} />
         </>
       )}
       {clip.keys && !narrow && <KeyMarks {...{ clip, pps, fps, trimmed, width, onSeek, onSelect, onEdit }} />}
@@ -315,7 +349,7 @@ const TrackHead = memo(function TrackHead({ track, onEdit }: { track: Track; onE
   );
 });
 
-export function Timeline({ project, duration, fps, selection, onSelect, onSeek, onEdit, onTransition, marks, fitKey, cuts, changes, picture, dropAt, dropping, tabs, tools, solo, onDetach, notice }: Props) {
+export function Timeline({ project, duration, fps, selection, onSelect, onSeek, onEdit, onTransition, marks, naming, onNaming, fitKey, cuts, changes, picture, dropAt, dropping, tabs, tools, solo, onDetach, notice }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const [pps, setPps] = useState(50);
@@ -508,7 +542,8 @@ export function Timeline({ project, duration, fps, selection, onSelect, onSeek, 
   );
 
   // Pressing a clip selects it; dragging its body moves it (with the rest of
-  // the selection), dragging an edge trims it. Nothing is sent until the
+  // the selection), dragging an edge trims it. With Alt, the body slips what
+  // it shows, and an edge where two clips meet moves the cut between them. Nothing is sent until the
   // pointer is released, so a drag is one undo step; Escape cancels it.
   const grab = useCallback(
     (e: React.PointerEvent, clip: Clip, trackId: number, part: Part) => {
@@ -548,15 +583,20 @@ export function Timeline({ project, duration, fps, selection, onSelect, onSeek, 
       const end = secs(clip.start + clip.duration);
       const track = project.tracks.find((t) => t.id === trackId)!;
       const index = track.clips.findIndex((c) => c.id === clip.id);
-      const media = project.media[String(clip.media)];
       const prevEnd = index > 0 ? secs(track.clips[index - 1].start + track.clips[index - 1].duration) : 0;
       const nextStart = index + 1 < track.clips.length ? secs(track.clips[index + 1].start) : Infinity;
-      const speed = speedOf(clip);
-      const still = media?.still || isDrawn(clip) || speed === 0;
-      // How much more there is to show before and after what it plays.
-      const [before, after] = [secs(clip.sourceIn), media ? secs(media.duration - sourceOut(clip)) : 0].map((s) => s / Math.abs(speed));
-      const mediaEnd = still ? Infinity : end + (speed < 0 ? before : after);
-      const mediaStart = still ? 0 : start - (speed < 0 ? after : before);
+      const more = moreOf(project, clip);
+      const mediaEnd = end + more.after;
+      const mediaStart = start - more.before;
+
+      // The two clips either side of the cut, when it's that being dragged.
+      const beside = part === "body" || !e.altKey ? undefined : track.clips[part === "start" ? index - 1 : index + 1];
+      const pair = !beside ? null : part === "start" ? ([beside, clip] as const) : ([clip, beside] as const);
+      const rolls = pair && pair[0].start + pair[0].duration === pair[1].start ? pair : null;
+      // The footage slipped: all of it by the same, as far as each has more.
+      const slips = part === "body" && e.altKey ? project.tracks.flatMap((t) => (t.locked ? [] : t.clips.filter((c) => ids.has(c.id) && slippable(project, c)))) : [];
+      const [least, most] = slips.map((c) => moreOf(project, c)).reduce(([l, m], { before, after }) => [Math.max(l, -before), Math.min(m, after)], [-Infinity, Infinity]);
+      const slipIds = new Set(slips.map((c) => c.id));
 
       const [x0, y0] = [e.clientX, e.clientY];
       const pointer = e.pointerId;
@@ -570,7 +610,17 @@ export function Timeline({ project, duration, fps, selection, onSelect, onSeek, 
         if (!started && Math.hypot(m.clientX - x0, m.clientY - y0) < DRAG_PX) return;
         started = true;
         const dx = (m.clientX - x0) / pps;
-        if (part === "body") {
+        if (slips.length) {
+          // Dragged right, what comes earlier shows.
+          latest = { kind: "slip", ids: slipIds, by: Math.min(most, Math.max(least, -frame(dx))), snap: null };
+        } else if (rolls) {
+          const [a, b] = rolls;
+          const cut = secs(b.start);
+          const snap = snapTo(cut + dx);
+          const lowest = Math.max(secs(a.start) + 1 / fps, cut - moreOf(project, b).before);
+          const highest = Math.min(secs(b.start + b.duration) - 1 / fps, cut + moreOf(project, a).after);
+          latest = { kind: "roll", left: a.id, right: b.id, to: Math.max(lowest, Math.min(highest, snap ?? frame(cut + dx))), snap };
+        } else if (part === "body") {
           // Snap whichever edge of the grabbed clip is nearer a snap point.
           let by = dx;
           const s1 = snapTo(start + dx);
@@ -621,6 +671,10 @@ export function Timeline({ project, duration, fps, selection, onSelect, onSeek, 
         if (latest.kind === "move") {
           if (latest.by !== 0 || latest.track !== null)
             onEdit({ kind: "move", clips: [...latest.ids], by: latest.by, track: latest.track });
+        } else if (latest.kind === "slip") {
+          if (latest.by !== 0) onEdit({ kind: "slip", clips: [...latest.ids], by: latest.by });
+        } else if (latest.kind === "roll") {
+          if (latest.to !== secs(rolls![1].start)) onEdit({ kind: "roll", clip: latest.left, to: latest.to });
         } else if (latest.to !== (latest.edge === "start" ? start : end)) {
           onEdit({ kind: "trim", clip: latest.id, edge: latest.edge, to: latest.to });
         }
@@ -651,15 +705,6 @@ export function Timeline({ project, duration, fps, selection, onSelect, onSeek, 
     return () => clearTimeout(timer);
   }, [project, settled]);
   const width = duration * pps + 40 <= room ? room : duration * pps + 200;
-
-  /// Each marker wherever it shows, in timeline seconds.
-  const markers = useMemo(
-    () =>
-      project.markers.flatMap((marker) =>
-        markerTimes(project, marker).map((t, i) => ({ key: `${marker.id}-${i}`, t: secs(t), marker })),
-      ),
-    [project],
-  );
 
   const ticks = useMemo(() => {
     const step = STEPS.find((s) => s * pps >= LABEL_GAP) ?? STEPS[STEPS.length - 1];
@@ -693,7 +738,8 @@ export function Timeline({ project, duration, fps, selection, onSelect, onSeek, 
     const [first, last] = [near / pps, far / pps];
     const inView = (start: number, end: number) => end >= first && start <= last;
     // The clip being dragged stays, wherever it goes.
-    const held = moving?.ids ?? new Set(drag?.kind === "trim" ? [drag.id] : []);
+    const held = moving?.ids ?? new Set(drag?.kind === "trim" ? [drag.id] : drag?.kind === "roll" ? [drag.left, drag.right] : []);
+    const slipping = drag?.kind === "slip" ? drag : null;
     return project.tracks.map((track) => {
       const away = moving?.track != null;
       const shown = track.clips
@@ -717,7 +763,10 @@ export function Timeline({ project, duration, fps, selection, onSelect, onSeek, 
                   <span>{marker.cue ? `${marker.cue.number} · ` : ""}{marker.label}</span>
                 </div>
               ))}
-            {shown.map(({ clip, from }) => {
+            {shown.map(({ clip: own, from }) => {
+              const slipped = slipping?.ids.has(own.id) ? slipping.by : null;
+              const clip = slipped === null ? own : { ...own, sourceIn: own.sourceIn + slipped * speedOf(own) * FLICKS_PER_SECOND };
+              const trim = trimOf(drag, own.id);
               const media = project.media[String(clip.media)];
               let start = secs(clip.start);
               let length = secs(clip.duration);
@@ -726,15 +775,15 @@ export function Timeline({ project, duration, fps, selection, onSelect, onSeek, 
               if (moving?.ids.has(clip.id)) {
                 start += moving.by;
                 dragging = true;
-              } else if (drag?.kind === "trim" && drag.id === clip.id) {
+              } else if (trim) {
                 const end = start + length;
-                if (drag.edge === "start") {
-                  trimmed = drag.to - start;
-                  start = drag.to;
+                if (trim.edge === "start") {
+                  trimmed = trim.to - start;
+                  start = trim.to;
                 }
-                length = (drag.edge === "start" ? end : drag.to) - start;
+                length = (trim.edge === "start" ? end : trim.to) - start;
                 dragging = true;
-              }
+              } else if (slipped !== null) dragging = true;
               const inside = (x: number) => Math.min(Math.max(0, x - start * pps), Math.max(2, length * pps - 1));
               return (
                 <ClipBlock
@@ -753,6 +802,7 @@ export function Timeline({ project, duration, fps, selection, onSelect, onSeek, 
                   to={inside(far)}
                   trimmed={trimmed}
                   trimming={dragging && !moving}
+                  slipped={slipped}
                   fps={fps}
                   onGrab={grab}
                   onSeek={onSeek}
@@ -849,21 +899,7 @@ export function Timeline({ project, duration, fps, selection, onSelect, onSeek, 
                   {major && <span>{rulerLabel(t, ticks.step)}</span>}
                 </div>
               ))}
-              {markers.map(({ key, t, marker }) => (
-                <button
-                  key={key}
-                  className={`tl-marker${marker.cue ? " cue" : ""}`}
-                  style={{ left: t * pps }}
-                  title={marker.cue ? `Cue ${marker.cue.number}: ${marker.label}` : marker.label}
-                  aria-label={marker.cue ? `Cue ${marker.cue.number}: ${marker.label}` : marker.label}
-                  onPointerDown={(e) => {
-                    e.stopPropagation();
-                    onSeek(t);
-                  }}
-                >
-                  {marker.cue?.number}
-                </button>
-              ))}
+              <Markers {...{ project, pps, fps, duration, picture, naming, onNaming, onSeek, onEdit }} />
               <div className="tl-playhead-handle" ref={handleRef} />
             </div>
           </div>

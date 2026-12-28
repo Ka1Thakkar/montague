@@ -83,6 +83,25 @@ async fn an_agent_reads_finds_silences_and_proposes_cuts() {
     assert!((silences[0]["start"].as_f64().unwrap() - 2.0).abs() < 0.05, "{found}");
     assert!(call(addr, "secret-a", "find_silences", json!({"media": 12345})).await.is_err());
 
+    // Markers, slips and moved cuts are proposals too, here someone else's.
+    call(addr, "secret-b", "add_marker", json!({"media": media, "at": 3.0, "name": "Quiet"})).await.unwrap();
+    let seen = call(addr, "secret-b", "get_timeline", json!({})).await.unwrap();
+    assert_eq!((&seen["markers"][0]["label"], &seen["changeset"]["proposals"][0]["label"]), (&json!("Quiet"), &json!("Mark “Quiet”")));
+    assert!(call(addr, "secret-b", "add_marker", json!({"media": media, "at": 300.0, "name": "Late"})).await.is_err());
+    call(addr, "secret-b", "remove_marker", json!({"marker": seen["markers"][0]["id"]})).await.unwrap();
+    call(addr, "secret-b", "split_clips", json!({"at": 2.0})).await.unwrap();
+    let split = call(addr, "secret-b", "get_timeline", json!({})).await.unwrap();
+    let first = split["tracks"].as_array().unwrap().iter().find_map(|t| t["clips"].get(0)).unwrap()["id"].clone();
+    call(addr, "secret-b", "slip_clips", json!({"clips": [first], "by": 1.0})).await.unwrap();
+    call(addr, "secret-b", "roll_cut", json!({"clip": first, "to": 2.5})).await.unwrap();
+    {
+        let mut session = desk.session.lock().unwrap();
+        let theirs = session.changesets()[0].id;
+        session.reject_changeset(theirs).unwrap();
+        assert_eq!(session.project(), &before);
+    }
+    desk.changes.store(0, Ordering::SeqCst);
+
     // Proposing changes nothing until the user applies it.
     let ranges: Vec<Value> = silences.iter().map(|s| json!({"start": s["start"], "end": s["end"]})).collect();
     let proposed = call(addr, "secret-a", "cut_media_ranges", json!({"media": media, "ranges": ranges, "label": "Cut 2 silences"})).await.unwrap();

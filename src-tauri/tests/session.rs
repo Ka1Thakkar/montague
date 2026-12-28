@@ -1569,3 +1569,150 @@ fn colours_change_and_come_back() {
     s.undo().unwrap();
     assert_eq!(grade(&s).contrast, 0.2);
 }
+
+#[test]
+fn a_clip_slips_over_its_media_and_stays_where_it_is() {
+    let mut s = Session::default();
+    s.import(&[video("a", 10.0)]).unwrap();
+    s.edit(&Edit::Split { at: 4.0, clips: vec![] }).unwrap();
+    s.edit(&Edit::Split { at: 6.0, clips: vec![] }).unwrap();
+    let ids = clip_ids(s.project(), TrackKind::Video);
+    let get = |s: &Session, id| s.project().clip(id).unwrap().1.clone();
+    let others = |s: &Session| (get(s, ids[0]), get(s, ids[2]));
+    let before = others(&s);
+
+    s.edit(&Edit::Slip { clips: vec![ids[1]], by: 1.6 }).unwrap();
+    let c = get(&s, ids[1]);
+    assert_eq!((c.start, c.duration, c.source_in), (secs(4.0), secs(2.0), secs(5.6)));
+    // No further than the file goes, either way.
+    s.edit(&Edit::Slip { clips: vec![ids[1]], by: 50.0 }).unwrap();
+    assert_eq!(get(&s, ids[1]).source_out(), secs(10.0));
+    assert!(s.edit(&Edit::Slip { clips: vec![ids[1]], by: 1.0 }).is_err());
+    s.edit(&Edit::Slip { clips: vec![ids[1]], by: -50.0 }).unwrap();
+    assert_eq!(get(&s, ids[1]).source_in, Time::ZERO);
+    assert_eq!(others(&s), before);
+
+    // Together they go as far as the first to run out: the last has nothing
+    // after it.
+    assert!(s.edit(&Edit::Slip { clips: vec![ids[1], ids[2]], by: 1.0 }).is_err());
+    s.edit(&Edit::Slip { clips: vec![ids[2], ids[0]], by: -1.0 }).unwrap_err();
+
+    // Backwards and at twice the speed, a later moment is an earlier one of
+    // the file.
+    s.edit(&Edit::Slip { clips: vec![ids[1]], by: 4.0 }).unwrap();
+    s.edit(&Edit::SetSpeed { clips: vec![ids[1]], speed: Some(2.0), reverse: Some(true), ripple: true }).unwrap();
+    let was = get(&s, ids[1]);
+    s.edit(&Edit::Slip { clips: vec![ids[1]], by: 0.4 }).unwrap();
+    let c = get(&s, ids[1]);
+    assert_eq!((c.start, c.duration, c.source_in), (was.start, was.duration, was.source_in - secs(0.8)));
+    s.project().validate().unwrap();
+
+    s.edit(&Edit::AddTitle { at: 0.0, length: None, style: TitleStyle::Card, title: Box::default(), change: PlacementChange::default() }).unwrap();
+    let title = s.project().tracks.iter().flat_map(|t| &t.clips).find(|c| c.title.is_some()).unwrap().id;
+    assert!(s.edit(&Edit::Slip { clips: vec![title], by: 1.0 }).is_err());
+    assert!(s.edit(&Edit::Slip { clips: vec![], by: 1.0 }).is_err());
+    assert!(s.edit(&Edit::Slip { clips: vec![ids[1]], by: f64::NAN }).is_err());
+}
+
+#[test]
+fn a_cut_rolls_between_two_clips() {
+    let mut s = Session::default();
+    s.import(&[video("a", 4.0), video("b", 4.0), video("c", 4.0)]).unwrap();
+    let [a, b, c] = clip_ids(s.project(), TrackKind::Video)[..] else { panic!("three clips") };
+    let get = |s: &Session, id| s.project().clip(id).unwrap().1.clone();
+    // All of both shows, so there is nothing to uncover.
+    assert!(s.edit(&Edit::Roll { clip: a, to: 5.0 }).is_err());
+    assert!(s.edit(&Edit::Roll { clip: a, to: 3.0 }).is_err());
+
+    s.edit(&Edit::Slip { clips: vec![b], by: 1.0 }).unwrap_err();
+    s.edit(&Edit::Trim { clip: b, edge: Edge::Start, to: 5.0 }).unwrap();
+    s.edit(&Edit::Move { clips: vec![b, c], by: -1.0, track: None }).unwrap();
+    let last = get(&s, c);
+    // b has a second before what shows, and a has no more.
+    s.edit(&Edit::Roll { clip: a, to: 0.5 }).unwrap();
+    let (x, y) = (get(&s, a), get(&s, b));
+    assert_eq!((x.end(), y.start, y.source_in, y.end()), (secs(3.0), secs(3.0), Time::ZERO, secs(7.0)));
+    s.edit(&Edit::Roll { clip: a, to: 9.0 }).unwrap();
+    let (x, y) = (get(&s, a), get(&s, b));
+    assert_eq!((x.end(), y.start, y.source_in, y.end()), (secs(4.0), secs(4.0), secs(1.0), secs(7.0)));
+    assert_eq!(get(&s, c), last, "what follows stays");
+    assert_eq!(s.undo().as_deref(), Some("Move Cut"));
+
+    assert!(s.edit(&Edit::Roll { clip: c, to: 8.0 }).is_err(), "nothing follows the last");
+    // A cut can't take all of a clip.
+    s.edit(&Edit::Split { at: 5.0, clips: vec![] }).unwrap();
+    s.edit(&Edit::Roll { clip: b, to: 0.0 }).unwrap();
+    assert_eq!(get(&s, b).duration, s.project().settings.rate.frame());
+    s.project().validate().unwrap();
+}
+
+#[test]
+fn nudges_go_by_frames_and_are_undone_together() {
+    let mut s = Session::default();
+    s.import(&[video("a", 4.0)]).unwrap();
+    let [a] = clip_ids(s.project(), TrackKind::Video)[..] else { panic!("a clip") };
+    let get = |s: &Session| s.project().clip(a).unwrap().1.clone();
+    let nudge = |frames, slip| Edit::Nudge { clips: vec![a], frames, slip };
+    for _ in 0..3 {
+        s.edit(&nudge(1, false)).unwrap();
+    }
+    s.edit(&nudge(10, false)).unwrap();
+    assert_eq!(get(&s).start, secs(13.0 / 25.0));
+    assert_eq!(s.undo().as_deref(), Some("Nudge"));
+    assert_eq!(get(&s).start, Time::ZERO);
+    assert_eq!(s.redo().as_deref(), Some("Nudge"));
+    assert_eq!(get(&s).start, secs(13.0 / 25.0));
+    s.undo();
+    assert!(s.edit(&nudge(-1, false)).is_err(), "not before the start");
+
+    s.edit(&Edit::Trim { clip: a, edge: Edge::End, to: 2.0 }).unwrap();
+    s.edit(&nudge(1, true)).unwrap();
+    s.edit(&nudge(1, true)).unwrap();
+    s.edit(&nudge(1, false)).unwrap();
+    assert_eq!((get(&s).start, get(&s).source_in), (secs(0.04), secs(0.08)));
+    // Slipping it is another step than moving it.
+    assert_eq!((s.undo().as_deref(), s.undo().as_deref()), (Some("Nudge"), Some("Slip")));
+    assert_eq!((get(&s).start, get(&s).source_in), (Time::ZERO, Time::ZERO));
+}
+
+#[test]
+fn markers_stay_with_the_footage() {
+    let mut s = Session::default();
+    s.import(&[video("a", 10.0), video("b", 4.0)]).unwrap();
+    let add = |s: &mut Session, at, label: Option<&str>| s.edit(&Edit::AddMarker { at, media: None, label: label.map(Into::into) });
+    let shown = |s: &Session| s.project().markers.iter().map(|m| (m.label.clone(), s.project().marker_times(m).iter().map(|t| t.as_secs_f64()).collect::<Vec<_>>())).collect::<Vec<_>>();
+    add(&mut s, 5.0, None).unwrap();
+    add(&mut s, 11.0, Some(" Good bit ")).unwrap();
+    assert!(add(&mut s, 5.0, Some("again")).is_err(), "one at a moment");
+    assert!(add(&mut s, 14.0, None).is_err(), "nothing plays there");
+    assert_eq!(shown(&s), [("Marker 1".into(), vec![5.0]), ("Good bit".into(), vec![11.0])]);
+
+    // Cut before them, they move along.
+    s.edit(&Edit::Split { at: 2.0, clips: vec![] }).unwrap();
+    let first = clip_ids(s.project(), TrackKind::Video)[0];
+    s.edit(&Edit::Delete { clips: vec![first], ripple: true }).unwrap();
+    assert_eq!(shown(&s), [("Marker 1".into(), vec![3.0]), ("Good bit".into(), vec![9.0])]);
+
+    let id = s.project().markers[0].id;
+    s.edit(&Edit::SetMarker { marker: id, label: Some("Start here".into()), to: None }).unwrap();
+    s.edit(&Edit::SetMarker { marker: id, label: None, to: Some(10.0) }).unwrap();
+    let moved = s.project().markers.iter().find(|m| m.id == id).unwrap();
+    assert_eq!((moved.label.as_str(), moved.at), ("Start here", secs(2.0)), "onto the other file");
+    assert!(s.edit(&Edit::SetMarker { marker: id, label: None, to: Some(9.0) }).is_err());
+    assert_eq!(s.undo().as_deref(), Some("Move Marker"));
+    assert_eq!(s.project().markers.iter().find(|m| m.id == id).unwrap().at, secs(5.0));
+    s.edit(&Edit::RemoveMarker { marker: id }).unwrap();
+    assert!(s.edit(&Edit::RemoveMarker { marker: id }).is_err());
+
+    // By a file's own time, as the agent does, and with its sound detached.
+    let media = track(s.project(), TrackKind::Video, 0).clips[0].media;
+    s.edit(&Edit::AddMarker { at: 6.0, media: Some(media), label: None }).unwrap();
+    assert!(s.edit(&Edit::AddMarker { at: 60.0, media: Some(media), label: None }).is_err());
+    let clip = clip_ids(s.project(), TrackKind::Video)[0];
+    s.edit(&Edit::DetachSound { clips: vec![clip] }).unwrap();
+    add(&mut s, 1.0, Some("Detached")).unwrap();
+    assert_eq!(shown(&s).last().unwrap(), &("Detached".into(), vec![1.0]));
+    // Backwards, at the very start.
+    s.edit(&Edit::SetSpeed { clips: vec![clip], speed: None, reverse: Some(true), ripple: true }).unwrap();
+    s.project().validate().unwrap();
+}

@@ -254,6 +254,14 @@ export type Edit =
   /// `at`, here and below, what has keyframes gets one there; with none, it
   /// stops having any.
   | { kind: "setLevel"; clips: number[]; gain?: number; fadeIn?: number; fadeOut?: number; at?: number }
+  /// Shows what comes `by` seconds later in the clips' media, in place.
+  | { kind: "slip"; clips: number[]; by: number }
+  /// Moves the cut between `clip` and the one right after it.
+  | { kind: "roll"; clip: number; to: number }
+  | { kind: "nudge"; clips: number[]; frames: number; slip: boolean }
+  | { kind: "addMarker"; at: number }
+  | { kind: "setMarker"; marker: number; label?: string; to?: number }
+  | { kind: "removeMarker"; marker: number }
   /// What is left out of `change` stays as it is, or with `reset` goes back
   /// to filling the frame.
   | { kind: "place"; clips: number[]; change: PlacementChange; reset: boolean; at?: number }

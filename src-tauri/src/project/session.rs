@@ -17,7 +17,7 @@ use super::follow::{self, FacePath};
 use super::framing::{self, Framing};
 use super::grade::{Grade, GradeChange};
 use super::keys::{Ease, Key, Prop};
-use super::model::{Clip, ClipId, Crop, CueKey, EditError, History, Level, Media, MediaId, Placement, Op, Project, ScriptDoc, ScriptId, Settings, Short, ShortId, Track, TrackId, TrackKind, Transaction};
+use super::model::{Clip, ClipId, Crop, CueKey, EditError, History, Level, Marker, MarkerId, Media, MediaId, Placement, Op, Project, ScriptDoc, ScriptId, Settings, Short, ShortId, Track, TrackId, TrackKind, Transaction};
 use super::store::{self, StoreError};
 use super::speed::Speed;
 use super::subtitles::{self, NewLine, SaidWord, Spoken, Stretch, Subtitles};
@@ -75,6 +75,38 @@ pub enum Edit {
     DetachSound { clips: Vec<ClipId> },
     /// Moves one edge of a clip to timeline time `to`.
     Trim { clip: ClipId, edge: edit::Edge, to: f64 },
+    /// Has clips show what comes `by` seconds later in their media, or with a
+    /// negative one earlier, without moving them.
+    Slip { clips: Vec<ClipId>, by: f64 },
+    /// Moves the cut between `clip` and the one that follows right on to
+    /// timeline time `to`, and nothing else.
+    Roll { clip: ClipId, to: f64 },
+    /// Moves clips by whole frames, or with `slip`, what they show. Those
+    /// that follow each other quickly are one undo step.
+    Nudge {
+        clips: Vec<ClipId>,
+        frames: i32,
+        #[serde(default)]
+        slip: bool,
+    },
+    /// Marks the moment of the footage that is on at timeline second `at`, or
+    /// with `media`, that second of the file. With no label it gets a number.
+    AddMarker {
+        at: f64,
+        #[serde(default)]
+        media: Option<MediaId>,
+        #[serde(default)]
+        label: Option<String>,
+    },
+    /// Renames a marker, or moves it to timeline second `to`.
+    SetMarker {
+        marker: MarkerId,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        to: Option<f64>,
+    },
+    RemoveMarker { marker: MarkerId },
     /// Moves clips by `by` seconds (negative is earlier), and onto `track`
     /// when given; changing track needs all the clips on one track.
     Move { clips: Vec<ClipId>, by: f64, track: Option<TrackId> },
@@ -643,6 +675,8 @@ enum Typed {
     Look(Vec<ClipId>, CardLookChange),
     /// This scene, in these ways.
     Scene(ClipId, SceneChange),
+    /// Where these clips are, or with true, what they show.
+    Nudged(Vec<ClipId>, bool),
 }
 
 impl Typed {
@@ -650,6 +684,7 @@ impl Typed {
     fn goes_on(&self, next: &Typed) -> bool {
         match (self, next) {
             (Typed::Script(a), Typed::Script(b)) => a == b,
+            (Typed::Nudged(..), Typed::Nudged(..)) => self == next,
             (Typed::Titles(a, was), Typed::Titles(b, is)) => a == b && was.same_fields(is),
             (Typed::Cards(a, was), Typed::Cards(b, is)) => a == b && was.same_fields(is),
             (Typed::Look(a, was), Typed::Look(b, is)) => a == b && was.same_fields(is),
@@ -960,6 +995,7 @@ impl Session {
             Edit::SetTitle { .. } | Edit::SetCard { .. } | Edit::SetLook { .. } | Edit::SetScene { .. } if ops.is_empty() => Ok(()),
             Edit::SetTitle { clips, change } => self.type_into(Typed::Titles(clips.clone(), (**change).clone()), label, ops),
             Edit::SetCard { clips, change } => self.type_into(Typed::Cards(clips.clone(), change.clone()), label, ops),
+            Edit::Nudge { clips, slip, .. } => self.type_into(Typed::Nudged(clips.clone(), *slip), label, ops),
             Edit::SetScene { clip, change } => self.type_into(Typed::Scene(*clip, (**change).clone()), label, ops),
             Edit::SetLook { clips, change, shared: false } if change.style.is_none() && *change != CardLookChange::default() => {
                 self.type_into(Typed::Look(clips.clone(), change.clone()), label, ops)
@@ -1181,6 +1217,13 @@ pub(super) fn edit_ops(project: &Project, edit: &Edit) -> Result<(&'static str, 
         Edit::Delete { clips, ripple: true } => ("Ripple Delete", ripple_delete(project, clips)?),
         Edit::DetachSound { clips } => ("Detach Sound", detach_sound(project, clips)?),
         Edit::Trim { clip, edge, to } => ("Trim", trim(project, *clip, *edge, *to)?),
+        Edit::Slip { clips, by } => ("Slip", slip(project, clips, *by)?),
+        Edit::Roll { clip, to } => ("Move Cut", roll(project, *clip, *to)?),
+        Edit::Nudge { clips, frames, slip: false } => ("Nudge", move_clips(project, clips, f64::from(*frames) / project.settings.rate.fps(), None)?),
+        Edit::Nudge { clips, frames, slip: true } => ("Slip", slip(project, clips, f64::from(*frames) / project.settings.rate.fps())?),
+        Edit::AddMarker { at, media, label } => ("Add Marker", add_marker(project, *at, *media, label.as_deref())?),
+        Edit::SetMarker { marker, label, to } => (if to.is_some() { "Move Marker" } else { "Rename Marker" }, set_marker(project, *marker, label.as_deref(), *to)?),
+        Edit::RemoveMarker { marker } => ("Delete Marker", vec![Op::RemoveMarker { id: find_marker(project, *marker)?.id }]),
         Edit::Move { clips, by, track } => ("Move", move_clips(project, clips, *by, *track)?),
         Edit::Restore { media, from, to, at } => ("Restore Cut", restore(project, *media, *from, *to, *at)?),
         Edit::SetLevel { clips, gain, fade_in, fade_out, at } => ("Volume", set_level(project, clips, *gain, *fade_in, *fade_out, *at)?),
@@ -1969,15 +2012,16 @@ fn paste(project: &Project, clips: &[Copied], at: f64, insert: bool) -> Result<V
 fn settle_subtitles(project: &Project, edit: &Edit, mut ops: Vec<Op>) -> Vec<Op> {
     let placed: &[ClipId] = match edit {
         Edit::Trim { clip, .. } => std::slice::from_ref(clip),
-        Edit::Move { clips, .. } => clips,
+        Edit::Move { clips, .. } | Edit::Nudge { clips, .. } => clips,
         _ => &[],
     };
+    let rolled = matches!(edit, Edit::Roll { .. });
     let holds = |id: TrackId| project.track(id).is_none_or(|t| t.subtitles.is_some());
     for op in &mut ops {
         if let Op::AddClip { track, clip } | Op::SetClip { track, clip } = op
             && let Some(spoken) = &mut clip.spoken
         {
-            spoken.timed |= placed.contains(&clip.id);
+            spoken.timed |= rolled || placed.contains(&clip.id);
             if !holds(*track) {
                 clip.spoken = None;
             }
@@ -2211,6 +2255,86 @@ fn trim(project: &Project, clip: ClipId, edge: edit::Edge, to: f64) -> Result<Ve
     let rate = project.settings.rate;
     let op = edit::trim(project, clip, edge, snap(to, rate), rate.frame())?;
     Ok(vec![op.ok_or(SessionError::Nothing("the clip can't be trimmed further"))?])
+}
+
+fn slip(project: &Project, clips: &[ClipId], by: f64) -> Result<Vec<Op>, SessionError> {
+    finite(Some(by))?;
+    let mut ids = clips.to_vec();
+    ids.sort();
+    ids.dedup();
+    ids.retain(|&id| project.clip(id).is_some());
+    if ids.is_empty() {
+        return Err(SessionError::Nothing("nothing selected to slip"));
+    }
+    let rate = project.settings.rate;
+    let by = Time::from_frames((by.clamp(-1e6, 1e6) * rate.fps()).round() as i64, rate);
+    let ops = edit::slip(project, &ids, by)?.ok_or(SessionError::Nothing("only footage and sound can be slipped; a still, a title or a card is the same throughout"))?;
+    if ops.is_empty() {
+        return Err(SessionError::Nothing("there is no more of the file that way"));
+    }
+    Ok(ops)
+}
+
+fn roll(project: &Project, clip: ClipId, to: f64) -> Result<Vec<Op>, SessionError> {
+    finite(Some(to))?;
+    let rate = project.settings.rate;
+    let ops = edit::roll(project, clip, snap(to.min(1e6), rate), rate.frame())?.ok_or(SessionError::Nothing("no clip follows right on from that one"))?;
+    if ops.is_empty() {
+        return Err(SessionError::Nothing("the cut can't move further that way"));
+    }
+    Ok(ops)
+}
+
+fn find_marker(project: &Project, id: MarkerId) -> Result<&Marker, SessionError> {
+    Ok(project.markers.iter().find(|m| m.id == id).ok_or(EditError::UnknownMarker(id))?)
+}
+
+/// The moment of the footage on at timeline second `at`.
+fn moment(project: &Project, at: f64, first: Option<MediaId>) -> Result<(MediaId, Time), SessionError> {
+    finite(Some(at))?;
+    let found = project.footage_at(snap(at.min(1e6), project.settings.rate), first);
+    found.ok_or(SessionError::Nothing("a marker goes with the footage, and there is none there"))
+}
+
+/// Whether one of the user's markers is at that moment already.
+fn marked(project: &Project, media: MediaId, at: Time, but: Option<MarkerId>) -> bool {
+    project.markers.iter().any(|m| Some(m.id) != but && m.cue.is_none() && m.length.is_none() && m.media == media && (m.at - at).0.abs() < near(project).0)
+}
+
+fn add_marker(project: &Project, at: f64, media: Option<MediaId>, label: Option<&str>) -> Result<Vec<Op>, SessionError> {
+    let (media, at) = match media {
+        None => moment(project, at, None)?,
+        Some(id) => {
+            let file = project.media.get(&id).ok_or(EditError::UnknownMedia(id))?;
+            if !(0.0..=file.duration.as_secs_f64()).contains(&at) {
+                return Err(SessionError::Nothing("that is outside the file"));
+            }
+            (id, Time::from_secs_f64(at).min(file.duration))
+        }
+    };
+    if marked(project, media, at, None) {
+        return Err(SessionError::Nothing("there is a marker there already"));
+    }
+    let taken = |name: &str| project.markers.iter().any(|m| m.label == name);
+    let label = label.map(str::trim).filter(|l| !l.is_empty()).map_or_else(
+        || (1..).map(|n| format!("Marker {n}")).find(|n| !taken(n)).expect("there are more numbers than markers"),
+        str::to_string,
+    );
+    Ok(vec![Op::AddMarker { marker: Marker { id: MarkerId(project.new_id()), media, at, label, cue: None, length: None } }])
+}
+
+fn set_marker(project: &Project, id: MarkerId, label: Option<&str>, to: Option<f64>) -> Result<Vec<Op>, SessionError> {
+    let old = find_marker(project, id)?;
+    if old.cue.is_some() || old.length.is_some() {
+        return Err(SessionError::Nothing("that marker belongs to the script"));
+    }
+    let (media, at) = to.map_or(Ok((old.media, old.at)), |to| moment(project, to, Some(old.media)))?;
+    if to.is_some() && marked(project, media, at, Some(id)) {
+        return Err(SessionError::Nothing("there is a marker there already"));
+    }
+    let label = label.map(str::trim).filter(|l| !l.is_empty()).unwrap_or(&old.label).to_string();
+    let new = Marker { media, at, label, ..old.clone() };
+    Ok(if new == *old { Vec::new() } else { vec![Op::RemoveMarker { id }, Op::AddMarker { marker: new }] })
 }
 
 fn move_clips(project: &Project, clips: &[ClipId], by: f64, track: Option<TrackId>) -> Result<Vec<Op>, SessionError> {

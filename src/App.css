@@ -1244,6 +1244,21 @@ input.timecode {
   background: var(--cue);
 }
 
+.tl-marker.own {
+  background: var(--mark);
+}
+
+/* Its name, while it is typed. */
+.tl-marker-name {
+  position: absolute;
+  top: 1px;
+  bottom: 1px;
+  z-index: 3;
+  width: 160px;
+  height: auto;
+  padding: 0 6px;
+}
+
 .tl-marker:hover {
   filter: brightness(1.15);
 }

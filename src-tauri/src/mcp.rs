@@ -514,6 +514,41 @@ pub struct TrimClip {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct SlipClips {
+    clips: Vec<u64>,
+    /// Seconds: with 0.5 they show what comes half a second later in their
+    /// media, and with -0.5 half a second earlier.
+    by: f64,
+    label: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct RollCut {
+    /// The clip before the cut.
+    clip: u64,
+    /// Timeline time to move the cut to, seconds.
+    to: f64,
+    label: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct AddMarker {
+    media: u64,
+    /// When in the media's own time, seconds from the start of the file.
+    at: f64,
+    /// A few words to know it by.
+    name: String,
+    label: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct RemoveMarker {
+    /// The marker's id, from get_timeline.
+    marker: u64,
+    label: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct MoveClips {
     clips: Vec<u64>,
     /// Seconds to move by; negative is earlier.
@@ -2529,6 +2564,28 @@ impl Tools {
             EdgeParam::End => Edge::End,
         };
         self.propose_edit(&context, None, p.label, "Trim", Edit::Trim { clip: ClipId(p.clip), edge, to: p.to })
+    }
+
+    #[tool(description = "Propose slipping clips: they stay where they are and as long as they are, and show an earlier or later part of their media. For a shot that starts a moment too soon, or a cutaway whose best part is just outside it. Give a picture and its detached sound together. It stops at the media's ends.")]
+    fn slip_clips(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<SlipClips>) -> Result<CallToolResult, ErrorData> {
+        let clips = p.clips.into_iter().map(ClipId).collect();
+        self.propose_edit(&context, None, p.label, "Slip", Edit::Slip { clips, by: p.by })
+    }
+
+    #[tool(description = "Propose moving the cut between a clip and the one that follows right on: one gets longer as the other gets shorter, and nothing else moves. It stops where either has no more media.")]
+    fn roll_cut(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<RollCut>) -> Result<CallToolResult, ErrorData> {
+        self.propose_edit(&context, None, p.label, "Move the cut", Edit::Roll { clip: ClipId(p.clip), to: p.to })
+    }
+
+    #[tool(description = "Propose a marker on a moment of the footage, for the user to find it by, such as a strong line or something to check. It stays with that moment however the timeline is cut. get_timeline lists the markers there are.")]
+    fn add_marker(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<AddMarker>) -> Result<CallToolResult, ErrorData> {
+        let label = p.label.unwrap_or_else(|| format!("Mark “{}”", p.name.trim()));
+        self.propose_edit(&context, None, Some(label), "", Edit::AddMarker { at: p.at, media: Some(MediaId(p.media)), label: Some(p.name) })
+    }
+
+    #[tool(description = "Propose deleting a marker.")]
+    fn remove_marker(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<RemoveMarker>) -> Result<CallToolResult, ErrorData> {
+        self.propose_edit(&context, None, p.label, "Delete a marker", Edit::RemoveMarker { marker: crate::project::MarkerId(p.marker) })
     }
 
     #[tool(description = "Propose moving clips by some seconds (negative is earlier), and onto another track if given. They stop against other clips.")]
