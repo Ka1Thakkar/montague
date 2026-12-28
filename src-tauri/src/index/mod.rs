@@ -1,8 +1,9 @@
 //! What Montague knows about each media file, worked out once and then
 //! queried cheaply: loudness (for silences), shots, transcripts, and what
-//! agents saw.
+//! agents saw. Faces are looked for each time.
 
 pub mod descriptions;
+pub mod faces;
 pub mod loudness;
 pub mod models;
 pub mod peaks;

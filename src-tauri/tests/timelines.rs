@@ -5,8 +5,10 @@ use std::path::PathBuf;
 
 use montague_lib::project::changeset::{Intent, Part};
 use montague_lib::export::{Format, shorts};
+use montague_lib::project::follow::FacePath;
 use montague_lib::project::framing::Framing;
 use montague_lib::project::session::{Copied, Edit, PlacementChange, Probe, Session, SessionError};
+use montague_lib::project::keys::Prop;
 use montague_lib::project::{Clip, Project, Rate, ShortId, Time, TitleStyle, TrackKind, store};
 
 fn video(name: &str, secs: f64) -> Probe {
@@ -313,6 +315,96 @@ fn footage_is_framed_by_the_part_to_show() {
     // As the UI writes it.
     let sent: Framing = serde_json::from_str(r#"{ "as": "fill", "x": 0.2 }"#).unwrap();
     assert_eq!(sent, Framing::Fill { x: 0.2, y: 0.5 });
+}
+
+/// A short of 10 seconds of talk, following a face that is at `face` of the
+/// picture across, `t` seconds into the file.
+fn following(face: impl Fn(f64) -> f64, cuts: Vec<f64>, before: impl Fn(&mut Session)) -> (Session, Clip) {
+    let mut s = Session::default();
+    s.import(&[video("talk", 20.0)]).unwrap();
+    make(&mut s, &[(0.0, 10.0)]);
+    before(&mut s);
+    let clip = s.project().tracks[0].clips[0].id;
+    let seen = (0..100).map(|i| f64::from(i) * 0.2).map(|t| (t, face(t), 0.4)).collect();
+    s.edit(&Edit::Follow { faces: vec![FacePath { clip, seen, cuts }] }).unwrap();
+    s.project().validate().unwrap();
+    let clip = s.project().clip(clip).unwrap().1.clone();
+    (s, clip)
+}
+
+/// The middle of what shows at `t` seconds, from 0 to 1 across the picture.
+fn shows(c: &Clip, t: f64) -> f64 {
+    0.5 - c.posed(Time::from_secs_f64(t)).placement.x / (256.0 / 81.0)
+}
+
+/// What of the picture's width the tall frame has.
+const SHOWN: f64 = 81.0 / 256.0;
+
+#[test]
+fn a_face_that_stays_is_held_still() {
+    // Nodding, breathing, and one look that found something else.
+    let (_, c) = following(|t| if (t - 5.0).abs() < 0.01 { 0.8 } else { 0.4 + 0.02 * (t * 3.0).sin() }, vec![], |_| ());
+    assert_eq!(c.keys.of(Prop::X).len(), 1);
+    assert!((shows(&c, 0.0) - 0.4).abs() < 0.01);
+    assert_eq!((c.placement.scale, c.placement.y), (256.0 / 81.0, 0.0));
+}
+
+#[test]
+fn a_face_that_moves_stays_in_the_frame() {
+    // Walks across for three seconds, with a step to and fro, and stays.
+    let walk = |t: f64| 0.2 + 0.6 * ((t - 3.0) / 3.0).clamp(0.0, 1.0) + 0.01 * (t * 9.0).sin();
+    let (_, c) = following(walk, vec![], |_| ());
+    let mut before = shows(&c, 0.0);
+    for k in 0..250 {
+        let t = f64::from(k) / 25.0;
+        let now = shows(&c, t);
+        assert!((now - walk(t)).abs() < 0.4 * SHOWN, "at {t}: shows {now}, the face is at {}", walk(t));
+        assert!(now >= before - 1e-9, "it only goes the way they do: {before} to {now} at {t}");
+        assert!(now - before < 0.03, "no jump at {t}");
+        before = now;
+    }
+    assert_eq!((shows(&c, 0.0), shows(&c, 2.0)), (shows(&c, 1.0), shows(&c, 1.0)), "still until they set off");
+    assert_eq!(shows(&c, 7.0), shows(&c, 9.9), "and once they are there");
+    assert!(c.keys.of(Prop::X).len() <= 4, "few enough to fix by hand: {:?}", c.keys);
+}
+
+#[test]
+fn it_jumps_where_the_footage_cuts() {
+    let sides = |t: f64| if t < 4.0 { 0.3 } else { 0.7 };
+    let (_, c) = following(sides, vec![4.0], |_| ());
+    assert!((shows(&c, 3.96) - 0.3).abs() < 1e-9 && (shows(&c, 4.0) - 0.7).abs() < 1e-9);
+
+    // Twice as fast, the cut is at two seconds.
+    let speed = |reverse| move |s: &mut Session| {
+        let clips = vec![s.project().tracks[0].clips[0].id];
+        s.edit(&Edit::SetSpeed { clips, speed: Some(2.0), reverse: Some(reverse), ripple: true }).unwrap();
+    };
+    let (_, c) = following(sides, vec![4.0], speed(false));
+    assert!((shows(&c, 1.96) - 0.3).abs() < 1e-9 && (shows(&c, 2.0) - 0.7).abs() < 1e-9);
+    // Backwards, the last frame before it is the one that ends there.
+    let (_, c) = following(sides, vec![4.0], speed(true));
+    assert!((shows(&c, 2.96) - 0.7).abs() < 1e-9 && (shows(&c, 3.0) - 0.3).abs() < 1e-9, "{} {}", shows(&c, 2.96), shows(&c, 3.0));
+}
+
+#[test]
+fn following_is_an_edit_like_any_other() {
+    let (mut s, c) = following(|t| if t < 5.0 { 0.0 } else { 1.0 }, vec![], |_| ());
+    // No further than the picture's edge being the frame's.
+    assert!((shows(&c, 0.0) - SHOWN / 2.0).abs() < 1e-9 && (shows(&c, 9.0) - 1.0 + SHOWN / 2.0).abs() < 1e-9);
+    // Filling it another way ends it.
+    s.edit(&Edit::Frame { clips: vec![c.id], framing: Framing::CENTRE }).unwrap();
+    assert!(!s.project().clip(c.id).unwrap().1.keys.has(Prop::X));
+    assert_eq!(s.undo().as_deref(), Some("Framing"));
+    assert_eq!(s.undo().as_deref(), Some("Follow the Face"));
+
+    let path = |seen| FacePath { clip: c.id, seen, cuts: vec![] };
+    for faces in [vec![], vec![path(vec![])], vec![path(vec![(0.0, f64::NAN, 0.5)])], vec![path(vec![(15.0, 0.5, 0.5)])]] {
+        assert!(s.edit(&Edit::Follow { faces }).is_err());
+    }
+    // In a frame of the footage's own shape there is nowhere to go.
+    s.open_timeline(None).unwrap();
+    let whole = s.project().tracks[0].clips[0].id;
+    assert!(s.edit(&Edit::Follow { faces: vec![FacePath { clip: whole, seen: vec![(1.0, 0.2, 0.5)], cuts: vec![] }] }).is_err());
 }
 
 #[test]

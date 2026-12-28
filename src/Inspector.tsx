@@ -59,6 +59,11 @@ type Props = {
   onTime: (clip: number) => void;
   /// Has each word of the subtitles coloured as it is said, or not.
   onColourWords: (on: boolean) => void;
+  /// How far looking for faces has got, from 0 to 1, while it goes on.
+  following: number | null;
+  /// Has the part of these clips that shows go with the face; null stops
+  /// looking for it.
+  onFollow: (clips: number[] | null) => void;
   /// The transition last pressed on the timeline, to bring into view.
   asked: { clip: number; edge: ClipEdge } | null;
   onProject: () => void;
@@ -66,7 +71,7 @@ type Props = {
 
 /// With several clips selected each part starts from the first it's about,
 /// and changes only what is touched, on all of them.
-export function Inspector({ head, project, selection, away, making, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, onSeek, onTime, onColourWords, asked, onProject }: Props) {
+export function Inspector({ head, project, selection, away, making, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, onSeek, onTime, onColourWords, following, onFollow, asked, onProject }: Props) {
   const all = (project?.tracks ?? []).flatMap((track) => track.clips.filter((c) => selection.has(c.id)).map((clip) => ({ clip, track })));
   const picked = all.filter(({ track }) => !track.locked);
   // Once a control has been used with the pointer, the keys go back to the
@@ -89,7 +94,7 @@ export function Inspector({ head, project, selection, away, making, tried, onTry
         {!project ? null : away ? (
           <p className="insp-empty">{making ? "This short isn't yours yet. Keep it to change its clips." : "This is the timeline as the agent would leave it. Switch it to Current to change your clips."}</p>
         ) : picked.length ? (
-          <Clips key={picked.map(({ clip }) => clip.id).join()} {...{ project, picked, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, onSeek, onTime, onColourWords, asked }} />
+          <Clips key={picked.map(({ clip }) => clip.id).join()} {...{ project, picked, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, onSeek, onTime, onColourWords, following, onFollow, asked }} />
         ) : all.length ? (
           <p className="insp-empty">{all.length > 1 ? "These clips are on locked tracks." : `${all[0].track.name} is locked. Unlock it to change this clip.`}</p>
         ) : (
@@ -128,7 +133,7 @@ function About({ project, onProject }: { project: Project; onProject: () => void
 
 type Picked = { clip: Clip; track: Track }[];
 
-function Clips({ project, picked: kept, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, onSeek, onTime, onColourWords, asked }: Pick<Props, "tried" | "onTry" | "onPlace" | "onTryGrade" | "onGrade" | "onEdit" | "onSeek" | "onTime" | "onColourWords" | "asked"> & { project: Project; picked: Picked }) {
+function Clips({ project, picked: kept, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, onSeek, onTime, onColourWords, following, onFollow, asked }: Pick<Props, "tried" | "onTry" | "onPlace" | "onTryGrade" | "onGrade" | "onEdit" | "onSeek" | "onTime" | "onColourWords" | "following" | "onFollow" | "asked"> & { project: Project; picked: Picked }) {
   const fps = rateFps(project.settings.rate);
   // Those that change over time show how they are at the playhead.
   const moves = kept.some(({ clip }) => clip.keys);
@@ -182,7 +187,7 @@ function Clips({ project, picked: kept, tried, onTry, onPlace, onTryGrade, onGra
       {cards.length > 0 && <CardWords project={project} cards={cards} note={of(cards, clips)} onChange={(change) => onEdit({ kind: "setCard", clips: ids(cards), change })} onTime={onTime} />}
       {cards.length > 0 && <Look project={project} cards={cards} onEdit={onEdit} />}
       {scene && <Layers project={project} clip={scene} onChange={(change) => onEdit({ kind: "setScene", clip: scene.id, change })} />}
-      {pictures.length > 0 && <Picture {...{ project, clips: pictures, note: of(pictures, clips), tried, onTry, onPlace, onEdit }} />}
+      {pictures.length > 0 && <Picture {...{ project, clips: pictures, note: of(pictures, clips), tried, onTry, onPlace, following, onFollow, onEdit }} />}
       {footage.length > 0 && <Colour clips={footage} note={of(footage, clips)} onTry={onTryGrade} onGrade={onGrade} />}
       {moving.length > 0 && <Speed clips={moving} onEdit={onEdit} />}
       {heard.length > 0 && <Sound clips={heard} onEdit={onEdit} />}
@@ -445,8 +450,11 @@ const SHOWN = {
   ],
 } as const;
 
+/// Whether the app can find faces here (see faces.rs).
+const FINDS_FACES = navigator.userAgent.includes("Mac");
+
 /// How footage fits a frame of another shape.
-function Frame({ project, clips, now, onEdit }: { project: Project; clips: Clip[]; now: Placement } & Pick<Props, "onEdit">) {
+function Frame({ project, clips, now, following, onFollow, onEdit }: { project: Project; clips: Clip[]; now: Placement } & Pick<Props, "following" | "onFollow" | "onEdit">) {
   const frame = project.settings.width / project.settings.height;
   const picture = shapeOf(project, clips[0]);
   const { width, height } = sizeIn(now.scale, picture, frame);
@@ -457,6 +465,7 @@ function Frame({ project, clips, now, onEdit }: { project: Project; clips: Clip[
   /// The way there is more of the picture than shows.
   const along = picture > frame ? "x" : "y";
   const most = ((along === "x" ? width : height) - 1) / 2;
+  const follows = filled && !!clips[0].keys?.[along]?.length;
   const part = filled ? (SHOWN[along].find(([at]) => near(now[along], (1 - 2 * at) * most))?.[0] ?? null) : null;
   const set = (framing: Framing) => onEdit({ kind: "frame", clips: ids(clips), framing });
   return (
@@ -466,17 +475,29 @@ function Frame({ project, clips, now, onEdit }: { project: Project; clips: Clip[
           label="Framing"
           options={[
             ["fill", "Fill", "Covers the frame, which shows a part of the picture"],
-            ["whole", "Whole picture", "All of it, over a blurred copy"],
+            ...(FINDS_FACES ? [["follow", "Follow", "Covers the frame, and keeps the speaker's face in it"] as const] : []),
+            ["whole", "Whole", "All of the picture, over a blurred copy"],
           ]}
-          value={filled ? "fill" : whole ? "whole" : null}
-          onPick={(as) => set(as === "fill" ? { as, x: 0.5, y: 0.5 } : { as })}
+          value={follows ? "follow" : filled ? "fill" : whole ? "whole" : null}
+          // From following, it stays on what shows now.
+          onPick={(as) => (as === "follow" ? onFollow(ids(clips)) : set(as === "fill" ? { as, x: 0.5, y: 0.5, ...(follows && { [along]: 0.5 - now[along] / (along === "x" ? width : height) }) } : { as }))}
         />
       </Row>
+      {following !== null && (
+        <Row label="">
+          <span role="status">Finding the face… {Math.floor(following * 100)}%</span>
+          <button onClick={() => onFollow(null)}>Stop</button>
+        </Row>
+      )}
       {filled && (
         <>
-          <Row label="Shows">
-            <Choices label="Shows" options={SHOWN[along]} value={part} onPick={(at) => set({ as: "fill", x: 0.5, y: 0.5, [along]: at })} />
-          </Row>
+          {follows ? (
+            <p className="insp-help">Holds still while the face is near the middle, and moves when it leaves. To put a moment right, drag the picture beside the preview.</p>
+          ) : (
+            <Row label="Shows">
+              <Choices label="Shows" options={SHOWN[along]} value={part} onPick={(at) => set({ as: "fill", x: 0.5, y: 0.5, [along]: at })} />
+            </Row>
+          )}
           <p className="insp-help">Filling enlarges the picture, so 1080p footage looks softer than 4K.</p>
         </>
       )}
@@ -484,7 +505,7 @@ function Frame({ project, clips, now, onEdit }: { project: Project; clips: Clip[
   );
 }
 
-function Picture({ project, clips, note, tried, onTry, onPlace, onEdit }: { project: Project; clips: Clip[]; note: string | null } & Pick<Props, "tried" | "onTry" | "onPlace" | "onEdit">) {
+function Picture({ project, clips, note, tried, onTry, onPlace, following, onFollow, onEdit }: { project: Project; clips: Clip[]; note: string | null } & Pick<Props, "tried" | "onTry" | "onPlace" | "following" | "onFollow" | "onEdit">) {
   const { settings: frame } = project;
   const [clip] = clips;
   const now = (tried?.clip === clip.id && tried.placement) || clip.placement;
@@ -506,7 +527,7 @@ function Picture({ project, clips, note, tried, onTry, onPlace, onEdit }: { proj
   const far = { x: frame.width * 4, y: frame.height * 4 };
   return (
     <Section name="Picture" note={note} onReset={clips.every((c) => samePlacement(c.placement, FILLING) && !animated(c, PICTURE_PROPS)) ? undefined : () => onPlace(ids(clips), {}, true)}>
-      {unlike.length > 0 && <Frame project={project} clips={unlike} now={unlike[0] === clip ? now : unlike[0].placement} onEdit={onEdit} />}
+      {unlike.length > 0 && <Frame project={project} clips={unlike} now={unlike[0] === clip ? now : unlike[0].placement} following={following} onFollow={onFollow} onEdit={onEdit} />}
       <Row label="Position" keys={["x", "y"]}>
         <Amount label="X" prefix="X" home={0} min={-far.x} max={far.x} step={1} {...part((p) => p.x * frame.width, (v) => ({ x: v / frame.width }))} />
         <Amount label="Y" prefix="Y" home={0} min={-far.y} max={far.y} step={1} {...part((p) => p.y * frame.height, (v) => ({ y: v / frame.height }))} />
