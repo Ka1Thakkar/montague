@@ -41,9 +41,7 @@ impl Framing {
     /// `clip` framed like this, in place of how it was placed. It stays as
     /// see-through as it was.
     pub(super) fn of(self, project: &Project, clip: &Clip, frame: &Settings) -> Clip {
-        let shape = |s: &Settings| f64::from(s.width) / f64::from(s.height);
-        let frame = shape(frame);
-        let picture = project.media.get(&clip.media).and_then(|m| m.aspect).unwrap_or_else(|| shape(&project.settings));
+        let (picture, frame) = shapes(project, clip, frame);
         let own = Placement { opacity: clip.placement.opacity, ..Placement::default() };
         let placement = match self {
             Self::Whole => Placement { backdrop: true, ..own },
@@ -61,6 +59,12 @@ impl Framing {
         let keys = clip.keys.only(|p| p == Prop::Opacity || !Prop::PICTURE.contains(&p));
         Clip { placement, keys, ..clip.clone() }
     }
+}
+
+/// The shapes of the clip's picture and of the frame, width over height.
+pub(super) fn shapes(project: &Project, clip: &Clip, frame: &Settings) -> (f64, f64) {
+    let shape = |s: &Settings| f64::from(s.width) / f64::from(s.height);
+    (project.media.get(&clip.media).and_then(|m| m.aspect).unwrap_or_else(|| shape(&project.settings)), shape(frame))
 }
 
 /// What the tracks of `project` have in `ranges`, one after another, on new

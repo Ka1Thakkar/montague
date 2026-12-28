@@ -7,6 +7,7 @@ mod beats;
 pub mod connections;
 mod conversations;
 pub mod export;
+pub mod follow;
 pub mod index;
 mod layout;
 pub mod mcp;
@@ -73,6 +74,7 @@ pub fn run() {
             connections::setup(app.handle())?;
             agents::setup(app.handle())?;
             windows::setup(app.handle())?;
+            app.manage(follow::Following::default());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -116,6 +118,8 @@ pub fn run() {
             subtitles::subtitles_update,
             subtitles::subtitles_colour_words,
             subtitles::subtitle_split,
+            follow::framing_follow,
+            follow::framing_follow_stop,
             beats::card_time,
             workspace::project_undo,
             workspace::project_redo,

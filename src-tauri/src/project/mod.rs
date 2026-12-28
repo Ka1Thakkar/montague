@@ -8,6 +8,7 @@ pub mod card;
 pub mod look;
 pub mod changeset;
 pub mod edit;
+pub mod follow;
 pub mod framing;
 pub mod grade;
 pub mod keys;

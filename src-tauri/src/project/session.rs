@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::changeset::{self, Changeset, Intent, Proposal, intent_ops};
 use super::edit;
+use super::follow::{self, FacePath};
 use super::framing::{self, Framing};
 use super::grade::{Grade, GradeChange};
 use super::keys::{Ease, Key, Prop};
@@ -322,6 +323,9 @@ pub enum Edit {
     /// Fits footage to a frame of another shape, in place of where it was
     /// put and how that changed.
     Frame { clips: Vec<ClipId>, framing: Framing },
+    /// Has footage fill the frame and the part shown go with a face, in
+    /// place of where it was put and how that changed.
+    Follow { faces: Vec<FacePath> },
     RenameShort { short: ShortId, name: String },
     /// Takes a short off with all on its timeline. The full video opens if
     /// it was open.
@@ -1219,6 +1223,7 @@ pub(super) fn edit_ops(project: &Project, edit: &Edit) -> Result<(&'static str, 
         Edit::AddShort { name } => ("New Short", add_short(project, name.as_deref())),
         Edit::MakeShort { ranges, name } => ("Make Short", make_short(project, ranges, name.as_deref())?),
         Edit::Frame { clips, framing } => ("Framing", frame(project, clips, *framing)?),
+        Edit::Follow { faces } => ("Follow the Face", follow_faces(project, faces)?),
         Edit::RenameShort { short, name } => ("Rename Short", rename_short(project, *short, name)?),
         Edit::RemoveShort { short } => ("Delete Short", remove_short(project, *short)?),
         Edit::SetTrack { track, name, muted, hidden, locked } => {
@@ -1288,6 +1293,24 @@ fn frame(project: &Project, clips: &[ClipId], framing: Framing) -> Result<Vec<Op
     }
     let framed = seen.into_iter().map(|(t, c)| (t.id, c, framing.of(project, c, &project.settings)));
     Ok(framed.filter(|(_, c, new)| *c != new).map(|(track, _, clip)| Op::SetClip { track, clip }).collect())
+}
+
+fn follow_faces(project: &Project, faces: &[FacePath]) -> Result<Vec<Op>, SessionError> {
+    let mut ops: Vec<Op> = Vec::new();
+    for path in faces {
+        let (track, c) = project.clip(path.clip).ok_or(EditError::UnknownClip(path.clip))?;
+        if track.kind != TrackKind::Video || c.is_drawn() {
+            return Err(SessionError::Nothing("only footage has a face to follow"));
+        }
+        let new = follow::followed(project, c, path).map_err(SessionError::Nothing)?;
+        if new != *c {
+            ops.push(Op::SetClip { track: track.id, clip: new });
+        }
+    }
+    if faces.is_empty() {
+        return Err(SessionError::Nothing("there is no face to follow"));
+    }
+    Ok(ops)
 }
 
 fn rename_short(project: &Project, short: ShortId, name: &str) -> Result<Vec<Op>, SessionError> {

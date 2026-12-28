@@ -740,6 +740,8 @@ async fn an_agent_proposes_shorts() {
     assert_eq!((&timeline["timeline"], &timeline["short"], &timeline["changeset"]["title"]), (&json!("Works alone"), &short, &json!("Works alone")));
     let framed = ask("set_framing", json!({"clips": [good["clips"][0]["id"]], "framing": "fill", "x": 0.2})).await.unwrap();
     assert_eq!((&framed["changeset"], &framed["timeline"]), (&good["changeset"], &json!("Works alone")));
+    // Nobody is in it, and only a Mac can look.
+    assert!(ask("set_framing", json!({"clips": [good["clips"][0]["id"]], "framing": "follow"})).await.unwrap_err().contains("face"));
     let cut = ask("cut_media_ranges", json!({"media": media, "ranges": [{"start": 2.2, "end": 3.0}]})).await.unwrap();
     assert_eq!(cut["timeline"], "the full video");
     assert_ne!(cut["changeset"], good["changeset"]);

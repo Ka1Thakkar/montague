@@ -234,6 +234,8 @@ pub struct RemoveShort {
 pub enum FramingParam {
     /// Covers the frame, which shows a part of the picture.
     Fill,
+    /// Covers the frame, and the part shown goes with the speaker's face.
+    Follow,
     /// All of the picture, over a blurred copy of itself.
     Whole,
 }
@@ -1979,10 +1981,26 @@ impl Tools {
         self.propose(&caller, &Where::Full, label, Intent::Edit { edit: Edit::RemoveShort { short: ShortId(p.short) } })
     }
 
-    #[tool(description = "Propose how footage fits a frame of another shape, such as a wide shot in a short: filling it, with `x` for the part of the picture to show, or whole over a blurred copy of itself. Look at the media with get_frames first to see where the person or thing is, and at the timeline after. It takes the place of the clips' position, size, turn and crop, and of their keyframes. Where the subject changes sides partway, split the clip there and frame each part.")]
-    fn set_framing(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<SetFraming>) -> Result<CallToolResult, ErrorData> {
-        let clips = p.clips.into_iter().map(ClipId).collect();
+    #[tool(description = "Propose how footage fits a frame of another shape, such as a wide shot in a short: filling it, with `x` for the part of the picture to show; follow, which fills it and keeps the largest face in it as they move, on a Mac; or whole over a blurred copy of itself. Follow suits someone talking, and watches all the clips play, so it takes a while on long ones. Otherwise look at the media with get_frames first to see where the person or thing is, and at the timeline after in any case. It takes the place of the clips' position, size, turn and crop, and of their keyframes. Where the subject changes sides partway, split the clip there and frame each part.")]
+    async fn set_framing(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<SetFraming>) -> Result<CallToolResult, ErrorData> {
+        let clips: Vec<ClipId> = p.clips.iter().copied().map(ClipId).collect();
         let framing = match p.framing {
+            FramingParam::Follow => {
+                let project = match self.staged(&context, &Where::Of(p.clips)) {
+                    Ok(project) => project,
+                    Err(why) => return refuse(why),
+                };
+                let found = tokio::task::spawn_blocking(move || crate::follow::plan(&project, &clips, &|path| path.into(), &mut |_| true));
+                return match found.await.map_err(|e| ErrorData::internal_error(e.to_string(), None))? {
+                    Ok(Some((_, without))) if !without.is_empty() => {
+                        let without: Vec<_> = without.iter().map(|c| c.0.to_string()).collect();
+                        refuse(format!("no face was found in clip {}: frame it another way, and follow in the others", without.join(", ")))
+                    }
+                    Ok(Some((edit, _))) => self.propose_edit(&context, None, p.label, "Follow the face", edit),
+                    Ok(None) => refuse("it was stopped"),
+                    Err(why) => refuse(why),
+                };
+            }
             FramingParam::Fill => Framing::Fill { x: p.x.unwrap_or(0.5), y: p.y.unwrap_or(0.5) },
             FramingParam::Whole => Framing::Whole,
         };

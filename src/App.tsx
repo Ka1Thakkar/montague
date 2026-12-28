@@ -164,6 +164,8 @@ function App({ panel }: { panel?: Panel }) {
   const [exporting, setExporting] = useState<number | null>(null);
   /// Something to know that isn't wrong.
   const [notice, setNotice] = useState<string | null>(null);
+  /// How far looking for faces has got, from 0 to 1, while it goes on.
+  const [following, setFollowing] = useState<number | null>(null);
   const [exported, setExported] = useState<Exported | null>(null);
   /// Range marks (timeline seconds) and whether playback loops over them.
   const [marks, setMarks] = useShared<Marks>("marks", () => NO_MARKS);
@@ -571,6 +573,16 @@ function App({ panel }: { panel?: Panel }) {
     showCurrent();
     leave("new");
     invoke("project_edit", { edit: { kind: "addShort", name: null } }).catch(notLeft);
+  };
+  /// Has the framing of these clips go with the face, or stops looking.
+  const follow = (clips: number[] | null) => {
+    if (!clips) return void invoke("framing_follow_stop").catch(fail);
+    if (following !== null) return;
+    setNotice(null);
+    setFollowing(0);
+    invoke<number>("framing_follow", { clips })
+      .then((without) => without > 0 && setNotice(`${without === 1 ? "One clip has" : `${without} clips have`} no face to follow, and stayed as ${without === 1 ? "it was" : "they were"}.`), fail)
+      .finally(() => setFollowing(null));
   };
   /// Makes a short from the marked part of the full video.
   const makeShort = () => {
@@ -1126,6 +1138,7 @@ function App({ panel }: { panel?: Panel }) {
         }
       }),
     ];
+    unlisten.push(listen<number>("follow://progress", (e) => setFollowing((was) => (was === null ? null : e.payload))));
     // What is about all of Montague shows in the main window.
     if (main) unlisten.push(
       listen<string>("preview://error", (e) => setError(e.payload)),
@@ -1521,6 +1534,8 @@ function App({ panel }: { panel?: Panel }) {
               onSeek={seekTo}
               onTime={(clip) => invoke("card_time", { clip }).catch(fail)}
               onColourWords={(on) => invoke("subtitles_colour_words", { on }).catch(fail)}
+              following={following}
+              onFollow={follow}
               asked={asked}
               onProject={() => (main ? setDialog("project") : inMain("project_settings"))}
             />

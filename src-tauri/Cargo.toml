@@ -56,7 +56,8 @@ strip = true
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", features = ["NSView", "NSResponder", "NSWindow"] }
-objc2-foundation = { version = "0.3.2", features = ["NSGeometry"] }
+objc2-foundation = { version = "0.3.2", features = ["NSArray", "NSData", "NSDictionary", "NSError", "NSGeometry", "NSString"] }
+objc2-vision = { version = "0.3.2", default-features = false, features = ["std", "VNRequest", "VNRequestHandler", "VNObservation", "VNDetectFaceRectanglesRequest", "VNFaceObservationAccepting", "VNTypes", "objc2-core-foundation"] }
 # Transcribe on the GPU on Macs.
 whisper-rs = { version = "0.16", features = ["metal"] }
 
