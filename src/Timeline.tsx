@@ -4,6 +4,7 @@ import { Icon } from "./Icon";
 import { keyTimes, type Prop } from "./keys";
 import { onTime, position, usePlayback } from "./playback";
 import { Markers } from "./Markers";
+import { Recorded } from "./VoiceBar";
 import type { Span } from "./review";
 import type { Carried } from "./carry";
 import { joins, passages, suits, type Join } from "./transitions";
@@ -92,6 +93,8 @@ type Props = {
   solo: boolean;
   onDetach?: () => void;
   notice: ReactNode;
+  /// Where on the timeline a voice-over is being recorded from, seconds.
+  recording?: number;
 };
 
 /// What a track is for, as it's drawn: the footage (the lowest video track),
@@ -349,7 +352,7 @@ const TrackHead = memo(function TrackHead({ track, onEdit }: { track: Track; onE
   );
 });
 
-export function Timeline({ project, duration, fps, selection, onSelect, onSeek, onEdit, onTransition, marks, naming, onNaming, fitKey, cuts, changes, picture, dropAt, dropping, tabs, tools, solo, onDetach, notice }: Props) {
+export function Timeline({ project, duration, fps, selection, onSelect, onSeek, onEdit, onTransition, marks, naming, onNaming, fitKey, cuts, changes, picture, dropAt, dropping, tabs, tools, solo, onDetach, notice, recording }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const [pps, setPps] = useState(50);
@@ -913,6 +916,7 @@ export function Timeline({ project, duration, fps, selection, onSelect, onSeek, 
             </div>
           )}
           {lanes}
+          {recording !== undefined && <Recorded from={recording} pps={pps} left={HEAD} />}
           <div className="tl-playhead" ref={lineRef} style={{ left: HEAD }} />
           {dropping?.track === null && <div className="tl-snap" style={{ left: HEAD + dropping.at * pps }} />}
           {drag?.snap != null && <div className="tl-snap" style={{ left: HEAD + drag.snap * pps }} />}

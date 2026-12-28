@@ -33,6 +33,7 @@ import { Menu } from "./Menu";
 import { keyTimes, posed, type Prop } from "./keys";
 import { Placer } from "./Placer";
 import { isOwn } from "./Markers";
+import { useVoicing, VOICE, VoiceBar } from "./VoiceBar";
 import { WholePicture } from "./WholePicture";
 import { TitleMenu } from "./TitleMenu";
 import { refreshPictures, retryMedia } from "./clipMedia";
@@ -77,7 +78,7 @@ const PAGE_KEY = "montague.page";
 type Page = "script" | "edit";
 /// Menu actions that act on the timeline; on the Script page they'd change
 /// something out of sight, so they wait for the Edit page.
-const TIMELINE_ACTIONS = new Set(["import_on_top", "add_title", "make_subtitles", "split", "delete", "ripple_delete", "detach_sound", "freeze", "keyframe", "next_keyframe", "previous_keyframe", "nudge_left", "nudge_right", "slip_left", "slip_right", "add_marker", "next_marker", "previous_marker", "paste_insert", "duplicate", "mark_in", "mark_out", "clear_marks", "go_in", "go_out", "toggle_loop", "toggle_safe_areas", "new_short", "make_short", "delete_short"]);
+const TIMELINE_ACTIONS = new Set(["import_on_top", "add_title", "voice_over", "make_subtitles", "split", "delete", "ripple_delete", "detach_sound", "freeze", "keyframe", "next_keyframe", "previous_keyframe", "nudge_left", "nudge_right", "slip_left", "slip_right", "add_marker", "next_marker", "previous_marker", "paste_insert", "duplicate", "mark_in", "mark_out", "clear_marks", "go_in", "go_out", "toggle_loop", "toggle_safe_areas", "new_short", "make_short", "delete_short"]);
 
 /// Menu actions that open something over the main window's page.
 const DIALOG_ACTIONS = new Set(["export", "project_settings", "settings"]);
@@ -186,11 +187,14 @@ function App({ panel }: { panel?: Panel }) {
   const [settings, setSettings] = useState<Section | null>(null);
   /// A dialog over the page.
   const [dialog, setDialog] = useState<"export" | "project" | "palette" | null>(null);
+  /// The voice-over bar is open, and what is being recorded.
+  const [voiceShown, setVoiceShown] = useShared("voice.shown", false);
+  const [voicing, setVoicing] = useVoicing();
   /// Something is over the main window's page: edits wait until it's closed.
   const [covered, setCovered] = useShared("covered", false);
   useEffect(() => {
-    if (main) setCovered(settings !== null || dialog !== null);
-  }, [main, settings, dialog, setCovered]);
+    if (main) setCovered(settings !== null || dialog !== null || voicing !== null);
+  }, [main, settings, dialog, voicing, setCovered]);
   const [docks, setDocks] = useShared<Docks>("docks", loadDocks);
   /// The window the preview picture is in.
   const [previewHost, setPreviewHost] = useState("main");
@@ -211,6 +215,10 @@ function App({ panel }: { panel?: Panel }) {
   const agentDetached = away.includes("agent");
   // With the script in a window of its own, the main one is for the edit.
   const scriptAway = away.includes("script");
+  // A window closed while recording in it has kept what there was.
+  useEffect(() => {
+    if (main && voicing && voicing.window !== "main" && !away.some((w) => w === voicing.window)) setVoicing(null);
+  }, [main, voicing, away, setVoicing]);
   useEffect(() => {
     if (scriptAway) setPage("edit");
     else if (main && scriptPlace) setPage("script");
@@ -397,28 +405,29 @@ function App({ panel }: { panel?: Panel }) {
     // The marks are on the timeline as it is.
     const start = proposedShown ? 0 : (marks.in ?? 0);
     const end = proposedShown ? shownDuration : Math.min(marks.out ?? shownDuration, shownDuration);
-    const range = looping && end > start ? [start, end] : null;
+    const range = looping && !voicing && end > start ? [start, end] : null;
     invoke("preview_set_loop", { range }).catch(fail);
-  }, [main, looping, marks, shownDuration, proposedShown, fail]);
+  }, [main, looping, voicing === null, marks, shownDuration, proposedShown, fail]);
 
   useEffect(() => {
     if (main) invoke("proxy_set_enabled", { enabled: useProxies }).catch(fail);
   }, [main, useProxies, fail]);
 
   useEffect(() => {
-    if (main) invoke("preview_set_speed", { speed }).catch(fail);
-  }, [main, speed, fail]);
+    if (main) invoke("preview_set_speed", { speed: voicing ? 1 : speed }).catch(fail);
+  }, [main, speed, voicing === null, fail]);
 
   // The backend only knows one number: mute is volume 0.
+  const silenced = voicing?.mute ?? false;
   useEffect(() => {
     if (!main) return;
-    invoke("preview_set_volume", { volume: audio.muted ? 0 : audio.volume }).catch(fail);
+    invoke("preview_set_volume", { volume: audio.muted || silenced ? 0 : audio.volume }).catch(fail);
     try {
       localStorage.setItem(AUDIO_PREFS_KEY, JSON.stringify(audio));
     } catch {
       // Not remembered across launches; still applied.
     }
-  }, [main, audio, fail]);
+  }, [main, audio, silenced, fail]);
 
   // Unmuting from a volume of 0 would stay silent, so restore full volume.
   const toggleMute = useCallback(
@@ -962,6 +971,14 @@ function App({ panel }: { panel?: Panel }) {
       fail(e);
     });
   };
+  /// Opens the voice-over bar, or with it open, records or stops.
+  const voiceOver = () => {
+    if (!main && panel !== "timeline") return inMain("voice_over");
+    if (main && away.includes("timeline")) openPanel("timeline");
+    if (voiceShown) return void emit(VOICE).catch(fail);
+    showCurrent();
+    setVoiceShown(true);
+  };
   const toMarker = (step: 1 | -1) => {
     const { shown, fps } = latest.current;
     if (!shown) return;
@@ -969,6 +986,7 @@ function App({ panel }: { panel?: Panel }) {
     const times = shown.markers.flatMap((m) => markerTimes(shown, m).map(secs)).filter((t) => (t - now) * step > 0.51 / fps);
     if (times.length) latest.current.seekTo(step > 0 ? Math.min(...times) : Math.max(...times));
   };
+  const onTake = useCallback((clip: number) => setSelection(new Set([clip])), [setSelection]);
   const detachSound = () => edit({ kind: "detachSound", clips: selected() });
   // While the script editor has focus, Undo and Redo are its own: finer
   // steps than the project's, and they never touch the timeline.
@@ -1059,6 +1077,7 @@ function App({ panel }: { panel?: Panel }) {
     slip_left: () => nudge(-1, true),
     slip_right: () => nudge(1, true),
     add_marker: addMarker,
+    voice_over: voiceOver,
     next_marker: () => toMarker(1),
     previous_marker: () => toMarker(-1),
     copy,
@@ -1133,8 +1152,8 @@ function App({ panel }: { panel?: Panel }) {
       .then((w) => w?.setFocus())
       .catch(fail);
   };
-  const latest = useRef({ shown, nudge, snapshot, selection, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, writing, useProxies, safeAreas, settings, dialog, covered, proposedShown, reviewKey, playable, shownDuration, left, opening, openTimeline, marked, making, cameFrom });
-  latest.current = { shown, nudge, snapshot, selection, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, writing, useProxies, safeAreas, settings, dialog, covered, proposedShown, reviewKey, playable, shownDuration, left, opening, openTimeline, marked, making, cameFrom };
+  const latest = useRef({ voicing, shown, nudge, snapshot, selection, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, writing, useProxies, safeAreas, settings, dialog, covered, proposedShown, reviewKey, playable, shownDuration, left, opening, openTimeline, marked, making, cameFrom });
+  latest.current = { voicing, shown, nudge, snapshot, selection, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, writing, useProxies, safeAreas, settings, dialog, covered, proposedShown, reviewKey, playable, shownDuration, left, opening, openTimeline, marked, making, cameFrom };
 
   useEffect(() => {
     const changes = listen<Snapshot>("project://changed", (e) => applySnapshot(e.payload));
@@ -1164,7 +1183,9 @@ function App({ panel }: { panel?: Panel }) {
       // Those the backend sends this window, not the ones for another.
       getCurrentWindow().listen<string>("menu", (e) => {
         if (!main && DIALOG_ACTIONS.has(e.payload)) return inMain(e.payload);
-        if (!main && latest.current.covered) return;
+        // Only its own command stops it.
+        if (latest.current.voicing && e.payload !== "voice_over") return;
+        if (!main && latest.current.covered && !latest.current.voicing) return;
         if (latest.current.writing && TIMELINE_ACTIONS.has(e.payload)) return;
         // Settings sits over the page; edits wait until it's closed.
         if (latest.current.dialog && e.payload !== "palette") return;
@@ -1200,6 +1221,11 @@ function App({ panel }: { panel?: Panel }) {
         setError(e.payload);
       }),
       getCurrentWindow().onCloseRequested(async (e) => {
+        if (latest.current.voicing) {
+          e.preventDefault();
+          setError("Stop recording before closing Montague.");
+          return;
+        }
         if (latest.current.exporting !== null) {
           const stop = await ask("An export is still running. Quitting stops it and leaves no file. Quit anyway?", {
             title: "Export running",
@@ -1602,6 +1628,7 @@ function App({ panel }: { panel?: Panel }) {
               onProject={() => (main ? setDialog("project") : inMain("project_settings"))}
             />
   );
+  const hasClip = (id: number) => !!project?.tracks.some((t) => t.clips.some((c) => c.id === id));
   const timelinePanel = (
 <section className="timeline-pane" aria-label="Timeline">
             {snapshot && shown && (
@@ -1660,6 +1687,9 @@ function App({ panel }: { panel?: Panel }) {
                     </button>
                     <span className="divider" />
                     <TitleMenu disabled={!project || proposedShown} onAdd={addTitle} />
+                    <button className="ghost" onClick={() => (voiceShown ? setVoiceShown(false) : voiceOver())} aria-pressed={voiceShown} title="Record a voice-over while the timeline plays (⇧⌘R)">
+                      <Icon name="speech" /> Voice-over
+                    </button>
                     <Menu
                       label={
                         <>
@@ -1709,8 +1739,12 @@ function App({ panel }: { panel?: Panel }) {
                     </Menu>
                   </>
                 }
-                notice={
-                  making ? (
+                recording={voicing?.count === 0 ? voicing.from : undefined}
+                notice={<>
+                  {voiceShown && (
+                    <VoiceBar key={`${session}`} fps={fps} end={duration} has={hasClip} onReady={() => !showCurrent()} onSeek={seekTo} onTake={onTake} onClose={() => setVoiceShown(false)} onError={fail} />
+                  )}
+                  {making ? (
                     <NewShortBar changeset={making} onKeep={() => keepShort(making).catch(fail)} onReject={() => invoke("changeset_reject", { id: making.id }).catch(fail)} onHide={() => showCurrent()} />
                   ) : review && (
                     <ReviewBar
@@ -1720,8 +1754,8 @@ function App({ panel }: { panel?: Panel }) {
                       onShow={showReview}
                       onHide={() => hideReview(review.changeset.id)}
                     />
-                  )
-                }
+                  )}
+                </>}
               />
             )}
             <Meters />
@@ -1765,12 +1799,16 @@ function App({ panel }: { panel?: Panel }) {
         </div>
       );
 
+  // Nothing but the bar can be pressed while recording.
+  const cover = voicing && <div className="voice-cover" />;
+
   if (panel)
     return (
       <div className="app solo" ref={root}>
         {panel === "timeline" ? timelinePanel : panel === "inspector" ? inspectorPanel : panel === "script" ? scriptPage : mediaPanel}
         {ghost}
         {palette}
+        {cover}
         {toast}
       </div>
     );
@@ -1911,6 +1949,11 @@ function App({ panel }: { panel?: Panel }) {
                 )}
                 {wholePicture && playable && !proposedShown && view.zoom === 1 && previewHost === "main" && project && (
                   <WholePicture project={project} chosen={only?.id ?? null} fps={fps} tried={tried} onTry={attempt} onPlace={(clip, change) => place([clip], change)} />
+                )}
+                {voicing && voicing.count > 0 && previewHost === "main" && (
+                  <b className="voice-count" key={voicing.count} aria-hidden>
+                    {voicing.count}
+                  </b>
                 )}
                 {previewHost !== "main" && (
                   <div className="away">
@@ -2061,6 +2104,7 @@ function App({ panel }: { panel?: Panel }) {
         />
       )}
 
+      {cover}
       {toast}
     </div>
   );

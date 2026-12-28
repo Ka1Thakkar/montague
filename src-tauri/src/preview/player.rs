@@ -15,7 +15,7 @@ use super::audio::{Audio, Volume};
 use super::decode;
 use super::timeline_audio::TimelineAudio;
 use super::timeline_video::{MediaPaths, TimelineVideo};
-use super::{FrameSlot, Picture, RenderMsg, Trying};
+use super::{FrameSlot, Heard, Picture, RenderMsg, Trying};
 use crate::project::{ClipId, Project};
 
 pub enum PlayerCmd {
@@ -89,6 +89,7 @@ struct Player<R: tauri::Runtime> {
     generation: Arc<AtomicU64>,
     video: Option<TimelineVideo>,
     audio: Audio,
+    heard: Arc<Heard>,
     playing: bool,
     /// Playback speed while playing: 1 normally, negative backwards.
     rate: f64,
@@ -132,6 +133,11 @@ impl<R: tauri::Runtime> Player<R> {
         let _ = self.render.send(RenderMsg::FrameReady);
         if report || self.last_position_event.elapsed() >= POSITION_INTERVAL {
             self.report_position();
+        }
+        if self.playing && self.rate == 1.0 {
+            let now = Instant::now();
+            let time = self.audio.clock(now).unwrap_or_else(|| self.anchor.1 + now.saturating_duration_since(self.anchor.0).as_secs_f64());
+            self.heard.set(now, time);
         }
         if self.playing && self.last_levels_event.elapsed() >= LEVELS_INTERVAL {
             self.last_levels_event = Instant::now();
@@ -588,6 +594,7 @@ pub fn run(
     slot: Arc<FrameSlot>,
     generation: Arc<AtomicU64>,
     volume: Arc<Volume>,
+    heard: Arc<Heard>,
     app: AppHandle,
 ) {
     if let Err(e) = decode::init() {
@@ -601,6 +608,7 @@ pub fn run(
         generation,
         video: None,
         audio: Audio::start(volume),
+        heard,
         playing: false,
         rate: 1.0,
         speed: 1.0,
@@ -636,6 +644,7 @@ mod tests {
             generation: Arc::default(),
             video: None,
             audio: Audio::disabled(),
+            heard: Arc::default(),
             playing: false,
             rate: 1.0,
             speed: 1.0,

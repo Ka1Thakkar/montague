@@ -32,6 +32,7 @@ mod macos;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -166,6 +167,17 @@ impl FrameSlot {
     }
 }
 
+/// A moment while the timeline last played at normal speed, and the timeline
+/// second heard then.
+#[derive(Default)]
+pub struct Heard(Mutex<Option<(Instant, f64)>>);
+
+impl Heard {
+    fn set(&self, at: Instant, time: f64) {
+        *self.0.lock().unwrap() = Some((at, time));
+    }
+}
+
 pub struct Preview {
     player: Mutex<Sender<PlayerCmd>>,
     render: Mutex<Sender<RenderMsg>>,
@@ -174,6 +186,7 @@ pub struct Preview {
     /// Read by the audio callback directly, so changing it never interrupts
     /// the player (or cancels a seek).
     volume: Arc<Volume>,
+    heard: Arc<Heard>,
     /// The window the picture is in: `main`, or [`PREVIEW_WINDOW`] when it
     /// has been detached.
     host: Mutex<String>,
@@ -193,6 +206,22 @@ impl Preview {
     /// media files; `None` goes back to the media files.
     pub fn set_media_paths(&self, paths: Option<timeline_video::MediaPaths>) -> Result<(), String> {
         self.send(PlayerCmd::SetMediaPaths(paths))
+    }
+
+    /// Plays from timeline time `at`.
+    pub fn play_from(&self, at: f64) -> Result<(), String> {
+        self.player(PlayerCmd::Seek(at))?;
+        self.player(PlayerCmd::Play)
+    }
+
+    pub fn pause(&self) -> Result<(), String> {
+        self.player(PlayerCmd::Pause)
+    }
+
+    /// A moment while it last played at normal speed, and the timeline second
+    /// heard then.
+    pub fn heard(&self) -> Option<(Instant, f64)> {
+        *self.heard.0.lock().unwrap()
     }
 
     /// Sends a command that supersedes any seek underway.
@@ -216,15 +245,17 @@ pub fn setup(app: &AppHandle) -> Result<(), String> {
     let slot = Arc::new(FrameSlot::default());
     let generation = Arc::new(AtomicU64::new(0));
     let volume = Arc::new(Volume::default());
+    let heard = Arc::new(Heard::default());
 
     let player_app = app.clone();
     let player_render = render_tx.clone();
     let player_slot = slot.clone();
     let player_generation = generation.clone();
     let player_volume = volume.clone();
+    let player_heard = heard.clone();
     std::thread::Builder::new()
         .name("preview-player".into())
-        .spawn(move || player::run(player_rx, player_render, player_slot, player_generation, player_volume, player_app))
+        .spawn(move || player::run(player_rx, player_render, player_slot, player_generation, player_volume, player_heard, player_app))
         .map_err(|e| e.to_string())?;
 
     app.manage(Preview {
@@ -232,6 +263,7 @@ pub fn setup(app: &AppHandle) -> Result<(), String> {
         render: Mutex::new(render_tx),
         generation,
         volume,
+        heard,
         host: Mutex::new("main".into()),
     });
 

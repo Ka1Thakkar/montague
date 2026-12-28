@@ -20,6 +20,7 @@ pub mod script;
 mod scripts;
 mod speech;
 mod subtitles;
+pub mod voice;
 mod windows;
 mod workspace;
 
@@ -75,6 +76,7 @@ pub fn run() {
             agents::setup(app.handle())?;
             windows::setup(app.handle())?;
             app.manage(follow::Following::default());
+            app.manage(voice::Voice::default());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -121,6 +123,11 @@ pub fn run() {
             follow::framing_follow,
             follow::framing_follow_stop,
             beats::card_time,
+            voice::voice_inputs,
+            voice::voice_open,
+            voice::voice_close,
+            voice::voice_start,
+            voice::voice_stop,
             workspace::project_undo,
             workspace::project_redo,
             workspace::project_export,
