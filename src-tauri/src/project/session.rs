@@ -373,6 +373,9 @@ pub enum Edit {
         hidden: Option<bool>,
         #[serde(default)]
         locked: Option<bool>,
+        /// As [`Track::duck`].
+        #[serde(default)]
+        duck: Option<f64>,
     },
 }
 
@@ -1306,12 +1309,16 @@ pub(super) fn edit_ops(project: &Project, edit: &Edit) -> Result<(&'static str, 
         Edit::Follow { faces } => ("Follow the Face", follow_faces(project, faces)?),
         Edit::RenameShort { short, name } => ("Rename Short", rename_short(project, *short, name)?),
         Edit::RemoveShort { short } => ("Delete Short", remove_short(project, *short)?),
-        Edit::SetTrack { track, name, muted, hidden, locked } => {
+        Edit::SetTrack { track, name, muted, hidden, locked, duck } => {
             let t = project.track(*track).ok_or(EditError::UnknownTrack(*track))?;
             let name = name.as_deref().map(str::trim).filter(|n| !n.is_empty()).unwrap_or(&t.name).to_string();
             let (muted, hidden, locked) = (muted.unwrap_or(t.muted), hidden.unwrap_or(t.hidden), locked.unwrap_or(t.locked));
-            let same = (&name, muted, hidden, locked) == (&t.name, t.muted, t.hidden, t.locked);
-            let op = Op::SetTrack { id: t.id, name, muted, hidden, locked };
+            if duck.is_some_and(|d| !d.is_finite()) {
+                return Err(SessionError::Nothing("how much to lower a track by must be a number"));
+            }
+            let duck = duck.map_or(t.duck, |d| d.clamp(0.0, Track::MOST_DUCK));
+            let same = (&name, muted, hidden, locked, duck) == (&t.name, t.muted, t.hidden, t.locked, t.duck);
+            let op = Op::SetTrack { id: t.id, name, muted, hidden, locked, duck };
             ("Change Track", if same { Vec::new() } else { vec![op] })
         }
     };

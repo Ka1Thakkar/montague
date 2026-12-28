@@ -230,7 +230,7 @@ fn only_what_is_heard_gets_lines() {
     let mut f = film();
     f.update(false);
     let track = f.project().tracks.iter().find(|t| t.name == "V1").unwrap().id;
-    let mute = |on| Edit::SetTrack { track, name: None, muted: Some(on), hidden: None, locked: None };
+    let mute = |on| Edit::SetTrack { track, name: None, muted: Some(on), hidden: None, locked: None, duck: None };
     f.edit(mute(true));
     assert_eq!(f.update(false), (7, 0));
     f.edit(mute(false));

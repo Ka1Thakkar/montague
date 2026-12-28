@@ -673,3 +673,66 @@ fn a_whole_picture_is_over_a_blurred_copy() {
     let filled = see(&s);
     is(filled(20), [128, 64, 0], "filled, there is no copy");
 }
+
+#[test]
+fn an_export_is_as_loud_as_asked() {
+    use montague_lib::export::Loudness;
+    use montague_lib::lufs::Meter;
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    // Mostly quiet noise, with claps far above it that have to be kept down.
+    // Not much of it is high, as AAC would leave that out.
+    let path = dir().join("claps.mkv");
+    let status = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=30"])
+        .args(["-f", "lavfi", "-i", "aevalsrc=(0.06+0.8*lt(mod(t\\,1)\\,0.01))*(2*random(0)-1):s=48000,lowpass=5000", "-t", "4"])
+        .args(["-c:v", "libx264", "-preset", "ultrafast", "-c:a", "pcm_s16le"])
+        .arg(&path)
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success());
+    let mut project = project(&path);
+    let track = project.tracks[0].id;
+    for clip in project.tracks[0].clips.clone() {
+        project.apply(Op::RemoveClip { id: clip.id }).unwrap();
+    }
+    let media = *project.media.keys().next().unwrap();
+    let clip = Clip { id: ClipId(project.new_id()), media, start: Time::ZERO, source_in: Time::ZERO, duration: secs(4.0), sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, card: None, scene: None, enter: None, exit: None, speed: Default::default(), keys: Default::default(), spoken: None, cue: None };
+    project.apply(Op::AddClip { track, clip }).unwrap();
+    let project = Arc::new(project);
+    let measured = |options: Options, name: &str| {
+        let out = dir().join(name);
+        let mut last = 0.0;
+        export(project.clone(), &out, &options, &mut |f| {
+            assert!(f >= last, "progress went back from {last} to {f}");
+            last = f;
+            true
+        })
+        .unwrap();
+        assert!((last - 1.0).abs() < 1e-9);
+        let (mut sound, _) = AudioDecoder::open_aligned(&out, RATE, 2).unwrap().expect("the file has sound");
+        let (mut meter, mut mix) = (Meter::new(RATE, 2), Vec::new());
+        while sound.read(&mut mix).unwrap() {}
+        meter.push(&mix);
+        (meter.loudness().unwrap(), 20.0 * meter.peak().log10())
+    };
+    let wav = |loudness, from| Options { format: Format::Wav, loudness, from, ..Options::default() };
+    let (as_mixed, _) = measured(wav(Loudness::AsMixed, None), "as-mixed.wav");
+    assert!(as_mixed < -20.0, "{as_mixed}");
+    for (loudness, want) in [(Loudness::Online, -14.0), (Loudness::Podcast, -16.0), (Loudness::Tv, -23.0)] {
+        for from in [None, Some(1.5)] {
+            let (got, peak) = measured(wav(loudness, from), "level.wav");
+            assert!((got - want).abs() < 0.5, "{loudness:?} from {from:?}: {got}");
+            assert!(peak < -0.9, "{loudness:?} peaks at {peak}");
+        }
+    }
+    let (got, _) = measured(Options { loudness: Loudness::Online, quality: Quality::Small, ..Options::default() }, "level.mp4");
+    assert!((got + 14.0).abs() < 0.7, "in a video: {got}");
+
+    // Stopping while it is still listening leaves nothing behind.
+    let out = dir().join("stopped.wav");
+    assert!(matches!(export(project.clone(), &out, &wav(Loudness::Online, None), &mut |_| false), Err(ExportError::Cancelled)));
+    assert!(!out.exists());
+}

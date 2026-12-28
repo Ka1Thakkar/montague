@@ -1161,6 +1161,10 @@ pub struct SetTrack {
     muted: Option<bool>,
     /// Hides a video track's picture.
     hidden: Option<bool>,
+    /// Lowers the track's sound by this many decibels whenever other tracks
+    /// are heard, and brings it back in their longer pauses: 12 suits music
+    /// under speech. 0 turns it off; 40 is the most.
+    duck: Option<f64>,
     label: Option<String>,
 }
 
@@ -1566,6 +1570,11 @@ fn describe_card(project: &Project, track: &crate::project::Track, clip: &crate:
     value
 }
 
+fn keyframes(clip: &crate::project::Clip) -> serde_json::Value {
+    let of = |keys: &[crate::project::Key]| keys.iter().map(|k| json!({ "at": secs(k.at), "value": k.value, "ease": k.ease })).collect::<Vec<_>>();
+    clip.keys.iter().map(|(prop, keys)| json!({ "property": prop, "keyframes": of(keys) })).collect()
+}
+
 /// `value` without what is null: with a lot of clips, that is much of it.
 fn given(mut value: serde_json::Value) -> serde_json::Value {
     if let Some(fields) = value.as_object_mut() {
@@ -1613,6 +1622,7 @@ fn describe(project: &Project) -> serde_json::Value {
             "muted": t.muted,
             "hidden": t.hidden,
             "locked": t.locked,
+            "duck": t.duck,
             // Many, and all alike: get_subtitles lists them.
             "subtitles": t.subtitles.as_ref().map(|s| json!({ "lines": t.clips.len(), "look": s.title, "picture": s.placement, "colourWords": s.colour_words })),
             "clips": t.clips.iter().enumerate().filter(|_| t.subtitles.is_none()).map(|(i, c)| given(json!({
@@ -1634,10 +1644,7 @@ fn describe(project: &Project) -> serde_json::Value {
                 "fadeOut": secs(c.level.fade_out),
                 "picture": (t.kind == TrackKind::Video && c.placement != Placement::default()).then_some(c.placement),
                 "colour": (t.kind == TrackKind::Video && !c.grade.is_neutral()).then_some(&c.grade),
-                "keyframes": (!c.keys.is_empty()).then(|| c.keys.iter().map(|(prop, keys)| json!({
-                    "property": prop,
-                    "keyframes": keys.iter().map(|k| json!({ "at": secs(k.at), "value": k.value, "ease": k.ease })).collect::<Vec<_>>(),
-                })).collect::<Vec<_>>()),
+                "keyframes": (!c.keys.is_empty()).then(|| keyframes(c)),
                 "transitionIn": t.entering(i).as_ref().map(transition),
                 "transitionOut": t.leaving(i).as_ref().map(transition),
             }))).collect::<Vec<_>>(),
@@ -2594,7 +2601,7 @@ impl Tools {
         self.propose_edit(&context, None, p.label, "Move", Edit::Move { clips, by: p.by, track: p.track.map(TrackId) })
     }
 
-    #[tool(description = "Propose changing how loud clips are: their volume in decibels, and fades at their ends, such as music brought down under speech or faded out at the end.")]
+    #[tool(description = "Propose changing how loud clips are: their volume in decibels, and fades at their ends, such as music faded out at the end. For music that drops by itself under speech, set its track's duck with set_track.")]
     fn set_volume(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<SetVolume>) -> Result<CallToolResult, ErrorData> {
         let clips = p.clips.into_iter().map(ClipId).collect();
         self.propose_edit(&context, None, p.label, "Change volume", Edit::SetLevel { clips, gain: p.volume, fade_in: p.fade_in, fade_out: p.fade_out, at: None })
@@ -2608,7 +2615,7 @@ impl Tools {
         self.propose_edit(&context, None, p.label, "Change the picture", Edit::Place { clips, change, reset: p.reset, at: None })
     }
 
-    #[tool(description = "Propose making something about clips change as they play, with keyframes: a slow push in (scale 1 to 1.15), a pan, a title that slides in, a picture that fades, music that dips under speech. It holds its first value before the first keyframe and its last after the last. set_picture, set_colour and set_volume take a property's keyframes off when they set it. Check it with get_frames at a few times.")]
+    #[tool(description = "Propose making something about clips change as they play, with keyframes: a slow push in (scale 1 to 1.15), a pan, a title that slides in, a picture that fades, music that swells. It holds its first value before the first keyframe and its last after the last. set_picture, set_colour and set_volume take a property's keyframes off when they set it. Check it with get_frames at a few times.")]
     fn animate(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<Animate>) -> Result<CallToolResult, ErrorData> {
         let clips = p.clips.into_iter().map(ClipId).collect();
         let key = |k: KeyframeParam| NewKey { at: k.at, value: k.value, ease: k.ease };
@@ -2941,9 +2948,9 @@ impl Tools {
         self.propose_edit(&context, p.short, p.label, "Freeze frame", Edit::Freeze { at: p.at, length: p.length, clip: p.clip.map(ClipId) })
     }
 
-    #[tool(description = "Propose renaming a track, muting its sound or hiding its picture. Only the user locks and unlocks tracks; what is on a locked track can't be changed.")]
+    #[tool(description = "Propose renaming a track, muting its sound, hiding its picture, or having its sound drop by itself while other tracks are heard, as music does under speech. Only the user locks and unlocks tracks; what is on a locked track can't be changed.")]
     fn set_track(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<SetTrack>) -> Result<CallToolResult, ErrorData> {
-        let edit = Edit::SetTrack { track: TrackId(p.track), name: p.name, muted: p.muted, hidden: p.hidden, locked: None };
+        let edit = Edit::SetTrack { track: TrackId(p.track), name: p.name, muted: p.muted, hidden: p.hidden, locked: None, duck: p.duck };
         self.propose_edit(&context, None, p.label, "Change a track", edit)
     }
 

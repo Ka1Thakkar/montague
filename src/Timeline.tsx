@@ -8,7 +8,7 @@ import { Recorded } from "./VoiceBar";
 import type { Span } from "./review";
 import type { Carried } from "./carry";
 import { joins, passages, suits, type Join } from "./transitions";
-import { isDrawn, baseName, Clip, clipName, sourceOut, speedName, speedOf, type Cut, type Edit, filled, FLICKS_PER_SECOND, markerTimes, type Media, Project, secs, Track } from "./project";
+import { DUCK, isDrawn, baseName, Clip, clipName, sourceOut, speedName, speedOf, type Cut, type Edit, filled, FLICKS_PER_SECOND, markerTimes, type Media, Project, secs, Track } from "./project";
 
 /// Width of the track name column, px.
 const HEAD = 128;
@@ -300,7 +300,7 @@ const TrackHead = memo(function TrackHead({ track, onEdit }: { track: Track; onE
   const [name, setName] = useState<string | null>(null);
   /// The change was given up with Escape.
   const left = useRef(false);
-  const set = (change: { name?: string; muted?: boolean; hidden?: boolean; locked?: boolean }) =>
+  const set = (change: { name?: string; muted?: boolean; hidden?: boolean; locked?: boolean; duck?: number }) =>
     onEdit({ kind: "setTrack", track: track.id, ...change });
   const rename = () => {
     const next = name?.trim();
@@ -338,6 +338,16 @@ const TrackHead = memo(function TrackHead({ track, onEdit }: { track: Track; onE
       {track.kind === "video" && (
         <button aria-pressed={track.hidden} aria-label={`Hide ${track.name}`} title={track.hidden ? "Show its picture" : "Hide its picture"} onClick={() => set({ hidden: !track.hidden })}>
           <Icon name={track.hidden ? "hidden" : "eye"} />
+        </button>
+      )}
+      {track.kind === "audio" && (
+        <button
+          aria-pressed={!!track.duck}
+          aria-label={`Lower ${track.name} under other sound`}
+          title={track.duck ? `Drops by ${track.duck} dB while other tracks are heard. Press to stop.` : "Lower it while other tracks are heard, such as music under speech"}
+          onClick={() => set({ duck: track.duck ? 0 : DUCK })}
+        >
+          <Icon name="duck" />
         </button>
       )}
       {!track.subtitles && (

@@ -152,7 +152,7 @@ fn takes_go_beside_what_is_there_and_never_over_it() {
     assert_eq!(sound(&s)[1].name, "A2");
     // Not where it wouldn't be heard, and past the end of the video is fine.
     for t in sound(&s).iter().map(|t| t.id).collect::<Vec<_>>() {
-        s.edit(&Edit::SetTrack { track: t, name: None, muted: Some(true), hidden: None, locked: None }).unwrap();
+        s.edit(&Edit::SetTrack { track: t, name: None, muted: Some(true), hidden: None, locked: None, duck: None }).unwrap();
     }
     take(&mut s, "end.wav", 19.0);
     assert_eq!(sound(&s).len(), 3);

@@ -138,7 +138,13 @@ export type GradeChange = Partial<Omit<Grade, "lut">> & { lut?: Grade["lut"] | n
 /// How loud a clip is: decibels (-60 is silent), and fades in flicks.
 export type Level = { gain: number; fadeIn: number; fadeOut: number };
 export type TrackKind = "video" | "audio";
-export type Track = { id: number; kind: TrackKind; name: string; muted: boolean; hidden: boolean; locked: boolean; clips: Clip[]; subtitles?: SubtitlesLook };
+/// How far a track is lowered to begin with, and the most, dB.
+export const DUCK = 12;
+export const MOST_DUCK = 40;
+export type Track = { id: number; kind: TrackKind; name: string; muted: boolean; hidden: boolean; locked: boolean;
+  /// How much its sound drops while other tracks are heard, dB. None for 0.
+  duck?: number;
+  clips: Clip[]; subtitles?: SubtitlesLook };
 /// How all the lines of a subtitles track look.
 export type SubtitlesLook = { title: Title; placement: Placement; colourWords?: boolean; skipped?: Stretch[] };
 /// A clip on the clipboard, and the track it came from.
@@ -295,7 +301,7 @@ export type Edit =
   | { kind: "paste"; clips: Copied[]; at: number; insert: boolean }
   | { kind: "addTrack"; track: TrackKind }
   | { kind: "removeTrack"; track: number }
-  | { kind: "setTrack"; track: number; name?: string; muted?: boolean; hidden?: boolean; locked?: boolean }
+  | { kind: "setTrack"; track: number; name?: string; muted?: boolean; hidden?: boolean; locked?: boolean; duck?: number }
   /// A new, empty short, which is opened.
   | { kind: "addShort"; name: string | null }
   | { kind: "renameShort"; short: number; name: string }

@@ -986,7 +986,7 @@ fn a_locked_track_stays_put_and_refuses_edits() {
     s.import(&[video("a", 10.0), music("song", 10.0)]).unwrap();
     let audio = track(s.project(), TrackKind::Audio, 0).id;
     let song = clip_ids(s.project(), TrackKind::Audio)[0];
-    let lock = |locked| Edit::SetTrack { track: audio, name: None, muted: None, hidden: None, locked: Some(locked) };
+    let lock = |locked| Edit::SetTrack { track: audio, name: None, muted: None, hidden: None, locked: Some(locked), duck: None };
     s.edit(&lock(true)).unwrap();
     s.edit(&Edit::Split { at: 4.0, clips: vec![] }).unwrap();
     let head = clip_ids(s.project(), TrackKind::Video)[0];
@@ -1021,7 +1021,7 @@ fn tracks_are_added_renamed_and_removed() {
     let names: Vec<String> = s.project().tracks.iter().map(|t| t.name.clone()).collect();
     assert_eq!(names, ["V2", "V1", "A1", "A2"]);
     let v2 = s.project().tracks[0].id;
-    s.edit(&Edit::SetTrack { track: v2, name: Some("  Titles ".into()), muted: Some(true), hidden: None, locked: None }).unwrap();
+    s.edit(&Edit::SetTrack { track: v2, name: Some("  Titles ".into()), muted: Some(true), hidden: None, locked: None, duck: None }).unwrap();
     assert_eq!((s.project().tracks[0].name.as_str(), s.project().tracks[0].muted), ("Titles", true));
     s.undo();
     assert_eq!((s.project().tracks[0].name.as_str(), s.project().tracks[0].muted), ("V2", false));
@@ -1430,7 +1430,7 @@ fn files_join_the_project_and_go_on_the_timeline_later() {
     let a1 = track(s.project(), TrackKind::Audio, 0).id;
     assert!(place(&mut s, song, Some(0.0), Some(v1), false).is_err(), "sound on a video track");
     assert!(place(&mut s, song, Some(f64::NAN), None, false).is_err());
-    s.edit(&Edit::SetTrack { track: a1, name: None, muted: None, hidden: None, locked: Some(true) }).unwrap();
+    s.edit(&Edit::SetTrack { track: a1, name: None, muted: None, hidden: None, locked: Some(true), duck: None }).unwrap();
     assert!(place(&mut s, song, Some(0.0), Some(a1), false).is_err(), "onto a locked track");
 }
 
@@ -1715,4 +1715,27 @@ fn markers_stay_with_the_footage() {
     // Backwards, at the very start.
     s.edit(&Edit::SetSpeed { clips: vec![clip], speed: None, reverse: Some(true), ripple: true }).unwrap();
     s.project().validate().unwrap();
+}
+
+#[test]
+fn how_far_a_track_is_lowered_is_saved_and_undone() {
+    let mut s = Session::default();
+    let track = s.project().tracks.iter().find(|t| t.kind == TrackKind::Audio).unwrap().id;
+    let duck = |s: &mut Session, by| s.edit(&Edit::SetTrack { track, name: None, muted: None, hidden: None, locked: None, duck: Some(by) });
+    let now = |s: &Session| s.project().track(track).unwrap().duck;
+    duck(&mut s, 12.0).unwrap();
+    assert_eq!(now(&s), 12.0);
+    duck(&mut s, 99.0).unwrap();
+    assert_eq!(now(&s), montague_lib::project::Track::MOST_DUCK);
+    duck(&mut s, -3.0).unwrap();
+    assert_eq!(now(&s), 0.0);
+    assert!(duck(&mut s, f64::NAN).is_err());
+    s.undo().unwrap();
+    s.undo().unwrap();
+    assert_eq!(now(&s), 12.0);
+    // Other switches leave it, and it is saved.
+    s.edit(&Edit::SetTrack { track, name: None, muted: Some(true), hidden: None, locked: None, duck: None }).unwrap();
+    let saved = serde_json::to_value(s.project()).unwrap();
+    let back: montague_lib::project::Project = serde_json::from_value(saved).unwrap();
+    assert_eq!(back.track(track).unwrap().duck, 12.0);
 }

@@ -55,6 +55,7 @@ const PATHS = {
   text: <path d="M3 5V3h10v2M8 3v10M6 13h4" />,
   sound: <path d="M2.5 6h2.5l3.5-3v10L5 10H2.5zM11 5.5a3.5 3.5 0 0 1 0 5" />,
   muted: <path d="M2.5 6h2.5l3.5-3v10L5 10H2.5zM11 6l3 4M14 6l-3 4" />,
+  duck: <path d="M2 4h3l2.2 7h2.6L12 4h2" />,
   eye: (
     <>
       <path d="M1.5 8S4 3.8 8 3.8 14.5 8 14.5 8 12 12.2 8 12.2 1.5 8 1.5 8z" />
