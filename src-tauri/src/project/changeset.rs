@@ -255,8 +255,8 @@ pub(crate) fn named_clips(edit: &Edit) -> Vec<ClipId> {
         Edit::Split { clips, .. } | Edit::Delete { clips, .. } | Edit::DetachSound { clips } | Edit::Move { clips, .. } | Edit::Slip { clips, .. } | Edit::Nudge { clips, .. } => {
             clips.clone()
         }
-        Edit::Trim { clip, .. } | Edit::PickFrame { clip, .. } | Edit::Roll { clip, .. } | Edit::SetScene { clip, .. } | Edit::MoveKeys { clip, .. } | Edit::SplitSubtitle { clip, .. } => vec![*clip],
-        Edit::SetLevel { clips, .. } | Edit::Place { clips, .. } | Edit::Frame { clips, .. } | Edit::Grade { clips, .. } | Edit::SetTitle { clips, .. } | Edit::SetCard { clips, .. } | Edit::SetLook { clips, .. } | Edit::SetTransition { clips, .. } | Edit::SetSpeed { clips, .. } | Edit::Key { clips, .. } | Edit::Unkey { clips, .. } | Edit::Ease { clips, .. } | Edit::Animate { clips, .. } | Edit::JoinSubtitles { clips } => clips.clone(),
+        Edit::Trim { clip, .. } | Edit::PickFrame { clip, .. } | Edit::InFront { clip } | Edit::Roll { clip, .. } | Edit::SetScene { clip, .. } | Edit::MoveKeys { clip, .. } | Edit::SplitSubtitle { clip, .. } => vec![*clip],
+        Edit::SetLevel { clips, .. } | Edit::Place { clips, .. } | Edit::Frame { clips, .. } | Edit::Grade { clips, .. } | Edit::CutOut { clips, .. } | Edit::SetTitle { clips, .. } | Edit::SetCard { clips, .. } | Edit::SetLook { clips, .. } | Edit::SetTransition { clips, .. } | Edit::SetSpeed { clips, .. } | Edit::Key { clips, .. } | Edit::Unkey { clips, .. } | Edit::Ease { clips, .. } | Edit::Animate { clips, .. } | Edit::JoinSubtitles { clips } => clips.clone(),
         Edit::WordSubtitles { lines } => lines.iter().map(|(id, _)| *id).collect(),
         Edit::Follow { faces } => faces.iter().map(|f| f.clip).collect(),
         Edit::ColourWords { words, .. } => words.iter().map(|(id, _)| *id).collect(),
@@ -316,7 +316,7 @@ fn fill(project: &Project, marker: MarkerId, media: MediaId, from: f64) -> Resul
     if duration <= Time::ZERO {
         return Err(SessionError::Nothing("the file ends before then"));
     }
-    let clip = Clip { id: ClipId(project.new_id()), media, start: at, source_in, duration, sound: false, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, card: None, scene: None, enter: None, exit: None, speed: Default::default(), keys: Default::default(), spoken: None, cue: None };
+    let clip = Clip { id: ClipId(project.new_id()), media, start: at, source_in, duration, sound: false, level: Default::default(), placement: Default::default(), grade: Default::default(), cut_out: None, title: None, card: None, scene: None, enter: None, exit: None, speed: Default::default(), keys: Default::default(), spoken: None, cue: None };
     Ok(vec![Op::AddClip { track: video[0].id, clip }])
 }
 
@@ -357,7 +357,7 @@ fn place(project: &Project, media: MediaId, ranges: &[(f64, f64)], marks: &[Mark
                 Op::SetClip { track, clip: Clip { duration: to - c.source_in, ..c } }
             }
             _ => {
-                let clip = Clip { id: ClipId(scratch.new_id()), media, start: at, source_in: from, duration: to - from, sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, card: None, scene: None, enter: None, exit: None, speed: Default::default(), keys: Default::default(), spoken: None, cue: None };
+                let clip = Clip { id: ClipId(scratch.new_id()), media, start: at, source_in: from, duration: to - from, sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), cut_out: None, title: None, card: None, scene: None, enter: None, exit: None, speed: Default::default(), keys: Default::default(), spoken: None, cue: None };
                 at += to - from;
                 Op::AddClip { track, clip }
             }

@@ -65,7 +65,7 @@ fn project(path: &Path) -> Project {
     p.apply(op).unwrap();
     for (start, source_in, duration) in [(0.0, 1.0, 1.0), (1.0, 3.0, 0.5), (2.0, 0.5, 0.5)] {
         let clip =
-            Clip { id: ClipId(p.new_id()), media, start: secs(start), source_in: secs(source_in), duration: secs(duration), sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, card: None, scene: None, enter: None, exit: None, speed: Default::default(), keys: Default::default(), spoken: None, cue: None };
+            Clip { id: ClipId(p.new_id()), media, start: secs(start), source_in: secs(source_in), duration: secs(duration), sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), cut_out: None, title: None, card: None, scene: None, enter: None, exit: None, speed: Default::default(), keys: Default::default(), spoken: None, cue: None };
         p.apply(Op::AddClip { track, clip }).unwrap();
     }
     p
@@ -284,7 +284,7 @@ fn an_sd_source_keeps_its_colours_in_the_bt709_export() {
     let Op::AddTrack { track: ref t, .. } = op else { unreachable!() };
     let track = t.id;
     p.apply(op).unwrap();
-    let clip = Clip { id: ClipId(p.new_id()), media, start: Time::ZERO, source_in: Time::ZERO, duration: secs(0.3), sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, card: None, scene: None, enter: None, exit: None, speed: Default::default(), keys: Default::default(), spoken: None, cue: None };
+    let clip = Clip { id: ClipId(p.new_id()), media, start: Time::ZERO, source_in: Time::ZERO, duration: secs(0.3), sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), cut_out: None, title: None, card: None, scene: None, enter: None, exit: None, speed: Default::default(), keys: Default::default(), spoken: None, cue: None };
     p.apply(Op::AddClip { track, clip }).unwrap();
 
     let out = dir().join("orange-export.mp4");
@@ -699,7 +699,7 @@ fn an_export_is_as_loud_as_asked() {
         project.apply(Op::RemoveClip { id: clip.id }).unwrap();
     }
     let media = *project.media.keys().next().unwrap();
-    let clip = Clip { id: ClipId(project.new_id()), media, start: Time::ZERO, source_in: Time::ZERO, duration: secs(4.0), sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, card: None, scene: None, enter: None, exit: None, speed: Default::default(), keys: Default::default(), spoken: None, cue: None };
+    let clip = Clip { id: ClipId(project.new_id()), media, start: Time::ZERO, source_in: Time::ZERO, duration: secs(4.0), sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), cut_out: None, title: None, card: None, scene: None, enter: None, exit: None, speed: Default::default(), keys: Default::default(), spoken: None, cue: None };
     project.apply(Op::AddClip { track, clip }).unwrap();
     let project = Arc::new(project);
     let measured = |options: Options, name: &str| {

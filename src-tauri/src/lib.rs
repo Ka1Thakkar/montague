@@ -103,6 +103,7 @@ pub fn run() {
             preview::preview_try_placement,
             preview::preview_try_grade,
             preview::lut::lut_check,
+            preview::cutout::cut_out_finds,
             preview::title_fonts,
             preview::title_size,
             preview::card_place,

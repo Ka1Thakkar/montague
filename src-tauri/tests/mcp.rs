@@ -830,3 +830,37 @@ async fn an_agent_proposes_thumbnails() {
     assert_eq!(ask("list_thumbnails", json!({})).await.unwrap()["thumbnails"].as_array().unwrap().len(), 1);
     server.stop();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_cuts_the_person_out() {
+    decode::init().unwrap();
+    let face = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pictures/face.jpg");
+    let desk = Arc::new(TestDesk::default());
+    desk.session.lock().unwrap().import(&[decode::probe(&face).unwrap()]).unwrap();
+    let callers = Arc::new(Callers::default());
+    callers.allow("secret", "Agent");
+    let server = mcp::serve(desk.clone(), callers, 0).await.unwrap();
+    let addr = server.addr;
+    let ask = |tool: &'static str, args: Value| async move { call(addr, "secret", tool, args).await };
+    let media = ask("get_timeline", json!({})).await.unwrap()["media"][0]["id"].as_u64().unwrap();
+    let made = ask("make_thumbnail", json!({"name": "Face", "reason": "", "media": media, "at": 0.0})).await.unwrap();
+    let (short, clip) = (&made["short"], &made["clips"][0]);
+    assert!(ask("cut_out", json!({"clip": 12345, "how": "cut"})).await.is_err());
+    assert!(ask("cut_out", json!({"clip": clip, "how": "cut", "outlineColor": "red"})).await.unwrap_err().contains("colour"));
+    let front = ask("cut_out", json!({"clip": clip, "how": "front"})).await;
+    if !cfg!(target_os = "macos") {
+        assert!(front.unwrap_err().contains("Mac"));
+        server.stop();
+        return;
+    }
+    assert_eq!(front.unwrap()["changeset"], made["changeset"]);
+    let clips = |timeline: Value| timeline["tracks"].as_array().unwrap().iter().flat_map(|t| t["clips"].as_array().unwrap().clone()).collect::<Vec<_>>();
+    let now = clips(ask("get_timeline", json!({"short": short})).await.unwrap());
+    assert_eq!((now.len(), &now[0]["cutOut"]["outline"], &now[1]["id"], &now[1]["cutOut"]), (2, &json!(0.0), clip, &Value::Null));
+    ask("cut_out", json!({"clip": now[0]["id"], "how": "cut", "outline": 0.01, "outlineColor": "#ffcc00"})).await.unwrap();
+    let now = clips(ask("get_timeline", json!({"short": short})).await.unwrap());
+    assert_eq!(now[0]["cutOut"], json!({"outline": 0.01, "color": "#ffcc00"}));
+    ask("cut_out", json!({"clip": now[0]["id"], "how": "undo"})).await.unwrap();
+    assert_eq!(clips(ask("get_timeline", json!({"short": short})).await.unwrap())[0]["cutOut"], Value::Null);
+    server.stop();
+}

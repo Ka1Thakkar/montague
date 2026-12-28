@@ -4769,6 +4769,10 @@ div.insp-value {
   line-height: 1.45;
 }
 
+.insp-help.missing {
+  color: var(--warn);
+}
+
 .insp-rows textarea {
   width: 100%;
   resize: none;

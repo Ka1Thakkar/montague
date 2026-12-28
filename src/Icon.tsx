@@ -11,6 +11,12 @@ const PATHS = {
   last: <path d="M4 4l4 4-4 4M11.5 4v8" />,
   back: <path d="M10 4 6 8l4 4" />,
   forward: <path d="M6 4l4 4-4 4" />,
+  person: (
+    <>
+      <circle cx="8" cy="5.5" r="2.75" />
+      <path d="M2.75 13.5c.4-3 2.5-4.25 5.25-4.25s4.85 1.25 5.25 4.25" />
+    </>
+  ),
   up: <path d="M4 10l4-4 4 4" />,
   down: <path d="M4 6l4 4 4-4" />,
   chat: <path d="M2.5 3.5h11v7h-6l-3 2.5v-2.5h-2z" />,

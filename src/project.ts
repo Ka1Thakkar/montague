@@ -34,6 +34,9 @@ export type Clip = {
   placement: Placement;
   /// Left out when it is as shot.
   grade?: Grade;
+  /// Its subject is cut out of what is behind it, when it holds still. The
+  /// outline is a part of the picture's height.
+  cutOut?: { outline: number; color: string };
   title?: Title;
   card?: Card;
   scene?: Scene;
@@ -315,6 +318,9 @@ export type Edit =
   /// Has a clip that holds a frame of a video hold the one at `at`, seconds
   /// of the video's own time.
   | { kind: "pickFrame"; clip: number; at: number }
+  | { kind: "cutOut"; clips: number[]; on: boolean; outline?: number; color?: string }
+  /// Puts a cut-out copy of a thumbnail's layer in front of everything.
+  | { kind: "inFront"; clip: number }
   /// To `index` from the top.
   | { kind: "moveTrack"; track: number; index: number };
 
@@ -325,6 +331,13 @@ export const clock = (seconds: number) => {
   const two = (n: number) => String(n).padStart(2, "0");
   const m = Math.floor(s / 60);
   return m < 60 ? `${m}:${two(s % 60)}` : `${Math.floor(m / 60)}:${two(m % 60)}:${two(s % 60)}`;
+};
+/// Whether the app can find what a picture is of here (see subject.rs).
+export const FINDS_SUBJECTS = navigator.userAgent.includes("Mac");
+/// Whether a clip's subject can be cut out: it holds one picture of a file's.
+export const canCutOut = (project: Project, clip: Clip) => {
+  const media = project.media[String(clip.media)];
+  return !!media?.hasVideo && (media.still || speedOf(clip) === 0);
 };
 /// Times normal speed, negative backwards, and 0 for a freeze frame.
 export const speedOf = (clip: Clip) => (clip.speed ?? 1000) / 1000;

@@ -345,6 +345,7 @@ pub fn export(mut project: Arc<Project>, out: &Path, options: &Options, progress
         return Err(ExportError::WouldOverwriteSource(m.path.clone()));
     }
     crate::preview::lut::check(&project).map_err(ExportError::Lut)?;
+    crate::preview::cutout::check(&project).map_err(ExportError::Draw)?;
     let mut subtitles = None;
     if options.subtitles == SubtitlesOut::File {
         let span = Span::of(&project, options)?;

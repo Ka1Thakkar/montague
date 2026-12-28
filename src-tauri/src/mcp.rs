@@ -622,6 +622,32 @@ pub struct SetPicture {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
+pub struct CutOutClip {
+    /// An image, or a clip that holds one frame of a video.
+    clip: u64,
+    /// `cut` takes away what is behind the subject. `front`, for a
+    /// thumbnail, leaves the clip as it is and puts a cut-out copy of it in
+    /// front of everything, so words over it are behind the subject. `undo`
+    /// puts back what was cut away.
+    how: CutOutParam,
+    /// A line around the subject, as a part of the picture's height, up to
+    /// 0.05: 0.01 stands out on a thumbnail, and 0 is none.
+    outline: Option<f64>,
+    /// The line's colour, such as #ffffff.
+    outline_color: Option<String>,
+    label: Option<String>,
+}
+
+#[derive(Clone, Copy, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum CutOutParam {
+    Cut,
+    Front,
+    Undo,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct SetColour {
     clips: Vec<u64>,
     /// Stops brighter, or negative for darker, from -5 to 5. Half a stop is
@@ -1667,6 +1693,7 @@ fn describe(project: &Project) -> serde_json::Value {
                 "fadeOut": secs(c.level.fade_out),
                 "picture": (t.kind == TrackKind::Video && c.placement != Placement::default()).then_some(c.placement),
                 "colour": (t.kind == TrackKind::Video && !c.grade.is_neutral()).then_some(&c.grade),
+                "cutOut": project.cut_out(c),
                 "keyframes": (!c.keys.is_empty()).then(|| keyframes(c)),
                 "transitionIn": t.entering(i).as_ref().map(transition),
                 "transitionOut": t.leaving(i).as_ref().map(transition),
@@ -1948,7 +1975,7 @@ impl Tools {
         ok(json!({ "thumbnails": self.listed(&caller(&context), true) }))
     }
 
-    #[tool(description = "Propose a thumbnail, the 1280×720 picture people choose the video by. Start from a frame of a media file, found with get_transcript, find_shots and get_frames: a face with a clear expression, sharp, with room beside it for words. Or give `like`, a thumbnail's id, for a variant that starts as a copy. Each is a separate proposal the user keeps or turns down. Build on it with the tools that take `short`, using its id (any time will do for `at`): add_title for at most four or five very large words that don't repeat the video's title, place_on_top for an image, add_scene for shapes, then set_picture, set_title and set_colour. Everything on it is a still layer. The bottom right corner is under the video's length on YouTube, so keep it clear. Look at it with get_frames at the `moment` given back, at `width` 1280 and again at 168, as it is on a phone.")]
+    #[tool(description = "Propose a thumbnail, the 1280×720 picture people choose the video by. Start from a frame of a media file, found with get_transcript, find_shots and get_frames: a face with a clear expression, sharp, with room beside it for words. Or give `like`, a thumbnail's id, for a variant that starts as a copy. Each is a separate proposal the user keeps or turns down. Build on it with the tools that take `short`, using its id (any time will do for `at`): add_title for at most four or five very large words that don't repeat the video's title, place_on_top for an image, add_scene for shapes, cut_out to put the person in front of the words, then set_picture, set_title and set_colour. Everything on it is a still layer. The bottom right corner is under the video's length on YouTube, so keep it clear. Look at it with get_frames at the `moment` given back, at `width` 1280 and again at 168, as it is on a phone.")]
     fn make_thumbnail(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<MakeThumbnail>) -> Result<CallToolResult, ErrorData> {
         let name = p.name.trim().to_string();
         if name.is_empty() {
@@ -2716,6 +2743,36 @@ impl Tools {
             lut: None,
         };
         self.propose_edit(&context, None, p.label, "Change the colour", Edit::Grade { clips, change, reset: false, at: None })
+    }
+
+    #[tool(description = "Propose cutting the subject of a picture, such as a person and what they hold, out of what is behind it, on a Mac. For an image or a clip that holds one frame, as thumbnails' layers are; not for moving footage. On a thumbnail, `front` puts the subject in front of the words, which then go behind their head or shoulder: keep enough of each word showing to read it. Check the edges with get_frames.")]
+    async fn cut_out(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<CutOutClip>) -> Result<CallToolResult, ErrorData> {
+        let color = match p.outline_color.as_deref().map(str::parse::<crate::project::Color>).transpose() {
+            Ok(color) => color,
+            Err(why) => return refuse(why),
+        };
+        let clip = ClipId(p.clip);
+        let outlined = p.outline.is_some() || color.is_some();
+        if p.how == CutOutParam::Undo {
+            return self.propose_edit(&context, None, p.label, "Undo a cut-out", Edit::CutOut { clips: vec![clip], on: false, outline: None, color: None });
+        }
+        if p.how == CutOutParam::Front && outlined {
+            return refuse("put it in front first, and then give the new clip its outline with `cut`");
+        }
+        let project = match self.staged(&context, &Where::Of(vec![p.clip])) {
+            Ok(project) => project,
+            Err(why) => return refuse(why),
+        };
+        let found = tokio::task::spawn_blocking(move || {
+            let (_, held) = project.clip(clip).ok_or("no clip has that id")?;
+            crate::preview::cutout::finds(&project, held, &|path| path.into())
+        });
+        match found.await.map_err(|e| ErrorData::internal_error(e.to_string(), None))? {
+            Err(why) => refuse(why),
+            Ok(false) => refuse("nothing in that picture stands out enough to cut out: try another frame"),
+            Ok(true) if p.how == CutOutParam::Front => self.propose_edit(&context, None, p.label, "Put the subject in front", Edit::InFront { clip }),
+            Ok(true) => self.propose_edit(&context, None, p.label, "Cut out the subject", Edit::CutOut { clips: vec![clip], on: true, outline: p.outline, color }),
+        }
     }
 
     #[tool(description = "Propose laying a video or still image from the project over what is on the timeline at a time, on a track above it, moving nothing. It fills the frame at first: get_timeline shows the new clip, and set_picture makes it smaller or moves it. A video's sound plays too; set_volume turns it down.")]

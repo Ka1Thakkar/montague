@@ -9,7 +9,7 @@ import { TitleMenu } from "./TitleMenu";
 import type { WordsKind } from "./Library";
 import type { Carried } from "./carry";
 import type { Drop } from "./Timeline";
-import { clipName, speedOf, timelines, type Edit, type Project } from "./project";
+import { canCutOut, clipName, FINDS_SUBJECTS, speedOf, timelines, type Edit, type Project } from "./project";
 import { pictureKey, useThumbnail } from "./thumbnails";
 
 /// Where YouTube shows a thumbnail, and how wide there, px.
@@ -32,6 +32,10 @@ type Props = {
   onText: (style: WordsKind) => void;
   onImport: () => void;
   onVariant: () => void;
+  /// Puts a layer's subject in front of the rest, once it is found.
+  onFront: (clip: number) => void;
+  /// It is being looked for.
+  finding: boolean;
   /// Has the agent make some; absent with nothing to make them from.
   onAsk?: () => void;
   onOpen: (short: number) => void;
@@ -45,13 +49,16 @@ type Props = {
   onDetach?: () => void;
 };
 
-export function ThumbnailBoard({ project, fps, changeset, length, selection, onSelect, onEdit, onText, onImport, onVariant, onAsk, onOpen, onExport, dropAt, dropping, tabs, notice, solo, onDetach }: Props) {
+export function ThumbnailBoard({ project, fps, changeset, length, selection, onSelect, onEdit, onText, onImport, onVariant, onFront, finding, onAsk, onOpen, onExport, dropAt, dropping, tabs, notice, solo, onDetach }: Props) {
   const root = useRef<HTMLDivElement>(null);
   const away = changeset !== null;
   const layers = project.tracks.flatMap((track, index) => track.clips.slice(0, 1).map((clip) => ({ track, index, clip })));
   /// Those that hold a frame of a video.
   const holding = layers.filter(({ clip }) => speedOf(clip) === 0 && project.media[String(clip.media)]?.hasVideo);
   const held = holding.find(({ clip }) => selection.has(clip.id)) ?? holding[holding.length - 1];
+  /// Those with a subject to put in front: the one selected, or the lowest.
+  const whole = layers.filter(({ clip }) => canCutOut(project, clip) && !clip.cutOut);
+  const front = whole.find(({ clip }) => selection.has(clip.id)) ?? whole[whole.length - 1];
   const own = timelines(project).filter((t) => t.thumbnail);
   const picture = useThumbnail(pictureKey(project, project.on!), project.on!, changeset, PLACES[0][1] * 2);
 
@@ -69,6 +76,11 @@ export function ThumbnailBoard({ project, fps, changeset, length, selection, onS
         <button className="ghost" onClick={onImport} disabled={away} title="Put an image or a frame of another video on top">
           <Icon name="import" /> Add image
         </button>
+        {FINDS_SUBJECTS && (
+          <button className="ghost" onClick={() => front && onFront(front.clip.id)} disabled={away || !front || finding} title="Cut the person, or whatever the picture is of, out of a copy of it and put that in front, so words go behind">
+            <Icon name="person" /> {finding ? "Finding the subject…" : "Subject in front"}
+          </button>
+        )}
         <span className="divider" />
         <button className="ghost" onClick={onVariant} disabled={away} title="Make a copy of this thumbnail to try something else on">
           <Icon name="plus" /> New variant
@@ -116,7 +128,9 @@ export function ThumbnailBoard({ project, fps, changeset, length, selection, onS
                         <Icon name="text" />
                       </span>
                     )}
-                    <span>{name}</span>
+                    <span>
+                      {name} {clip.cutOut && <small>cut out</small>}
+                    </span>
                   </button>
                   <button className="ghost icon" disabled={away || i === 0} onClick={() => to(layers[i - 1].index)} aria-label={`Bring ${name} forward`} title="Bring forward">
                     <Icon name="up" />

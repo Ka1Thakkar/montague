@@ -93,6 +93,7 @@ impl Fixture {
             level: Default::default(),
             placement: Default::default(),
             grade: Default::default(),
+            cut_out: None,
             title: None,
             card: None,
             scene: None,

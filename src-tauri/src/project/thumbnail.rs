@@ -4,7 +4,7 @@
 //! colours and words clips works on it, and [`settle`] keeps it that way.
 
 use super::framing::Framing;
-use super::model::{Clip, ClipId, EditError, Media, MediaId, Op, Project, Settings, Short, ShortId, Track, TrackId, TrackKind};
+use super::model::{Clip, ClipId, CutOut, EditError, Media, MediaId, Op, Project, Settings, Short, ShortId, Track, TrackId, TrackKind};
 use super::session::{Edit, SessionError, snap};
 use super::speed::Speed;
 use super::time::Time;
@@ -89,6 +89,7 @@ fn footage(project: &Project, media: &Media, at: Time) -> Clip {
         level: Default::default(),
         placement: Default::default(),
         grade: Default::default(),
+        cut_out: None,
         title: None,
         card: None,
         scene: None,
@@ -116,7 +117,7 @@ fn shown_at(project: &Project, at: Time, frame: &Settings) -> Vec<Track> {
         .filter_map(|c| {
             let media = project.media.get(&c.media)?;
             let posed = c.posed(at);
-            Some(Clip { placement: posed.placement, grade: posed.grade, ..footage(project, media, c.media_at(at)) })
+            Some(Clip { placement: posed.placement, grade: posed.grade, cut_out: project.cut_out(c).copied(), ..footage(project, media, c.media_at(at)) })
         })
         .collect();
     let shape = |s: &Settings| f64::from(s.width) / f64::from(s.height);
@@ -234,7 +235,8 @@ fn timed(edit: &Edit) -> bool {
 }
 
 /// Has a clip that holds a frame of a video hold the one at `at`, seconds of
-/// the video's own time.
+/// the video's own time. On a thumbnail so do the others that held the same
+/// one, so a subject put in front stays with the picture it is from.
 pub(super) fn pick_frame(project: &Project, clip: ClipId, at: f64) -> Result<Vec<Op>, SessionError> {
     if !at.is_finite() {
         return Err(SessionError::Nothing("times must be seconds from 0"));
@@ -243,7 +245,32 @@ pub(super) fn pick_frame(project: &Project, clip: ClipId, at: f64) -> Result<Vec
     let media = project.media.get(&c.media).filter(|m| c.speed.frozen() && !m.still);
     let media = media.ok_or(SessionError::Nothing("that doesn't hold a frame of a video"))?;
     let source_in = held(project, media, Time::from_secs_f64(at.clamp(0.0, 1e6)));
-    Ok(if source_in == c.source_in { Vec::new() } else { vec![Op::SetClip { track: track.id, clip: Clip { source_in, ..c.clone() } }] })
+    if source_in == c.source_in {
+        return Ok(Vec::new());
+    }
+    let same = |other: &Clip| other.id == c.id || (project.on_thumbnail() && other.media == c.media && other.source_in == c.source_in && other.speed == c.speed);
+    // The one asked for first, so when it is locked that is what is said.
+    let others = project.tracks.iter().filter(|t| t.id != track.id && !t.locked).flat_map(|t| t.clips.iter().map(move |c| (t.id, c)));
+    let all = std::iter::once((track.id, c)).chain(others.filter(|(_, other)| same(other)));
+    Ok(all.map(|(track, c)| Op::SetClip { track, clip: Clip { source_in, ..c.clone() } }).collect())
+}
+
+/// Puts the subject of the layer `clip` in front of everything: cut out of a
+/// copy of it, or, already cut out, by moving it there.
+pub(super) fn in_front(project: &Project, clip: ClipId) -> Result<Vec<Op>, SessionError> {
+    if !project.on_thumbnail() {
+        return Err(SessionError::Nothing("only a thumbnail's layers can be put in front"));
+    }
+    let (track, c) = project.clip(clip).ok_or(EditError::UnknownClip(clip))?;
+    if !project.can_cut_out(c) {
+        return Err(SessionError::Nothing("only an image or a held frame can be cut out"));
+    }
+    if c.cut_out.is_some() {
+        return move_track(project, track.id, 0);
+    }
+    let copy = Clip { id: ClipId(project.new_id()), cut_out: Some(CutOut::default()), ..c.clone() };
+    let number = project.tracks.len() + 1;
+    Ok(vec![Op::AddTrack { index: 0, track: layer(project, number, copy) }])
 }
 
 /// Puts a track, with all on it, at `index` from the top.
