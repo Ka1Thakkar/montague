@@ -19,6 +19,7 @@ use ffmpeg::format::{Pixel, Sample, sample};
 use ffmpeg::software::scaling;
 use ffmpeg::{ChannelLayout, Dictionary, Packet, Rational, codec, encoder, format, frame};
 
+use crate::lufs::{Limiter, Meter};
 use crate::preview::audio::AudioSource;
 use crate::preview::timeline_audio::TimelineAudio;
 use crate::preview::timeline_video::TimelineVideo;
@@ -31,6 +32,17 @@ const SAMPLE_RATE: u32 = 48_000;
 const CHANNELS: u16 = 2;
 const AUDIO_BIT_RATE: usize = 192_000;
 const MP3_BIT_RATE: usize = 256_000;
+/// The highest true peak when the loudness is set, dBTP: compressing the
+/// sound can raise it a little.
+const CEILING_DB: f64 = -1.0;
+/// The most quiet sound is turned up, decibels, so hiss isn't made a roar.
+const MOST_UP_DB: f64 = 24.0;
+/// The most it is turned up for what limiting its peaks took away.
+const MOST_MADE_UP_DB: f64 = 6.0;
+/// How near the loudness asked for is near enough, LU, and how many times to
+/// listen again to get there.
+const NEAR_LU: f64 = 0.2;
+const AGAIN: u32 = 3;
 /// The shorter side of the biggest and smallest pictures written.
 const SIDES: std::ops::RangeInclusive<u32> = 16..=4320;
 /// The most pixels on the longer side.
@@ -223,6 +235,33 @@ pub struct Options {
     pub from: Option<f64>,
     pub to: Option<f64>,
     pub subtitles: SubtitlesOut,
+    pub loudness: Loudness,
+}
+
+/// How loud the whole of it is made.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Loudness {
+    /// As it is on the timeline.
+    #[default]
+    AsMixed,
+    /// What video and music sites play at.
+    Online,
+    Podcast,
+    /// European television's.
+    Tv,
+}
+
+impl Loudness {
+    /// In LUFS.
+    fn target(self) -> Option<f64> {
+        match self {
+            Loudness::AsMixed => None,
+            Loudness::Online => Some(-14.0),
+            Loudness::Podcast => Some(-16.0),
+            Loudness::Tv => Some(-23.0),
+        }
+    }
 }
 
 /// Where the subtitles go.
@@ -353,12 +392,24 @@ fn write(mut project: Arc<Project>, path: &Path, options: &Options, progress: &m
         (settings.width, settings.height) = (width, height);
     }
 
+    // Listening through it first is most of the work when there is no picture.
+    let listening = match (options.loudness.target(), options.format.has_picture()) {
+        (None, _) => 0.0,
+        (Some(_), true) => 0.05,
+        (Some(_), false) => 0.5,
+    };
+    let gain = match options.loudness.target() {
+        Some(target) => gain_to(&project, &span, target, &mut |f| progress(f * listening))?,
+        None => None,
+    };
+    let progress = &mut |f: f64| progress(listening + f * (1.0 - listening));
+
     let mut octx = format::output_as(path, options.format.muxer())?;
     let mut picture = match options.format.has_picture() {
         true => Some(PictureOut::new(&mut octx, options, width, height, rate)?),
         false => None,
     };
-    let mut sound = SoundOut::new(&mut octx, project.clone(), options.format, &span)?;
+    let mut sound = SoundOut::new(&mut octx, project.clone(), options.format, &span, gain)?;
     let mut header = Dictionary::new();
     if options.format.muxer() != "wav" && options.format.muxer() != "mp3" {
         header.set("movflags", "+faststart");
@@ -432,6 +483,88 @@ impl Span {
         let frames = ((end - start).0 + rate.frame().0 - 1).div_euclid(rate.frame().0) as u64;
         Ok(Self { start, end, frames })
     }
+
+    /// How many samples of sound it has.
+    fn samples(&self) -> i64 {
+        (i128::from((self.end - self.start).0) * i128::from(SAMPLE_RATE) / i128::from(FLICKS_PER_SECOND)) as i64
+    }
+}
+
+/// The timeline's sound from the start of a span, made louder or quieter by a
+/// gain, with its peaks kept down, when one is given.
+struct Mix {
+    sound: TimelineAudio,
+    level: Option<(f32, Limiter)>,
+    ended: bool,
+}
+
+impl Mix {
+    fn new(project: Arc<Project>, span: &Span, gain: Option<f64>) -> Result<Self, ExportError> {
+        let mut sound = TimelineAudio::new(project, SAMPLE_RATE, CHANNELS);
+        sound.seek(span.start.as_secs_f64())?;
+        let limiter = || Limiter::new(from_db(CEILING_DB), SAMPLE_RATE, CHANNELS);
+        Ok(Self { sound, level: gain.map(|g| (g as f32, limiter())), ended: false })
+    }
+
+    /// Appends the next of it to `out`; false at the end.
+    fn read(&mut self, out: &mut Vec<f32>) -> Result<bool, ExportError> {
+        let Some((gain, limiter)) = &mut self.level else { return Ok(self.sound.read(out)?) };
+        if self.ended {
+            return Ok(false);
+        }
+        let mut sound = Vec::new();
+        self.ended = !self.sound.read(&mut sound)?;
+        sound.iter_mut().for_each(|s| *s *= *gain);
+        limiter.push(&sound, out);
+        if self.ended {
+            limiter.finish(out);
+        }
+        Ok(true)
+    }
+}
+
+fn from_db(db: f64) -> f64 {
+    10f64.powf(db / 20.0)
+}
+
+/// What to multiply the sound of `span` by for it to be `target` LUFS once
+/// its peaks are kept down; `None` when there is nothing to hear.
+fn gain_to(project: &Arc<Project>, span: &Span, target: f64, progress: &mut dyn FnMut(f64) -> bool) -> Result<Option<f64>, ExportError> {
+    let mut listen = |gain: Option<f64>, from: f64, to: f64| -> Result<Meter, ExportError> {
+        let mut mix = Mix::new(project.clone(), span, gain)?;
+        let mut meter = Meter::new(SAMPLE_RATE, CHANNELS);
+        let total = span.samples() as usize * usize::from(CHANNELS);
+        let (mut heard, mut sound, mut more) = (0, Vec::new(), true);
+        while more && heard < total {
+            more = mix.read(&mut sound)?;
+            sound.truncate(total - heard);
+            meter.push(&sound);
+            heard += sound.len();
+            sound.clear();
+            if !progress(from + (to - from) * heard as f64 / total as f64) {
+                return Err(ExportError::Cancelled);
+            }
+        }
+        Ok(meter)
+    };
+    let as_mixed = listen(None, 0.0, 1.0 / f64::from(1 + AGAIN))?;
+    let Some(loudness) = as_mixed.loudness() else { return Ok(None) };
+    let up = (target - loudness).min(MOST_UP_DB);
+    if as_mixed.peak() * from_db(up) <= from_db(CEILING_DB) {
+        return Ok(Some(from_db(up)));
+    }
+    // Keeping the peaks down makes the whole a little quieter.
+    let mut made_up = 0.0;
+    for time in 1..=AGAIN {
+        let part = |n: u32| f64::from(n) / f64::from(1 + AGAIN);
+        let limited = listen(Some(from_db(up + made_up)), part(time), part(time + 1))?;
+        let short = loudness + up - limited.loudness().unwrap_or(loudness + up);
+        if short.abs() < NEAR_LU {
+            break;
+        }
+        made_up = (made_up + short).clamp(0.0, MOST_MADE_UP_DB);
+    }
+    Ok(Some(from_db(up + made_up)))
 }
 
 /// The picture's size: the project's, or scaled to `short_side`. 4:2:0 needs
@@ -560,7 +693,7 @@ struct SoundOut {
     encoder: encoder::Audio,
     name: String,
     stream: usize,
-    mix: TimelineAudio,
+    mix: Mix,
     /// Mixed but not encoded yet, interleaved.
     pending: Vec<f32>,
     ended: bool,
@@ -573,7 +706,7 @@ struct SoundOut {
 }
 
 impl SoundOut {
-    fn new(octx: &mut format::context::Output, project: Arc<Project>, format: Format, span: &Span) -> Result<Self, ExportError> {
+    fn new(octx: &mut format::context::Output, project: Arc<Project>, format: Format, span: &Span, gain: Option<f64>) -> Result<Self, ExportError> {
         let (codec, name) = format.sound_encoder().ok_or(ExportError::NoEncoder(format.sound_codec_name()))?;
         let global_header = octx.format().flags().contains(format::Flags::GLOBAL_HEADER);
         let stream = octx.add_stream(codec)?.index();
@@ -597,9 +730,8 @@ impl SoundOut {
             0 => 1024,
             n => n,
         };
-        let mut mix = TimelineAudio::new(project, SAMPLE_RATE, CHANNELS);
-        mix.seek(span.start.as_secs_f64())?;
-        let total = (i128::from((span.end - span.start).0) * i128::from(SAMPLE_RATE) / i128::from(FLICKS_PER_SECOND)) as i64;
+        let mix = Mix::new(project, span, gain)?;
+        let total = span.samples();
         Ok(Self { encoder, name, stream, mix, pending: Vec::new(), ended: false, written: 0, total, chunk, packet: Packet::empty() })
     }
 

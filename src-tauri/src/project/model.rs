@@ -25,9 +25,9 @@ use super::transition::Transition;
 /// 2 added scripts, 3 titles, whose clips have no media, 4 transitions,
 /// 5 speeds, 6 colour, 7 keyframes, 8 subtitles, 9 cards,
 /// 10 more kinds of them, 11 how they look, 12 their beats and cues,
-/// 13 scenes, 14 shorts, 15 whole pictures over a blurred copy, and 16 the
-/// words of subtitles.
-pub const FORMAT_VERSION: u32 = 16;
+/// 13 scenes, 14 shorts, 15 whole pictures over a blurred copy, 16 the words
+/// of subtitles, and 17 tracks lowered under the others.
+pub const FORMAT_VERSION: u32 = 17;
 
 /// Ids fit in 53 bits so they survive a round trip through JavaScript
 /// numbers in the UI.
@@ -232,12 +232,20 @@ pub struct Track {
     /// gaps.
     #[serde(default)]
     pub locked: bool,
+    /// How much its sound drops while other tracks are heard, in decibels, as
+    /// music does under speech: 0 to [`Track::MOST_DUCK`].
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub duck: f64,
     /// How its lines look, for the video track that holds the subtitles.
     /// Only titles go on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitles: Option<Subtitles>,
     /// Sorted by start, never overlapping. Gaps are just space between clips.
     pub clips: Vec<Clip>,
+}
+
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
 }
 
 /// A span of media, a title, a card or a scene, placed on a track.
@@ -447,9 +455,12 @@ impl Clip {
 }
 
 impl Track {
+    /// The most a track is lowered under the others, in decibels.
+    pub const MOST_DUCK: f64 = 40.0;
+
     /// An empty track.
     pub fn new(id: TrackId, kind: TrackKind, name: impl Into<String>) -> Self {
-        Self { id, kind, name: name.into(), muted: false, hidden: false, locked: false, subtitles: None, clips: Vec::new() }
+        Self { id, kind, name: name.into(), muted: false, hidden: false, locked: false, duck: 0.0, subtitles: None, clips: Vec::new() }
     }
 
     pub fn clip_at(&self, t: Time) -> Option<&Clip> {
@@ -541,7 +552,15 @@ pub enum Op {
     AddTrack { index: usize, track: Track },
     RemoveTrack { id: TrackId },
     /// Its name and switches; the clips are left alone.
-    SetTrack { id: TrackId, name: String, muted: bool, hidden: bool, locked: bool },
+    SetTrack {
+        id: TrackId,
+        name: String,
+        muted: bool,
+        hidden: bool,
+        locked: bool,
+        #[serde(default)]
+        duck: f64,
+    },
     /// How a track's subtitles look, and what they leave out.
     SetSubtitles { track: TrackId, subtitles: Option<Subtitles> },
     AddClip { track: TrackId, clip: Clip },
@@ -599,7 +618,7 @@ impl Op {
                 track: on_track(track),
             },
             Op::RemoveTrack { id } => Op::RemoveTrack { id: TrackId(f(id.0)) },
-            Op::SetTrack { id, name, muted, hidden, locked } => Op::SetTrack { id: TrackId(f(id.0)), name, muted, hidden, locked },
+            Op::SetTrack { id, name, muted, hidden, locked, duck } => Op::SetTrack { id: TrackId(f(id.0)), name, muted, hidden, locked, duck },
             Op::SetSubtitles { track, subtitles: s } => Op::SetSubtitles { track: TrackId(f(track.0)), subtitles: subtitles(s) },
             Op::AddClip { track, clip: c } => Op::AddClip { track: TrackId(f(track.0)), clip: clip(c) },
             Op::RemoveClip { id } => Op::RemoveClip { id: ClipId(f(id.0)) },
@@ -1010,7 +1029,7 @@ impl Project {
                 let track = self.tracks.remove(index);
                 Ok(Op::AddTrack { index, track })
             }
-            Op::SetTrack { id, name, muted, hidden, locked } => {
+            Op::SetTrack { id, name, muted, hidden, locked, duck } => {
                 let index = self.track_index(id)?;
                 let t = &mut self.tracks[index];
                 Ok(Op::SetTrack {
@@ -1019,6 +1038,7 @@ impl Project {
                     muted: std::mem::replace(&mut t.muted, muted),
                     hidden: std::mem::replace(&mut t.hidden, hidden),
                     locked: std::mem::replace(&mut t.locked, locked),
+                    duck: std::mem::replace(&mut t.duck, duck),
                 })
             }
             Op::SetSubtitles { track, subtitles } => {

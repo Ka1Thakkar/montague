@@ -9,7 +9,7 @@ use std::sync::Arc;
 use super::audio::{AudioDecoder, AudioSource};
 use super::decode::Error;
 use super::stretch::Stretch;
-use crate::project::{Clip, ClipId, Level, MediaId, Passage, Project, Prop, Speed, Time, Track, TrackKind, TransitionKind, time::FLICKS_PER_SECOND};
+use crate::project::{Clip, ClipId, Level, MediaId, Passage, Project, Prop, Speed, Time, Track, TrackId, TrackKind, TransitionKind, time::FLICKS_PER_SECOND};
 
 /// Frames mixed per read.
 const BLOCK_FRAMES: i64 = 1024;
@@ -77,6 +77,145 @@ impl Feed {
     }
 }
 
+/// Lowering tracks under the others, worked out in windows of 10 ms. It drops
+/// just before the others are heard, so it hears a little ahead.
+const WINDOWS_PER_SEC: u32 = 100;
+/// How long it takes to drop, and how far ahead it hears, windows.
+const DROP: i64 = 20;
+/// How long after the others go quiet it stays down, so it doesn't come up
+/// between words and sentences.
+const HOLD: i64 = 80;
+/// How long it takes to come back up.
+const RISE: i64 = 60;
+/// The others are heard when louder than this, in dBFS: as quiet as the
+/// silences tool counts by default.
+const HEARD_DB: f64 = -40.0;
+
+/// Some tracks' sound held back until it is known how loud the others are.
+struct Ducking {
+    /// Those lowered, and by how many decibels.
+    tracks: Vec<(TrackId, f64)>,
+    channels: usize,
+    /// Samples (of all channels) in a window.
+    window: usize,
+    /// Mixed but not given out yet, from window `next` on: the others', and
+    /// each lowered track's.
+    others: VecDeque<f32>,
+    under: Vec<VecDeque<f32>>,
+    /// The window given out next.
+    next: i64,
+    /// Whether the others are heard in each window from `considered` on.
+    heard: VecDeque<bool>,
+    considered: i64,
+    /// The last one they were heard in, of those considered.
+    last_heard: Option<i64>,
+    /// How far down it is, 0 to 1.
+    down: f64,
+    /// Samples to leave out first, to start inside a window.
+    skip: usize,
+    /// Everything is mixed.
+    ended: bool,
+}
+
+impl Ducking {
+    /// `None` when no track is to be lowered, or none is heard over it.
+    fn new(project: &Project, rate: u32, channels: u16) -> Option<Self> {
+        let sounding = |t: &&Track| !t.muted && !t.clips.is_empty();
+        let (under, over): (Vec<_>, Vec<_>) = project.tracks.iter().filter(sounding).partition(|t| t.duck > 0.0);
+        if under.is_empty() || over.is_empty() {
+            return None;
+        }
+        let channels = usize::from(channels);
+        Some(Self {
+            tracks: under.iter().map(|t| (t.id, t.duck)).collect(),
+            channels,
+            window: (rate / WINDOWS_PER_SEC) as usize * channels,
+            others: VecDeque::new(),
+            under: vec![VecDeque::new(); under.len()],
+            next: 0,
+            heard: VecDeque::new(),
+            considered: 0,
+            last_heard: None,
+            down: 0.0,
+            skip: 0,
+            ended: false,
+        })
+    }
+
+    /// Starts over, to give out from output position `at` on. Returns where
+    /// to mix from: early enough that it is as far down there as when played
+    /// from the start.
+    fn seek(&mut self, at: i64) -> i64 {
+        let frames = (self.window / self.channels) as i64;
+        let first = (at / frames - HOLD - RISE).max(0);
+        self.others.clear();
+        self.under.iter_mut().for_each(VecDeque::clear);
+        self.heard.clear();
+        (self.next, self.considered) = (first, first);
+        self.last_heard = None;
+        self.down = 0.0;
+        self.skip = (at - first * frames) as usize * self.channels;
+        self.ended = false;
+        first * frames
+    }
+
+    /// Takes the next of the mix, or with nothing, the end of it.
+    fn push(&mut self, others: Vec<f32>, under: Vec<Vec<f32>>) {
+        self.ended = others.is_empty();
+        self.others.extend(others);
+        for (held, new) in self.under.iter_mut().zip(under) {
+            held.extend(new);
+        }
+        loop {
+            let from = (self.considered - self.next) as usize * self.window + self.heard.len() * self.window;
+            let to = (from + self.window).min(self.others.len());
+            if to <= from || (to - from < self.window && !self.ended) {
+                break;
+            }
+            let power = self.others.range(from..to).map(|s| f64::from(*s) * f64::from(*s)).sum::<f64>() / (to - from) as f64;
+            self.heard.push_back(10.0 * power.log10() > HEARD_DB);
+        }
+    }
+
+    /// Appends the windows that can be told about to `out`.
+    fn give(&mut self, out: &mut Vec<f32>) {
+        while !self.others.is_empty() {
+            let ahead = self.next + DROP;
+            if !self.ended && self.considered + self.heard.len() as i64 <= ahead {
+                return;
+            }
+            while self.considered <= ahead
+                && let Some(heard) = self.heard.pop_front()
+            {
+                if heard {
+                    self.last_heard = Some(self.considered);
+                }
+                self.considered += 1;
+            }
+            let before = self.down;
+            self.down = if self.last_heard.is_some_and(|w| w >= self.next - HOLD) {
+                (before + 1.0 / DROP as f64).min(1.0)
+            } else {
+                (before - 1.0 / RISE as f64).max(0.0)
+            };
+            let samples = self.window.min(self.others.len());
+            let mut mix: Vec<f32> = self.others.drain(..samples).collect();
+            for ((_, duck), held) in self.tracks.iter().zip(&mut self.under) {
+                let frames = held.drain(..samples).collect::<Vec<_>>();
+                for (i, (m, s)) in mix.chunks_exact_mut(self.channels).zip(frames.chunks_exact(self.channels)).enumerate() {
+                    let down = before + (self.down - before) * (i * self.channels) as f64 / self.window as f64;
+                    let gain = 10f64.powf(-duck * down / 20.0) as f32;
+                    m.iter_mut().zip(s).for_each(|(m, s)| *m += s * gain);
+                }
+            }
+            let skip = self.skip.min(samples);
+            self.skip -= skip;
+            out.extend_from_slice(&mix[skip..]);
+            self.next += 1;
+        }
+    }
+}
+
 struct Voice {
     media: MediaId,
     /// Output position of the last block this voice played in.
@@ -101,11 +240,14 @@ pub struct TimelineAudio {
     /// Clips whose media has no usable audio, so they aren't retried every
     /// block.
     silent: Vec<ClipId>,
+    /// When some tracks are lowered under the others.
+    ducking: Option<Ducking>,
 }
 
 impl TimelineAudio {
     pub fn new(project: Arc<Project>, rate: u32, channels: u16) -> Self {
-        Self { project, rate, channels, position: 0, voices: HashMap::new(), silent: Vec::new() }
+        let ducking = Ducking::new(&project, rate, channels);
+        Self { project, rate, channels, position: 0, voices: HashMap::new(), silent: Vec::new(), ducking }
     }
 
     /// Sample index at timeline (or media) time `t`, rounding down.
@@ -245,6 +387,58 @@ impl TimelineAudio {
     }
 }
 
+/// The next of the mix, before any track is lowered: one stretch of time.
+struct Block {
+    /// The tracks that are left alone.
+    others: Vec<f32>,
+    /// Each of [`Ducking::tracks`].
+    under: Vec<Vec<f32>>,
+}
+
+impl TimelineAudio {
+    /// Mixes the next block; `None` at the end.
+    fn mix_block(&mut self) -> Result<Option<Block>, Error> {
+        let end = self.samples(self.project.duration());
+        if self.position >= end {
+            return Ok(None);
+        }
+        let block = self.position;
+        let block_end = (block + BLOCK_FRAMES).min(end);
+        let silence = vec![0.0; (block_end - block) as usize * usize::from(self.channels)];
+        let lowered: Vec<TrackId> = self.ducking.iter().flat_map(|d| &d.tracks).map(|(id, _)| *id).collect();
+        let mut mixed = Block { under: vec![silence.clone(); lowered.len()], others: silence };
+
+        let project = self.project.clone();
+        for track in project.tracks.iter().filter(|t| !t.muted) {
+            let mix = match lowered.iter().position(|id| *id == track.id) {
+                Some(i) => &mut mixed.under[i],
+                None => &mut mixed.others,
+            };
+            // A transition can keep the clip before these on a little longer.
+            let first = track.clips.partition_point(|c| self.samples(c.end()) <= block).saturating_sub(1);
+            for (i, clip) in track.clips.iter().enumerate().skip(first) {
+                let (from, to) = track.shown(i);
+                let (cs, ce) = (self.samples(from), self.samples(to));
+                if cs >= block_end {
+                    break;
+                }
+                if ce <= block || !self.plays_sound(track.kind, clip) || self.silent.contains(&clip.id) {
+                    continue;
+                }
+                let mixing = self.mixing(track, i);
+                self.mix_clip(clip, &mixing, cs.max(block), ce.min(block_end), block, mix)?;
+            }
+        }
+        // Close decoders for clips that finished before this block; ones that
+        // just finished stay one block longer in case the next clip
+        // continues them.
+        let previous = block - BLOCK_FRAMES;
+        self.voices.retain(|_, v| v.last_block >= previous);
+        self.position = block_end;
+        Ok(Some(mixed))
+    }
+}
+
 /// How loud a fade `len` samples long is `at` samples into it.
 fn ramp(at: i64, len: i64) -> f64 {
     if len <= 0 || at >= len { 1.0 } else { at.max(0) as f64 / len as f64 }
@@ -272,6 +466,9 @@ impl Mixing {
 impl AudioSource for TimelineAudio {
     fn seek(&mut self, t: f64) -> Result<(), Error> {
         self.position = self.samples(Time::from_secs_f64(t.max(0.0)));
+        if let Some(ducking) = &mut self.ducking {
+            self.position = ducking.seek(self.position);
+        }
         // Keep open decoders for a block (a nearby seek, e.g. scrubbing,
         // reuses them), then let the usual cleanup close unused ones.
         for voice in self.voices.values_mut() {
@@ -282,39 +479,22 @@ impl AudioSource for TimelineAudio {
     }
 
     fn read(&mut self, out: &mut Vec<f32>) -> Result<bool, Error> {
-        let end = self.samples(self.project.duration());
-        if self.position >= end {
-            return Ok(false);
-        }
-        let block = self.position;
-        let block_end = (block + BLOCK_FRAMES).min(end);
-        let ch = usize::from(self.channels);
-        let mut mix = vec![0.0; (block_end - block) as usize * ch];
-
-        let project = self.project.clone();
-        for track in project.tracks.iter().filter(|t| !t.muted) {
-            // A transition can keep the clip before these on a little longer.
-            let first = track.clips.partition_point(|c| self.samples(c.end()) <= block).saturating_sub(1);
-            for (i, clip) in track.clips.iter().enumerate().skip(first) {
-                let (from, to) = track.shown(i);
-                let (cs, ce) = (self.samples(from), self.samples(to));
-                if cs >= block_end {
-                    break;
+        let had = out.len();
+        while out.len() == had {
+            if self.ducking.as_ref().is_some_and(|d| d.ended) {
+                return Ok(false);
+            }
+            let block = self.mix_block()?;
+            match (&mut self.ducking, block) {
+                (Some(ducking), block) => {
+                    let (others, under) = block.map(|b| (b.others, b.under)).unwrap_or_default();
+                    ducking.push(others, under);
+                    ducking.give(out);
                 }
-                if ce <= block || !self.plays_sound(track.kind, clip) || self.silent.contains(&clip.id) {
-                    continue;
-                }
-                let mixing = self.mixing(track, i);
-                self.mix_clip(clip, &mixing, cs.max(block), ce.min(block_end), block, &mut mix)?;
+                (None, Some(block)) => out.extend(block.others),
+                (None, None) => return Ok(false),
             }
         }
-        // Close decoders for clips that finished before this block; ones that
-        // just finished stay one block longer in case the next clip
-        // continues them.
-        let previous = block - BLOCK_FRAMES;
-        self.voices.retain(|_, v| v.last_block >= previous);
-        out.extend(mix);
-        self.position = block_end;
         Ok(true)
     }
 }

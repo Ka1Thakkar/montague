@@ -373,7 +373,7 @@ fn volume_fades_and_switched_off_tracks_are_heard_and_seen() {
     f.project.apply(Op::SetClip { track: f.tracks[1], clip }).unwrap();
 
     let switch = |p: &mut Project, id, muted, hidden| {
-        p.apply(Op::SetTrack { id, name: "T".into(), muted, hidden, locked: false }).unwrap();
+        p.apply(Op::SetTrack { id, name: "T".into(), muted, hidden, locked: false, duck: 0.0 }).unwrap();
     };
     // Hiding the top track shows the one below, and leaves the sound.
     switch(&mut f.project, f.tracks[0], false, true);
@@ -714,4 +714,60 @@ fn a_volume_with_keyframes_changes_without_steps() {
     let from = (0.7 * f64::from(RATE)) as usize;
     let late = read_all(&mut audio);
     assert!(late.iter().zip(&changed[from..]).skip(2000).all(|(a, b)| (a - b).abs() < 1e-2));
+}
+
+/// Music at a steady level is lowered while the others are heard, is all the
+/// way down when they start, comes back after, and sounds the same from
+/// wherever it is played.
+#[test]
+fn a_ducked_track_drops_under_the_others_wherever_playback_starts() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let mut f = fixture(&make_clip(), &[TrackKind::Video, TrackKind::Audio]);
+    // The other sound: on for 0.5 s, 0.3 s off, on for 0.5 s, then quiet.
+    f.clip(0, 2.0, 2.2, 0.5, true);
+    f.clip(0, 2.8, 2.2, 0.5, true);
+    // The music, from 0 to 6 s.
+    for i in 0..6 {
+        f.clip(1, f64::from(i), 2.5, 1.0, true);
+    }
+    let duck = |p: &mut Project, id, duck| {
+        p.apply(Op::SetTrack { id, name: "T".into(), muted: false, hidden: false, locked: false, duck }).unwrap();
+    };
+    let mix = |p: &Project| read_all(&mut TimelineAudio::new(Arc::new(p.clone()), RATE, 2));
+    let speech = {
+        let mut only = f.project.clone();
+        only.apply(Op::SetTrack { id: f.tracks[1], name: "T".into(), muted: true, hidden: false, locked: false, duck: 0.0 }).unwrap();
+        mix(&only)
+    };
+    let plain = mix(&f.project);
+    duck(&mut f.project, f.tracks[1], 12.0);
+    let ducked = mix(&f.project);
+    assert_eq!(ducked.len(), plain.len());
+    // The music in each, without the other sound.
+    let music = |m: &[f32]| -> Vec<f32> { m.iter().zip(speech.iter().chain(std::iter::repeat(&0.0))).map(|(a, b)| a - b).collect() };
+    let (before, after) = (music(&plain), music(&ducked));
+    let drop = |a: f64, b: f64| 20.0 * f64::from(peak(&after, a, b) / peak(&before, a, b)).log10();
+    assert!(drop(0.1, 1.7).abs() < 0.05, "alone: {}", drop(0.1, 1.7));
+    for (a, b) in [(2.0, 2.5), (2.5, 2.8), (2.8, 3.3), (3.4, 4.0)] {
+        assert!((drop(a, b) + 12.0).abs() < 0.1, "from {a} to {b}: {}", drop(a, b));
+    }
+    assert!((-8.0..-4.0).contains(&drop(4.39, 4.41)), "on the way back up: {}", drop(4.39, 4.41));
+    assert!(drop(4.8, 5.9).abs() < 0.05, "back: {}", drop(4.8, 5.9));
+
+    for at in [0.0, 1.9, 2.65, 3.7, 4.4, 5.0037, 1.0] {
+        let mut audio = TimelineAudio::new(Arc::new(f.project.clone()), RATE, 2);
+        audio.seek(at).unwrap();
+        let from = read_all(&mut audio);
+        let whole = &ducked[(at * f64::from(RATE)) as usize * 2..];
+        assert_eq!(from.len(), whole.len(), "from {at}");
+        let off = from.iter().zip(whole).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(off < 0.02, "from {at}: {off}");
+    }
+
+    // Nothing to go under.
+    duck(&mut f.project, f.tracks[0], 12.0);
+    assert_eq!(mix(&f.project), plain);
 }

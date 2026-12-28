@@ -9,7 +9,7 @@ import { CARDS } from "./Library";
 import { Thumb } from "./MediaBin";
 import { FILLING, fillScale, LARGEST, samePlacement, shapeOf, sizeIn, SMALLEST, type Tried } from "./placement";
 import { position, usePlayback } from "./playback";
-import { baseName, clipName, isDrawn, FLICKS_PER_SECOND, formatTime, fps as rateFps, secs, speedOf, type CardChange, type CardLookChange, type CardStyle, type Clip, type Edit, type Framing, type Grade, type GradeChange, type Motion, type Placement, type PlacementChange, type Paint, type Project, type SceneChange, type SceneLayer, type Template, type Track, type Transition } from "./project";
+import { baseName, clipName, DUCK, isDrawn, FLICKS_PER_SECOND, formatTime, fps as rateFps, MOST_DUCK, secs, speedOf, type CardChange, type CardLookChange, type CardStyle, type Clip, type Edit, type Framing, type Grade, type GradeChange, type Motion, type Placement, type PlacementChange, type Paint, type Project, type SceneChange, type SceneLayer, type Template, type Track, type Transition } from "./project";
 import { useFolded } from "./prefs";
 import { Colour as Swatch, Font, LiveText, TitleLook } from "./TitleLook";
 import { transitionAt } from "./transitions";
@@ -190,7 +190,7 @@ function Clips({ project, picked: kept, tried, onTry, onPlace, onTryGrade, onGra
       {pictures.length > 0 && <Picture {...{ project, clips: pictures, note: of(pictures, clips), tried, onTry, onPlace, following, onFollow, onEdit }} />}
       {footage.length > 0 && <Colour clips={footage} note={of(footage, clips)} onTry={onTryGrade} onGrade={onGrade} />}
       {moving.length > 0 && <Speed clips={moving} onEdit={onEdit} />}
-      {heard.length > 0 && <Sound clips={heard} onEdit={onEdit} />}
+      {heard.length > 0 && <Sound clips={heard} tracks={project.tracks.filter((t) => t.clips.some((c) => heard.some((h) => h.id === c.id)))} onEdit={onEdit} />}
       {others.length > 0 && <Transitions {...{ picked: others, onEdit, asked }} />}
     </Several.Provider>
     </Keying.Provider>
@@ -599,9 +599,10 @@ function Speed({ clips, onEdit }: { clips: Clip[]; onEdit: (edit: Edit) => void 
   );
 }
 
-function Sound({ clips, onEdit }: { clips: Clip[]; onEdit: (edit: Edit) => void }) {
+function Sound({ clips, tracks, onEdit }: { clips: Clip[]; tracks: Track[]; onEdit: (edit: Edit) => void }) {
   const { level, duration } = clips[0];
   const set = (change: { gain?: number; fadeIn?: number; fadeOut?: number }) => onEdit({ kind: "setLevel", clips: ids(clips), at: position().time, ...change });
+  const duck = (duck: number) => onEdit({ kind: "setTrack", track: tracks[0].id, duck });
   const longest = Math.max(0.1, secs(duration));
   const changed = clips.some((c) => c.level.gain || c.keys?.gain || c.level.fadeIn || c.level.fadeOut);
   return (
@@ -609,6 +610,13 @@ function Sound({ clips, onEdit }: { clips: Clip[]; onEdit: (edit: Edit) => void 
       <Slide label="Volume" keys={["gain"]} digits={1} home={0} min={SILENT} max={LOUDEST} step={0.1} say={decibels} value={level.gain} onSet={(gain) => set({ gain })} />
       <Slide label="Fade in" unit=" s" digits={2} home={0} min={0} max={longest} step={0.02} value={secs(level.fadeIn)} onSet={(fadeIn) => set({ fadeIn })} />
       <Slide label="Fade out" unit=" s" digits={2} home={0} min={0} max={longest} step={0.02} value={secs(level.fadeOut)} onSet={(fadeOut) => set({ fadeOut })} />
+      {/* The whole track's, and not something to set on several at once. */}
+      {tracks.length === 1 && (
+        <>
+          <Check label={`Lower all of ${tracks[0].name} under other sound`} checked={!!tracks[0].duck} onChange={(on) => duck(on ? DUCK : 0)} />
+          {!!tracks[0].duck && <Slide label="Lower by" unit=" dB" digits={0} home={DUCK} min={1} max={MOST_DUCK} step={1} value={tracks[0].duck} onSet={duck} />}
+        </>
+      )}
     </Section>
   );
 }

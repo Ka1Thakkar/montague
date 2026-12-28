@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Dialog } from "./Dialog";
-import { EXPORT_FORMATS, type ExportFormat, type ExportOptions, type ExportQuality, type ExportSubtitles, useExportPrefs } from "./exports";
+import { EXPORT_FORMATS, EXPORT_LOUDNESS, type ExportFormat, type ExportLoudness, type ExportOptions, type ExportQuality, type ExportSubtitles, useExportPrefs } from "./exports";
 import { formatTime, type Settings } from "./project";
 
 const QUALITIES: { id: ExportQuality; name: string }[] = [
@@ -142,6 +142,19 @@ export function ExportDialog({
           )}
         </>
       )}
+      <div className="setrow">
+        <span>
+          Loudness
+          <div className="help">{EXPORT_LOUDNESS[prefs.loudness].about}</div>
+        </span>
+        <span className="segments" role="group" aria-label="Loudness">
+          {(Object.keys(EXPORT_LOUDNESS) as ExportLoudness[]).map((l) => (
+            <button key={l} type="button" aria-pressed={prefs.loudness === l} onClick={() => setPrefs({ ...prefs, loudness: l })}>
+              {EXPORT_LOUDNESS[l].name}
+            </button>
+          ))}
+        </span>
+      </div>
       {!all && <div className="setrow">
         <span>
           Range
@@ -164,7 +177,7 @@ export function ExportDialog({
           className="primary"
           disabled={!formats?.length}
           onClick={() =>
-            onExport({ format, quality: prefs.quality, shortSide: picture ? side : null, from: ranged ? from : null, to: ranged ? to : null, subtitles: picture && subtitles ? prefs.subtitles : "off" }, all)
+            onExport({ format, quality: prefs.quality, shortSide: picture ? side : null, from: ranged ? from : null, to: ranged ? to : null, subtitles: picture && subtitles ? prefs.subtitles : "off", loudness: prefs.loudness }, all)
           }
         >
           {all ? "Choose a folder…" : "Choose where…"}

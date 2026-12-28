@@ -10,6 +10,7 @@ pub mod export;
 pub mod follow;
 pub mod index;
 mod layout;
+pub mod lufs;
 pub mod mcp;
 mod panels;
 pub mod preview;
