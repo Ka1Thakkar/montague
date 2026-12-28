@@ -40,6 +40,7 @@ fn publish(app: &AppHandle, gone: Option<&str>) {
 /// A panel's window has gone.
 pub fn closed(app: &AppHandle, label: &str) {
     publish(app, Some(label));
+    crate::voice::window_closed(app, label);
 }
 
 /// Opens `panel` in a window of its own, or brings that forward. Every

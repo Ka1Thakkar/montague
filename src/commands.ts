@@ -18,6 +18,7 @@ export const COMMANDS: [string, string, IconName, string?, string?][] = [
   ["slip_left", "Slip the selected clips to a frame earlier", "back", "⌥,", "content source inside"],
   ["slip_right", "Slip the selected clips to a frame later", "forward", "⌥.", "content source inside"],
   ["add_title", "Add a title", "text", "⌘T", "text words"],
+  ["voice_over", "Record a voice-over", "speech", "⇧⌘R", "microphone narration narrate mic sound"],
   ["make_subtitles", "Make or update the subtitles", "speech", undefined, "captions transcript words srt"],
   ["copy", "Copy", "tracks", "⌘C"],
   ["cut", "Cut", "tracks", "⌘X"],

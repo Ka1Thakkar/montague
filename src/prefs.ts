@@ -69,6 +69,10 @@ export const useBinTab = () => usePref("montague.bin.tab", binTab, String);
 /// The inspector's sections that are folded away.
 const names = (raw: string | null): string[] => (raw ? raw.split(",") : []);
 export const useFolded = () => usePref("montague.inspector.folded", names, String);
+/// The microphone voice-overs are recorded with, null for the system's own,
+/// and whether the timeline is silent meanwhile.
+export const useVoiceInput = () => usePref("montague.voice.input", (raw) => raw || null, (id) => id ?? "");
+export const useVoiceMute = () => usePref("montague.voice.mute", onOff(true), showOnOff);
 /// Which panel is beside the preview.
 export type Side = "inspector" | "agent";
 const side = (raw: string | null): Side => (raw === "agent" ? "agent" : "inspector");

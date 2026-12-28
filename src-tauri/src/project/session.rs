@@ -575,6 +575,23 @@ impl Draft {
         Ok(id)
     }
 
+    /// The project's media for `file`, added unless it has it already.
+    fn add_file(&mut self, file: &Probe) -> Result<MediaId, EditError> {
+        let existing = self.project.media.values().find(|m| {
+            m.path == file.path && m.duration == file.duration && m.has_video == file.has_video && m.has_audio == file.has_audio
+        });
+        if let Some(m) = existing {
+            return Ok(m.id);
+        }
+        let mut op = edit::add_media(&self.project, file.path.clone(), file.duration, file.has_video, file.has_audio);
+        let Op::AddMedia { media } = &mut op else { unreachable!("add_media builds AddMedia") };
+        media.still = file.still;
+        media.aspect = Some(file.aspect).filter(|a| a.is_finite() && *a > 0.0);
+        let id = media.id;
+        self.apply([op])?;
+        Ok(id)
+    }
+
     /// The main track of `kind`, added (video at the top, audio at the
     /// bottom) when there is none.
     fn first_track(&mut self, kind: TrackKind) -> Result<TrackId, EditError> {
@@ -882,6 +899,43 @@ impl Session {
         self.import_files(files, Destination::Project)
     }
 
+    /// Adds sound recorded while the timeline played, where it was spoken: on
+    /// the first audio track with room that can be heard, or a new one. `at`
+    /// is the timeline second recording started from, and `lead` how far into
+    /// the file that is.
+    pub fn add_take(&mut self, file: &Probe, at: f64, lead: f64) -> Result<ClipId, SessionError> {
+        if !(at.is_finite() && lead.is_finite()) || at > 1e6 {
+            return Err(SessionError::Nothing("times must be seconds on a timeline"));
+        }
+        let mut draft = Draft::new(&self.project);
+        let rate = draft.project.settings.rate;
+        let start = snap(at, rate);
+        // The clip starts on a frame, and the sound stays where it was.
+        let source_in = Time::from_secs_f64(lead - at) + start;
+        let (start, source_in) = if source_in < Time::ZERO {
+            // Nothing was heard yet at `at`.
+            let start = Time::from_frames(((start - source_in).0 + rate.frame().0 - 1) / rate.frame().0, rate);
+            (start, Time::from_secs_f64(lead - at) + start)
+        } else {
+            (start, source_in)
+        };
+        let duration = Time::from_frames((file.duration - source_in).frames(rate), rate);
+        if duration <= Time::ZERO {
+            return Err(SessionError::Nothing("the recording is too short to use"));
+        }
+        let media = draft.add_file(file)?;
+        let free = |t: &&Track| t.kind == TrackKind::Audio && !t.locked && !t.muted && t.clips.iter().all(|c| c.end() <= start || c.start >= start + duration);
+        let track = match draft.project.tracks.iter().find(free) {
+            Some(t) => t.id,
+            None => draft.add_track(TrackKind::Audio, next_track_name(&self.project, TrackKind::Audio), self.project.tracks.len())?,
+        };
+        let Op::AddClip { clip, .. } = edit::append(&draft.project, track, media)? else { unreachable!("append builds AddClip") };
+        let id = clip.id;
+        draft.apply([Op::AddClip { track, clip: Clip { start, source_in, duration, ..clip } }])?;
+        self.commit("Record Voice-over", draft.ops)?;
+        Ok(id)
+    }
+
     /// Reads media from other files, such as where they have moved to. The
     /// first must have all its clips use; others that don't are left alone.
     /// Returns how many changed.
@@ -949,24 +1003,7 @@ impl Session {
             draft.apply([Op::SetSettings { settings }])?;
         }
         for file in files {
-            let existing = draft.project.media.values().find(|m| {
-                m.path == file.path
-                    && m.duration == file.duration
-                    && m.has_video == file.has_video
-                    && m.has_audio == file.has_audio
-            });
-            let media: MediaId = match existing {
-                Some(m) => m.id,
-                None => {
-                    let mut op = edit::add_media(&draft.project, file.path.clone(), file.duration, file.has_video, file.has_audio);
-                    let Op::AddMedia { media } = &mut op else { unreachable!("add_media builds AddMedia") };
-                    media.still = file.still;
-                    media.aspect = Some(file.aspect).filter(|a| a.is_finite() && *a > 0.0);
-                    let id = media.id;
-                    draft.apply([op])?;
-                    id
-                }
-            };
+            let media = draft.add_file(file)?;
             match &mut into {
                 Destination::Project => continue,
                 Destination::Over(at) if file.has_video => {
