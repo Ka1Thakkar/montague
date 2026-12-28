@@ -77,19 +77,19 @@ export function ReviewBar({
 /// In its place while a short that was proposed is shown: there is no timeline
 /// as it is to compare with, only whether to keep it.
 export function NewShortBar({ changeset, onKeep, onReject, onHide }: { changeset: Changeset; onKeep: () => void; onReject: () => void; onHide: () => void }) {
-  const { name, length: seconds } = changeset.makes!;
+  const { name, length: seconds, thumbnail } = changeset.makes!;
   return (
     <div className="review-bar">
       <span className="dot wait" aria-hidden />
       <span className="review-what">
         <b>{name}</b>
-        <span className="dim"> proposed short · {length(seconds)}</span>
+        <span className="dim"> proposed {thumbnail ? "thumbnail" : `short · ${length(seconds)}`}</span>
       </span>
       <span className="spacer" />
-      <button onClick={onReject} title="Drop this short; the full video stays as it is">
+      <button onClick={onReject} title="Drop it; the full video stays as it is">
         Reject
       </button>
-      <button className="primary" onClick={onKeep} title="Add it to the project's shorts, as one undo step">
+      <button className="primary" onClick={onKeep} title="Add it to the project, as one undo step">
         Keep
       </button>
       <button className="ghost icon" onClick={onHide} aria-label="Back to the timeline" title="Back to the timeline; it stays in the tabs and the agent panel">

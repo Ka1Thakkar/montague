@@ -67,16 +67,51 @@ pub fn picture_jpegs(pictures: &[Arc<Picture>], max_width: u32) -> Result<Vec<Ve
             if compositor.is_none() {
                 compositor = Some(Compositor::new(width, height)?);
             }
-            let image = compositor.as_mut().expect("made above").draw(picture.clone())?;
-            let mut drawn = frame::Video::new(Pixel::BGRA, width, height);
-            image.copy_into(&mut drawn);
-            let mut out = frame::Video::empty();
-            crate::export::rgb_scaler((width, height), Pixel::YUVJ420P, (width, height), false, true)
-                .and_then(|mut scaler| scaler.run(&drawn, &mut out))
-                .and_then(|()| encode(out))
-                .map_err(|e| e.to_string())
+            let drawn = drawn(compositor.as_mut().expect("made above"), picture.clone(), width, height)?;
+            image(&drawn, ImageKind::Jpeg { quality: QUALITY }).map_err(|e| e.to_string())
         })
         .collect()
+}
+
+/// `picture` drawn `width` by `height` pixels, as BGRA.
+pub fn draw(picture: Arc<Picture>, width: u32, height: u32) -> Result<frame::Video, String> {
+    drawn(&mut Compositor::new(width, height)?, picture, width, height)
+}
+
+fn drawn(compositor: &mut Compositor, picture: Arc<Picture>, width: u32, height: u32) -> Result<frame::Video, String> {
+    let image = compositor.draw(picture)?;
+    let mut drawn = frame::Video::new(Pixel::BGRA, width, height);
+    image.copy_into(&mut drawn);
+    Ok(drawn)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageKind {
+    /// 2 is the best quality, 31 the worst.
+    Jpeg { quality: usize },
+    Png,
+}
+
+/// A drawn picture (see [`draw`]) as an image file's bytes.
+pub fn image(drawn: &frame::Video, kind: ImageKind) -> Result<Vec<u8>, Error> {
+    let (width, height) = (drawn.width(), drawn.height());
+    match kind {
+        ImageKind::Jpeg { quality } => {
+            let mut out = frame::Video::empty();
+            crate::export::rgb_scaler((width, height), Pixel::YUVJ420P, (width, height), false, true)?.run(drawn, &mut out)?;
+            encode(out, codec::Id::MJPEG, quality)
+        }
+        ImageKind::Png => {
+            let mut out = frame::Video::new(Pixel::RGB24, width, height);
+            let (from, to) = (drawn.stride(0), out.stride(0));
+            for (to, from) in out.data_mut(0).chunks_mut(to).zip(drawn.data(0).chunks(from)) {
+                for (to, from) in to.as_chunks_mut::<3>().0.iter_mut().zip(from.as_chunks::<4>().0).take(width as usize) {
+                    *to = [from[2], from[1], from[0]];
+                }
+            }
+            encode(out, codec::Id::PNG, 0)
+        }
+    }
 }
 
 fn even(x: f64) -> u32 {
@@ -115,21 +150,22 @@ pub fn jpeg(picture: &VideoFrame, max_width: u32) -> Result<Vec<u8>, Error> {
     }
     let mut out = frame::Video::empty();
     scaler.run(&src, &mut out)?;
-    encode(out)
+    encode(out, codec::Id::MJPEG, QUALITY)
 }
 
-/// A full-range BT.601 picture as a JPEG.
-fn encode(mut out: frame::Video) -> Result<Vec<u8>, Error> {
-    let codec = encoder::find(codec::Id::MJPEG).ok_or(Error::EncoderNotFound)?;
+/// A picture as an image file: full-range BT.601 as a JPEG of some quality, or
+/// RGB as a PNG.
+fn encode(mut out: frame::Video, id: codec::Id, quality: usize) -> Result<Vec<u8>, Error> {
+    let codec = encoder::find(id).ok_or(Error::EncoderNotFound)?;
     let mut video = codec::context::Context::new_with_codec(codec).encoder().video()?;
     video.set_width(out.width());
     video.set_height(out.height());
-    video.set_format(Pixel::YUVJ420P);
+    video.set_format(out.format());
     video.set_time_base(Rational(1, 1));
     video.set_flags(codec::Flags::QSCALE);
-    video.set_global_quality((QUALITY * QP2LAMBDA) as i32);
+    video.set_global_quality((quality * QP2LAMBDA) as i32);
     let mut video = video.open()?;
-    out.set_quality(QUALITY * QP2LAMBDA);
+    out.set_quality(quality * QP2LAMBDA);
     out.set_pts(Some(0));
     video.send_frame(&out)?;
     video.send_eof()?;

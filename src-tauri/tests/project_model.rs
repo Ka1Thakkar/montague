@@ -284,7 +284,7 @@ fn edits_to_several_timelines_undo_on_their_own() {
                 0 | 1 => {
                     let id = ShortId(p.new_id());
                     let tracks = [TrackKind::Video, TrackKind::Audio].map(|k| montague_lib::project::Track::new(TrackId(p.new_id()), k, "T")).to_vec();
-                    let short = Short { id, name: "S".into(), settings: p.settings.clone(), tracks };
+                    let short = Short { id, name: "S".into(), thumbnail: rng.below(2) == 0, settings: p.settings.clone(), tracks };
                     vec![Op::AddShort { index: rng.below(p.shorts.len() as u64 + 1) as usize, short }, Op::Open { short: Some(id) }]
                 }
                 2 => match any(rng, &p) {

@@ -289,7 +289,7 @@ pub fn subtitles_path(out: &Path) -> PathBuf {
 pub fn shorts(project: &Project, dir: &Path, format: Format) -> Vec<(Project, PathBuf)> {
     let mut taken: Vec<String> = Vec::new();
     let mut out = Vec::new();
-    for short in &project.shorts {
+    for short in project.shorts.iter().filter(|s| !s.thumbnail) {
         let mut p = project.clone();
         if p.open(Some(short.id)).is_err() || p.duration() <= Time::ZERO {
             continue;

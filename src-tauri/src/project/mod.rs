@@ -19,6 +19,7 @@ pub mod session;
 pub mod speed;
 pub mod store;
 pub mod subtitles;
+pub mod thumbnail;
 pub mod time;
 pub mod title;
 pub mod transition;

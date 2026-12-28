@@ -30,11 +30,14 @@ export function Section({ name, note, onReset, children }: { name: string; note?
 
 /// Adds and removes the clips' keyframes at the playhead; null when it isn't
 /// over them.
-export const Keying = createContext<{ state: (props: readonly Prop[]) => Keyed; toggle: ((props: Prop[], on: boolean) => void) | null }>({ state: () => "none", toggle: null });
+export const Keying = createContext<{ state: (props: readonly Prop[]) => Keyed; toggle: ((props: Prop[], on: boolean) => void) | null } | null>({ state: () => "none", toggle: null });
 
 /// Whether something changes over time, and has a keyframe at the playhead.
 function KeyDot({ label, props }: { label: string; props: Prop[] }) {
-  const { state, toggle } = useContext(Keying);
+  const keying = useContext(Keying);
+  // Nothing can on a thumbnail.
+  if (!keying) return null;
+  const { state, toggle } = keying;
   const now = state(props);
   return (
     <button

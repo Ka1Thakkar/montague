@@ -58,6 +58,8 @@ export const usePaceFromTakes = () => usePref("montague.script.paceFromTakes", o
 export const useSafeAreas = () => usePref("montague.guides.safe", onOff(false), showOnOff);
 const cropGuide = (raw: string | null) => (raw && /^\d+:\d+$/.test(raw) ? raw : null);
 export const useCropGuide = () => usePref("montague.guides.crop", cropGuide, (c) => c ?? "");
+/// What the video's length covers of a thumbnail.
+export const useBadgeGuide = () => usePref("montague.guides.badge", onOff(true), showOnOff);
 /// All of the picture, beside a frame that shows only a part of it.
 export const useWholePicture = () => usePref("montague.guides.whole", onOff(true), showOnOff);
 /// Whether the project's files show beside the preview.

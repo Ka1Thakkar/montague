@@ -26,8 +26,8 @@ use super::transition::Transition;
 /// 5 speeds, 6 colour, 7 keyframes, 8 subtitles, 9 cards,
 /// 10 more kinds of them, 11 how they look, 12 their beats and cues,
 /// 13 scenes, 14 shorts, 15 whole pictures over a blurred copy, 16 the words
-/// of subtitles, and 17 tracks lowered under the others.
-pub const FORMAT_VERSION: u32 = 17;
+/// of subtitles, 17 tracks lowered under the others, and 18 thumbnails.
+pub const FORMAT_VERSION: u32 = 18;
 
 /// Ids fit in 53 bits so they survive a round trip through JavaScript
 /// numbers in the UI.
@@ -496,6 +496,9 @@ impl Track {
 pub struct Short {
     pub id: ShortId,
     pub name: String,
+    /// A picture rather than a video: see [`super::thumbnail`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub thumbnail: bool,
     /// While this short is open, the full video's: see [`Project::on`].
     pub settings: Settings,
     pub tracks: Vec<Track>,
@@ -779,6 +782,11 @@ impl Project {
 
     pub fn short(&self, id: ShortId) -> Option<&Short> {
         self.shorts.iter().find(|s| s.id == id)
+    }
+
+    /// Whether the open timeline is a thumbnail's.
+    pub fn on_thumbnail(&self) -> bool {
+        self.on.and_then(|id| self.short(id)).is_some_and(|s| s.thumbnail)
     }
 
     /// The full video's settings, whichever timeline is open.

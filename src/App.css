@@ -731,6 +731,12 @@ svg.i {
   justify-content: flex-end;
 }
 
+/* A thumbnail has nothing to play. */
+.transport.still :is(.transport-time, .transport-keys) > *,
+.transport.still .moving {
+  display: none;
+}
+
 .transport .total {
   margin-left: 4px;
   font-variant-numeric: tabular-nums;
@@ -817,6 +823,246 @@ input.timecode {
   background: var(--panel);
 }
 
+/* A thumbnail's layers, frame and sizes (see ThumbnailBoard.tsx). */
+.board {
+  display: flex;
+  flex: 1;
+  gap: 1px;
+  min-height: 0;
+  border-radius: 0 0 8px 8px;
+  background: var(--ground);
+  overflow: hidden;
+}
+
+.board.dropping {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.board > section {
+  min-width: 0;
+  padding: 10px 12px 12px;
+  background: var(--panel);
+  overflow: hidden auto;
+}
+
+.board h3 {
+  margin: 0 0 8px;
+  font-size: inherit;
+  font-weight: 600;
+}
+
+.board small {
+  color: var(--text-faint);
+  font-size: inherit;
+  font-weight: 400;
+}
+
+.board .dim {
+  margin: 0;
+}
+
+.board-layers {
+  flex: 0 1 300px;
+  min-width: 220px;
+}
+
+.board-layers ul {
+  margin: 0 -6px;
+  padding: 0;
+  list-style: none;
+}
+
+.board-layers li {
+  display: flex;
+  align-items: center;
+  padding-right: 4px;
+  border-radius: 4px;
+}
+
+.board-layers li:hover {
+  background: var(--raised);
+}
+
+.board-layers li.selected {
+  background: color-mix(in srgb, var(--accent) 22%, var(--panel));
+}
+
+.board-layers li.off .layer {
+  opacity: 0.45;
+}
+
+.board-layers .icon {
+  flex: none;
+}
+
+.board-layers li:not(:hover, :focus-within, .selected) .icon:not([aria-pressed="true"]) {
+  opacity: 0;
+}
+
+.board-layers button.layer {
+  flex: 1;
+  gap: 10px;
+  min-width: 0;
+  height: 44px;
+  padding: 0 6px;
+  border: none;
+  background: none;
+  color: inherit;
+}
+
+.layer > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.board-middle {
+  flex: 1 1 0;
+}
+
+.board-middle * + h3 {
+  margin-top: 14px;
+}
+
+.frame-picker {
+  position: relative;
+  display: grid;
+  gap: 6px;
+}
+
+.frame-strip {
+  position: relative;
+  height: 44px;
+  border-radius: 4px;
+  background: var(--sunken);
+  cursor: ew-resize;
+  touch-action: none;
+}
+
+.frame-strip[aria-disabled="true"] {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.frame-strip > canvas:first-child {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+}
+
+.frame-strip > i {
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  width: 2px;
+  margin-left: -1px;
+  border-radius: 1px;
+  background: var(--accent);
+  box-shadow: 0 0 0 1px var(--ground);
+}
+
+/* Fixed to the strip, over what is around it. */
+.frame-held {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  z-index: 5;
+  width: 192px;
+  border-radius: 4px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
+}
+
+.timecode-now {
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.variants {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.variants button {
+  display: grid;
+  gap: 4px;
+  width: 120px;
+  height: auto;
+  padding: 0 0 4px;
+  border: none;
+  background: none;
+  color: var(--text-dim);
+}
+
+.variants button[aria-pressed="true"] {
+  background: none;
+  color: var(--text);
+}
+
+.variants button > div {
+  aspect-ratio: 16 / 9;
+  border-radius: 4px;
+  background: var(--sunken);
+  overflow: hidden;
+}
+
+.variants button[aria-pressed="true"] > div {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.variants span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+:is(.variants, .board-sizes, .new-picture) img {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.board-sizes {
+  flex: none;
+}
+
+.board-sizes > div {
+  display: flex;
+  align-items: flex-end;
+  gap: 14px;
+}
+
+.board-sizes figure {
+  margin: 0;
+}
+
+.board-sizes figure > div {
+  position: relative;
+  aspect-ratio: 16 / 9;
+  border-radius: 8px;
+  background: var(--sunken);
+  overflow: hidden;
+}
+
+/* As YouTube draws it, the same size on all. */
+.board-sizes b {
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.8);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 15px;
+  font-variant-numeric: tabular-nums;
+}
+
+.board-sizes figcaption {
+  margin-top: 6px;
+}
+
 /* Which timeline is open (see TimelineTabs.tsx). */
 .tl-tabs {
   display: flex;
@@ -854,6 +1100,15 @@ input.timecode {
 /* One the agent proposes, not kept yet. */
 .tl-tabs .proposed-short span {
   border-bottom: 1px dashed currentColor;
+}
+
+.tl-tabs [role="tab"] .i {
+  color: var(--text-faint);
+}
+
+.tl-tabs .new-thumbnail {
+  flex: none;
+  height: 22px;
 }
 
 .tl-tabs .find-shorts {
@@ -1437,6 +1692,24 @@ input.timecode {
   border-color: rgba(255, 255, 255, 0.35);
 }
 
+/* What the video's length covers of a thumbnail in a phone's feed, 168 px
+   wide. */
+.badge-zone {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  display: grid;
+  place-items: center;
+  width: 24%;
+  height: 22%;
+  border: 1px dashed rgba(255, 255, 255, 0.7);
+  background: rgba(0, 0, 0, 0.55);
+  color: rgba(255, 255, 255, 0.85);
+  font-size: 3.5cqw;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
 .safe-centre {
   position: absolute;
   left: 50%;
@@ -1677,6 +1950,14 @@ input.timecode {
   margin-left: auto;
   color: var(--warn);
   white-space: nowrap;
+}
+
+.new-picture {
+  margin: 8px 10px 0;
+  aspect-ratio: 16 / 9;
+  border-radius: 4px;
+  background: var(--sunken);
+  overflow: hidden;
 }
 
 .new-short > p {

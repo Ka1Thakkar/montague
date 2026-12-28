@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { canMake, clock, keepShort, type Changeset } from "./project";
+import { canMake, clock, keepShort, makes, type Changeset } from "./project";
+import { useThumbnail } from "./thumbnails";
 import { Icon } from "./Icon";
 import { showProposal } from "./review";
 import { AgentPicker } from "./AgentPicker";
@@ -79,36 +80,43 @@ function brief(input: unknown) {
 
 /// A short the agent proposes: what it is and why, to keep or turn down.
 function NewShort({ changeset, onError }: { changeset: Changeset; onError: (e: unknown) => void }) {
-  const { name, length, firstLine } = changeset.makes!;
+  const { name, length, firstLine, thumbnail } = changeset.makes!;
   const fits = canMake(changeset);
-  const reason = changeset.proposals.find((p) => p.intent.kind === "makeShort")?.label;
+  const reason = changeset.proposals.find(makes)?.label;
   const lost = changeset.proposals.filter((p) => p.conflict).length;
   return (
     <div className="changeset new-short">
       <div className="changeset-head">
-        <button className="changeset-title" disabled={!fits} onClick={() => showProposal({ changeset: changeset.id, proposal: null })} title="Show it on the timeline and play it">
+        <button className="changeset-title" disabled={!fits} onClick={() => showProposal({ changeset: changeset.id, proposal: null })} title={thumbnail ? "Show it in the preview" : "Show it on the timeline and play it"}>
           {name}
         </button>
         <span className="meta">
           {" "}
-          · short, {clock(length)} · {changeset.author}
+          · {thumbnail ? "thumbnail" : `short, ${clock(length)}`} · {changeset.author}
         </span>
       </div>
+      {thumbnail && fits && <Pictured changeset={changeset} />}
       {firstLine && <p className="first-line">“{firstLine}”</p>}
       {reason && <p className="meta">{reason}</p>}
       {!fits ? (
-        <p className="warn">What it is made of is no longer in the full video.</p>
+        <p className="warn">What it is made of is no longer in the {thumbnail ? "project" : "full video"}.</p>
       ) : (
         lost > 0 && <p className="warn">{lost === 1 ? "One change to it no longer fits and is" : `${lost} changes to it no longer fit and are`} left out.</p>
       )}
       <div className="changeset-actions">
-        <button className="primary" disabled={!fits} onClick={() => keepShort(changeset).catch(onError)} title="Add it to the project's shorts, as one undo step">
+        <button className="primary" disabled={!fits} onClick={() => keepShort(changeset).catch(onError)} title="Add it to the project, as one undo step">
           Keep
         </button>
         <button onClick={() => invoke("changeset_reject", { id: changeset.id }).catch(onError)}>Reject</button>
       </div>
     </div>
   );
+}
+
+/// The thumbnail a changeset would make.
+function Pictured({ changeset: { id, makes, proposals } }: { changeset: Changeset }) {
+  const picture = useThumbnail(JSON.stringify(proposals), makes!.id, id, 480);
+  return <div className="new-picture">{picture && <img src={picture} alt="" draggable={false} />}</div>;
 }
 
 export function AgentPanel({

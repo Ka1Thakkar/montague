@@ -21,6 +21,7 @@ pub mod script;
 mod scripts;
 mod speech;
 mod subtitles;
+pub mod thumbnail;
 pub mod voice;
 mod windows;
 mod workspace;
@@ -133,6 +134,8 @@ pub fn run() {
             workspace::project_redo,
             workspace::project_export,
             workspace::shorts_export,
+            thumbnail::thumbnail_picture,
+            thumbnail::thumbnail_export,
             workspace::export_formats,
             workspace::export_cancel,
             clip_art::clip_waveform,

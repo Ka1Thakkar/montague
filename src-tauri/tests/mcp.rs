@@ -784,3 +784,49 @@ async fn an_agent_proposes_shorts() {
     transcripts.stop();
     let _ = std::fs::remove_dir_all(&cache);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_proposes_thumbnails() {
+    if !ffmpeg_available() {
+        return;
+    }
+    decode::init().unwrap();
+    let desk = Arc::new(TestDesk::default());
+    desk.session.lock().unwrap().import(&[decode::probe(&footage()).unwrap()]).unwrap();
+    let callers = Arc::new(Callers::default());
+    callers.allow("secret", "Agent");
+    let server = mcp::serve(desk.clone(), callers, 0).await.unwrap();
+    let addr = server.addr;
+    let ask = |tool: &'static str, args: Value| async move { call(addr, "secret", tool, args).await };
+    let media = ask("get_timeline", json!({})).await.unwrap()["media"][0]["id"].as_u64().unwrap();
+
+    // A frame or a copy, not both or neither, and nothing is left behind.
+    for from in [json!({}), json!({"media": media}), json!({"media": media, "at": 1.0, "like": 1}), json!({"like": 12345}), json!({"media": 999, "at": 1.0})] {
+        let mut args = json!({"name": "No", "reason": ""});
+        args.as_object_mut().unwrap().extend(from.as_object().unwrap().clone());
+        assert!(ask("make_thumbnail", args).await.is_err(), "{from}");
+    }
+    assert!(desk.session.lock().unwrap().changesets().is_empty());
+
+    let made = ask("make_thumbnail", json!({"name": "Close up", "reason": "Their face says it", "media": media, "at": 1.0})).await.unwrap();
+    let short = made["short"].clone();
+    let words = ask("add_title", json!({"text": "Gone", "style": "title", "at": made["moment"], "short": short})).await.unwrap();
+    assert_eq!((&words["changeset"], &words["timeline"]), (&made["changeset"], &json!("Close up")), "{words}");
+    let picked = ask("pick_frame", json!({"clip": made["clips"][0], "at": 2.0})).await.unwrap();
+    assert_eq!(picked["changeset"], made["changeset"]);
+    let frames = call_raw(addr, "secret", "get_frames", json!({"times": [made["moment"]], "short": short, "width": 168})).await;
+    assert_ne!(frames["isError"], json!(true), "{frames}");
+
+    // Listed apart from the shorts, and copied only once it is kept.
+    assert_eq!(ask("list_shorts", json!({})).await.unwrap()["shorts"], json!([]));
+    let listed = ask("list_thumbnails", json!({})).await.unwrap()["thumbnails"].clone();
+    assert_eq!((&listed[0]["id"], &listed[0]["proposed"]), (&short, &json!(true)));
+    let like = json!({"name": "Close up, no words", "reason": "", "like": short});
+    assert!(ask("make_thumbnail", like.clone()).await.unwrap_err().contains("keeps it"));
+    desk.session.lock().unwrap().apply_changeset(made["changeset"].as_u64().unwrap(), None).unwrap();
+    let copy = ask("make_thumbnail", like).await.unwrap();
+    assert_eq!(copy["clips"].as_array().unwrap().len(), 2);
+    assert_eq!(ask("remove_short", json!({"short": copy["short"]})).await.unwrap()["takenBack"], copy["short"]);
+    assert_eq!(ask("list_thumbnails", json!({})).await.unwrap()["thumbnails"].as_array().unwrap().len(), 1);
+    server.stop();
+}

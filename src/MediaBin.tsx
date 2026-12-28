@@ -28,12 +28,12 @@ function cardColours({ style, accent, ink, panel }: CardLook) {
 
 const length = (t: number) => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, "0")}`;
 
-/// A frame from a little way in, or a note for sound.
-export function Thumb({ media }: { media: Media }) {
+/// The frame at `at`, flicks, or from a little way in; or a note for sound.
+export function Thumb({ media, at }: { media: Media; at?: number }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const owner = useRef({}).current;
   const [, redraw] = useReducer((n: number) => n + 1, 0);
-  const time = media.still ? 0 : Math.min(2, secs(media.duration) / 4);
+  const time = media.still ? 0 : at !== undefined ? secs(at) : Math.min(2, secs(media.duration) / 4);
   useEffect(() => {
     const stop = onMedia("picture", media.path, redraw);
     return () => {

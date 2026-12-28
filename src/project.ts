@@ -176,7 +176,8 @@ export type CueEntry = CueKey & {
   length: number | null;
 };
 /// A timeline beside the full video's, with a size of its own.
-export type Short = { id: number; name: string; settings: Settings; tracks: Track[] };
+/// A thumbnail is one that is a single picture (see thumbnails.ts).
+export type Short = { id: number; name: string; thumbnail?: boolean; settings: Settings; tracks: Track[] };
 export type Project = {
   version: number;
   /// The open timeline's, as `tracks` are.
@@ -237,11 +238,13 @@ export type Changeset = {
   /// The short its proposals are for, null for the full video.
   on: number | null;
   /// The short they would make, `length` seconds long.
-  makes?: { id: number; name: string; length: number; firstLine: string | null } | null;
+  makes?: { id: number; name: string; thumbnail?: boolean; length: number; firstLine: string | null } | null;
 };
 
+/// Whether a proposal is what makes the short its changeset is for.
+export const makes = ({ intent }: Proposal) => intent.kind === "makeShort" || (intent.kind === "edit" && intent.edit.kind === "makeThumbnail");
 /// Whether the short a changeset is for can still be made.
-export const canMake = (c: Changeset) => !!c.makes && c.proposals.every((p) => p.intent.kind !== "makeShort" || !p.conflict);
+export const canMake = (c: Changeset) => !!c.makes && c.proposals.every((p) => !makes(p) || !p.conflict);
 
 /// Keeps a proposed short, with everything proposed for it that still fits.
 export const keepShort = (c: Changeset) => invoke("changeset_apply", { id: c.id, only: c.proposals.filter((p) => !p.conflict).map((p) => p.id) });
@@ -280,7 +283,7 @@ export type Edit =
   | { kind: "key"; clips: number[]; props: Prop[]; at: number; on?: boolean }
   | { kind: "moveKeys"; clip: number; from: number; to: number }
   | { kind: "ease"; clips: number[]; at: number; ease: Ease }
-  | { kind: "addTitle"; at: number; style: TitleStyle }
+  | { kind: "addTitle"; at: number; style: TitleStyle; title?: TitleChange }
   /// What is left out of `change` stays as it is. For a subtitle, all but
   /// the words changes on every line.
   | { kind: "setTitle"; clips: number[]; change: TitleChange }
@@ -305,13 +308,23 @@ export type Edit =
   /// A new, empty short, which is opened.
   | { kind: "addShort"; name: string | null }
   | { kind: "renameShort"; short: number; name: string }
-  | { kind: "removeShort"; short: number };
+  | { kind: "removeShort"; short: number }
+  /// A new thumbnail, which is opened: a copy of `like`, or the frame at `at`
+  /// on the open timeline.
+  | { kind: "makeThumbnail"; name: string | null; at?: number; like?: number }
+  /// Has a clip that holds a frame of a video hold the one at `at`, seconds
+  /// of the video's own time.
+  | { kind: "pickFrame"; clip: number; at: number }
+  /// To `index` from the top.
+  | { kind: "moveTrack"; track: number; index: number };
 
 export const secs = (flicks: number) => flicks / FLICKS_PER_SECOND;
-/// "1:05" for 65 seconds.
+/// "1:05" for 65 seconds, "1:00:05" for an hour more.
 export const clock = (seconds: number) => {
   const s = Math.round(seconds);
-  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+  const two = (n: number) => String(n).padStart(2, "0");
+  const m = Math.floor(s / 60);
+  return m < 60 ? `${m}:${two(s % 60)}` : `${Math.floor(m / 60)}:${two(m % 60)}:${two(s % 60)}`;
 };
 /// Times normal speed, negative backwards, and 0 for a freeze frame.
 export const speedOf = (clip: Clip) => (clip.speed ?? 1000) / 1000;
@@ -343,8 +356,8 @@ export function timelines(project: Project) {
   const on = project.on ?? null;
   const full = project.shorts.find((s) => s.id === on) ?? project;
   return [
-    { id: null as number | null, name: "Full video", settings: full.settings, tracks: full.tracks, open: on === null },
-    ...project.shorts.map(({ id, name, ...held }) => ({ id: id as number | null, name, ...(id === on ? { settings: project.settings, tracks: project.tracks } : held), open: id === on })),
+    { id: null as number | null, name: "Full video", thumbnail: false, settings: full.settings, tracks: full.tracks, open: on === null },
+    ...project.shorts.map(({ id, name, thumbnail, ...held }) => ({ id: id as number | null, name, thumbnail: !!thumbnail, ...(id === on ? { settings: project.settings, tracks: project.tracks } : held), open: id === on })),
   ];
 }
 
