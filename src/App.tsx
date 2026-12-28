@@ -32,6 +32,7 @@ import { Meters } from "./Meters";
 import { Menu } from "./Menu";
 import { keyTimes, posed, type Prop } from "./keys";
 import { Placer } from "./Placer";
+import { isOwn } from "./Markers";
 import { WholePicture } from "./WholePicture";
 import { TitleMenu } from "./TitleMenu";
 import { refreshPictures, retryMedia } from "./clipMedia";
@@ -76,7 +77,7 @@ const PAGE_KEY = "montague.page";
 type Page = "script" | "edit";
 /// Menu actions that act on the timeline; on the Script page they'd change
 /// something out of sight, so they wait for the Edit page.
-const TIMELINE_ACTIONS = new Set(["import_on_top", "add_title", "make_subtitles", "split", "delete", "ripple_delete", "detach_sound", "freeze", "keyframe", "next_keyframe", "previous_keyframe", "paste_insert", "duplicate", "mark_in", "mark_out", "clear_marks", "go_in", "go_out", "toggle_loop", "toggle_safe_areas", "new_short", "make_short", "delete_short"]);
+const TIMELINE_ACTIONS = new Set(["import_on_top", "add_title", "make_subtitles", "split", "delete", "ripple_delete", "detach_sound", "freeze", "keyframe", "next_keyframe", "previous_keyframe", "nudge_left", "nudge_right", "slip_left", "slip_right", "add_marker", "next_marker", "previous_marker", "paste_insert", "duplicate", "mark_in", "mark_out", "clear_marks", "go_in", "go_out", "toggle_loop", "toggle_safe_areas", "new_short", "make_short", "delete_short"]);
 
 /// Menu actions that open something over the main window's page.
 const DIALOG_ACTIONS = new Set(["export", "project_settings", "settings"]);
@@ -166,6 +167,10 @@ function App({ panel }: { panel?: Panel }) {
   const [notice, setNotice] = useState<string | null>(null);
   /// How far looking for faces has got, from 0 to 1, while it goes on.
   const [following, setFollowing] = useState<number | null>(null);
+  /// The marker whose name is being typed.
+  const [naming, setNaming] = useState<number | null>(null);
+  /// The markers there were when one was asked for, to name the new one.
+  const unnamed = useRef<Set<number> | null>(null);
   const [exported, setExported] = useState<Exported | null>(null);
   /// Range marks (timeline seconds) and whether playback loops over them.
   const [marks, setMarks] = useShared<Marks>("marks", () => NO_MARKS);
@@ -937,6 +942,33 @@ function App({ panel }: { panel?: Panel }) {
     const times = clips.flatMap((c) => keyTimes(c).map((at) => secs(c.start + at))).filter((t) => (t - now) * step > 0.51 / fps);
     if (times.length) latest.current.seekTo(step > 0 ? Math.min(...times) : Math.max(...times));
   };
+  /// Moves the selected clips by frames, or what they show.
+  const nudge = (frames: number, slip: boolean) => {
+    if (latest.current.selection.size) edit({ kind: "nudge", clips: selected(), frames, slip });
+  };
+  /// Marks the moment at the playhead. While it's paused its name can be
+  /// typed at once, and with a marker there already, that one's.
+  const addMarker = () => {
+    if (showCurrent()) return;
+    const { snapshot, fps } = latest.current;
+    if (!snapshot) return;
+    const at = frameTime();
+    const { project } = snapshot;
+    const here = project.markers.find((m) => isOwn(m) && markerTimes(project, m).some((t) => Math.abs(secs(t) - at) < 0.5 / fps));
+    if (here) return setNaming(here.id);
+    unnamed.current = position().playing ? null : new Set(project.markers.map((m) => m.id));
+    invoke("project_edit", { edit: { kind: "addMarker", at } satisfies Edit }).catch((e) => {
+      unnamed.current = null;
+      fail(e);
+    });
+  };
+  const toMarker = (step: 1 | -1) => {
+    const { shown, fps } = latest.current;
+    if (!shown) return;
+    const now = position().time;
+    const times = shown.markers.flatMap((m) => markerTimes(shown, m).map(secs)).filter((t) => (t - now) * step > 0.51 / fps);
+    if (times.length) latest.current.seekTo(step > 0 ? Math.min(...times) : Math.max(...times));
+  };
   const detachSound = () => edit({ kind: "detachSound", clips: selected() });
   // While the script editor has focus, Undo and Redo are its own: finer
   // steps than the project's, and they never touch the timeline.
@@ -985,6 +1017,14 @@ function App({ panel }: { panel?: Panel }) {
   /// Puts a panel in a window of its own, or back.
   const pop = (t: Panel | "agent") => (away.includes(t) ? void invoke("panel_close", { panel: t }).catch(fail) : openPanel(t));
 
+  // The marker asked for is there: its name can be typed.
+  useEffect(() => {
+    const added = unnamed.current && snapshot?.project.markers.find((m) => isOwn(m) && !unnamed.current!.has(m.id));
+    if (!added) return;
+    unnamed.current = null;
+    setNaming(added.id);
+  }, [snapshot]);
+
   // Handlers read the latest state through a ref, so listeners are attached
   // once instead of on every position update.
   const actions: Record<string, () => unknown> = {
@@ -1014,6 +1054,13 @@ function App({ panel }: { panel?: Panel }) {
     keyframe,
     next_keyframe: () => toKeyframe(1),
     previous_keyframe: () => toKeyframe(-1),
+    nudge_left: () => nudge(-1, false),
+    nudge_right: () => nudge(1, false),
+    slip_left: () => nudge(-1, true),
+    slip_right: () => nudge(1, true),
+    add_marker: addMarker,
+    next_marker: () => toMarker(1),
+    previous_marker: () => toMarker(-1),
     copy,
     cut,
     paste: () => paste(false),
@@ -1086,8 +1133,8 @@ function App({ panel }: { panel?: Panel }) {
       .then((w) => w?.setFocus())
       .catch(fail);
   };
-  const latest = useRef({ snapshot, selection, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, writing, useProxies, safeAreas, settings, dialog, covered, proposedShown, reviewKey, playable, shownDuration, left, opening, openTimeline, marked, making, cameFrom });
-  latest.current = { snapshot, selection, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, writing, useProxies, safeAreas, settings, dialog, covered, proposedShown, reviewKey, playable, shownDuration, left, opening, openTimeline, marked, making, cameFrom };
+  const latest = useRef({ shown, nudge, snapshot, selection, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, writing, useProxies, safeAreas, settings, dialog, covered, proposedShown, reviewKey, playable, shownDuration, left, opening, openTimeline, marked, making, cameFrom });
+  latest.current = { shown, nudge, snapshot, selection, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, writing, useProxies, safeAreas, settings, dialog, covered, proposedShown, reviewKey, playable, shownDuration, left, opening, openTimeline, marked, making, cameFrom };
 
   useEffect(() => {
     const changes = listen<Snapshot>("project://changed", (e) => applySnapshot(e.payload));
@@ -1210,11 +1257,20 @@ function App({ panel }: { panel?: Panel }) {
         if (keyframes !== "keyframe" || !e.repeat) actions[keyframes]();
         return;
       }
+      // A frame at a time, or ten with Shift; with Alt, what they show.
+      const by = { Comma: -1, Period: 1 }[e.code];
+      if (by && !e.metaKey && !e.ctrlKey) {
+        e.preventDefault();
+        latest.current.nudge(by * (e.shiftKey ? 10 : 1), e.altKey);
+        return;
+      }
       // Modified keys belong to the menu.
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.code === "KeyM") {
         // Holding M would otherwise flip mute on every key repeat.
-        if (!e.repeat) toggleMute();
+        if (!e.repeat) (e.shiftKey ? actions.add_marker : toggleMute)();
+        // Not the first letter of the marker's name.
+        e.preventDefault();
         return;
       }
       // Step from the exact frame start so repeated presses never skip.
@@ -1232,6 +1288,12 @@ function App({ panel }: { panel?: Panel }) {
         case "ArrowRight":
           e.preventDefault();
           seekTo(current + (e.shiftKey ? 1 : frame));
+          break;
+        case "ArrowDown":
+        case "ArrowUp":
+          if (!e.shiftKey) break;
+          e.preventDefault();
+          (e.code === "ArrowDown" ? actions.next_marker : actions.previous_marker)();
           break;
         case "KeyJ":
           if (!e.repeat) shuttle(-1);
@@ -1389,7 +1451,7 @@ function App({ panel }: { panel?: Panel }) {
     if (!project) return [];
     const theme = loadTheme();
     const timeline = !writing;
-    const usable: Record<string, boolean> = { select_all: timeline, undo: !!snapshot?.undo, redo: !!snapshot?.redo, export: hasClips && exporting === null, play: playable, split: hasClips, freeze: hasClips, make_subtitles: hasClips, delete: selection.size > 0, ripple_delete: selection.size > 0, copy: timeline && selection.size > 0, cut: timeline && selection.size > 0, duplicate: selection.size > 0, paste: timeline && clipboard !== null, paste_insert: clipboard !== null, detach_sound: selectedVideoWithSound, delete_short: on !== null, make_short: marked, find_shorts: sayable };
+    const usable: Record<string, boolean> = { select_all: timeline, undo: !!snapshot?.undo, redo: !!snapshot?.redo, export: hasClips && exporting === null, play: playable, split: hasClips, freeze: hasClips, make_subtitles: hasClips, delete: selection.size > 0, ripple_delete: selection.size > 0, nudge_left: selection.size > 0, nudge_right: selection.size > 0, slip_left: selection.size > 0, slip_right: selection.size > 0, add_marker: hasClips, next_marker: !!project.markers.length, previous_marker: !!project.markers.length, copy: timeline && selection.size > 0, cut: timeline && selection.size > 0, duplicate: selection.size > 0, paste: timeline && clipboard !== null, paste_insert: clipboard !== null, detach_sound: selectedVideoWithSound, delete_short: on !== null, make_short: marked, find_shorts: sayable };
     const act = (id: string) => () => {
       if (!main && DIALOG_ACTIONS.has(id)) return inMain(id);
       if (page === "script" && TIMELINE_ACTIONS.has(id)) setPage("edit");
@@ -1546,6 +1608,8 @@ function App({ panel }: { panel?: Panel }) {
               <Timeline
                 tabs={<TimelineTabs key={session} project={snapshot.project} solo={!main} marked={marked} proposed={changesets.filter(canMake)} shown={making?.id ?? null} onProposed={(id) => showReview({ changeset: id, proposal: null })} onFind={sayable ? findShorts : undefined} onOpen={openTimeline} onNew={marked ? makeShort : newShort} onRename={renameShort} onRemove={removeShort} />}
                 project={shown}
+                naming={naming}
+                onNaming={setNaming}
                 duration={shownDuration}
                 fps={fps}
                 selection={selection}

@@ -603,13 +603,22 @@ pub fn menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         .item(&item("ripple_delete", "Ripple Delete (⇧⌫)", None)?)
         .item(&item("detach_sound", "Detach Sound", None)?)
         .item(&item("freeze", "Freeze Frame at Playhead", None)?)
-        .item(&item("keyframe", "Add or Remove Keyframe (⌥K)", None)?);
+        .item(&item("keyframe", "Add or Remove Keyframe (⌥K)", None)?)
+        .separator()
+        .item(&item("nudge_left", "Nudge Earlier (,)", None)?)
+        .item(&item("nudge_right", "Nudge Later (.)", None)?)
+        .item(&item("slip_left", "Slip to an Earlier Part (⌥,)", None)?)
+        .item(&item("slip_right", "Slip to a Later Part (⌥.)", None)?);
     // Elsewhere settings live at the foot of the Edit menu.
     #[cfg(not(target_os = "macos"))]
     let edit = edit.separator().item(&settings);
     menu.append(&edit.build()?)?;
 
     let mark = SubmenuBuilder::new(app, "Mark")
+        .item(&item("add_marker", "Add or Rename Marker (⇧M)", None)?)
+        .item(&item("next_marker", "Next Marker (⇧↓)", None)?)
+        .item(&item("previous_marker", "Previous Marker (⇧↑)", None)?)
+        .separator()
         .item(&item("mark_in", "Set Range Start (I)", None)?)
         .item(&item("mark_out", "Set Range End (O)", None)?)
         .item(&item("clear_marks", "Clear Range", Some("Alt+X"))?)

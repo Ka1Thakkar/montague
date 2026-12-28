@@ -482,6 +482,20 @@ pub enum Edge {
     End,
 }
 
+/// From when until when `c` would play if all of its media showed, on the
+/// timeline. None for what has no more to it than what shows.
+fn all_of(project: &Project, c: &Clip) -> Result<Option<(Time, Time)>, EditError> {
+    if project.is_still(c) || c.speed.frozen() {
+        return Ok(None);
+    }
+    let media = project.media.get(&c.media).ok_or(EditError::UnknownMedia(c.media))?.duration;
+    Ok(Some(if c.speed.reversed() {
+        (c.end() - c.speed.timeline(media - c.source_in), c.start + c.speed.timeline(c.source_out()))
+    } else {
+        (c.start - c.speed.timeline(c.source_in), c.start + c.speed.timeline(media - c.source_in))
+    }))
+}
+
 /// Moves one edge of a clip to timeline time `to`, showing more or less of
 /// its media; the other edge stays put. The edge stops at the media's own
 /// start or end, at the neighbouring clips on the track, at zero, and
@@ -491,17 +505,7 @@ pub fn trim(project: &Project, clip: ClipId, edge: Edge, to: Time, min_length: T
     let (ti, ci) = project.find_clip(clip).ok_or(EditError::UnknownClip(clip))?;
     let track = &project.tracks[ti];
     let c = &track.clips[ci];
-    // From when until when there is more of it to show, on the timeline.
-    let more = if project.is_still(c) || c.speed.frozen() {
-        None
-    } else {
-        let media = project.media.get(&c.media).ok_or(EditError::UnknownMedia(c.media))?.duration;
-        Some(if c.speed.reversed() {
-            (c.end() - c.speed.timeline(media - c.source_in), c.start + c.speed.timeline(c.source_out()))
-        } else {
-            (c.start - c.speed.timeline(c.source_in), c.start + c.speed.timeline(media - c.source_in))
-        })
-    };
+    let more = all_of(project, c)?;
     let prev_end = ci.checked_sub(1).map_or(Time::ZERO, |i| track.clips[i].end());
     let next_start = track.clips.get(ci + 1).map(|n| n.start);
     let (lo, hi) = match edge {
@@ -520,6 +524,54 @@ pub fn trim(project: &Project, clip: ClipId, edge: Edge, to: Time, min_length: T
         Edge::End => c.with_end(to),
     };
     Ok((new != *c).then_some(Op::SetClip { track: track.id, clip: new }))
+}
+
+/// Has clips show what comes `by` later in their media, or earlier when it is
+/// negative, without moving them. They go by the same, so a picture and its
+/// sound stay together, and stop where one of them has no more. None when one
+/// has only what it shows, as a still does.
+pub fn slip(project: &Project, clips: &[ClipId], by: Time) -> Result<Option<Vec<Op>>, EditError> {
+    let mut found = Vec::new();
+    let (mut least, mut most) = (Time(i64::MIN), Time(i64::MAX));
+    for &id in clips {
+        let (track, c) = project.clip(id).ok_or(EditError::UnknownClip(id))?;
+        let Some((first, last)) = all_of(project, c)? else { return Ok(None) };
+        (least, most) = (least.max(first - c.start), most.min(last - c.end()));
+        found.push((track.id, c));
+    }
+    // Rounding can leave one a flick past the end of its media.
+    let by = by.clamp(least.min(Time::ZERO), most.max(Time::ZERO));
+    let slipped = |c: &Clip| {
+        let media = if c.speed.reversed() { -c.speed.media(by) } else { c.speed.media(by) };
+        let last = project.media.get(&c.media).map_or(Time::ZERO, |m| m.duration - c.speed.media(c.duration));
+        Clip { source_in: (c.source_in + media).min(last).max(Time::ZERO), ..c.clone() }
+    };
+    Ok(Some(found.into_iter().map(|(track, c)| (track, c, slipped(c))).filter(|(_, c, new)| *c != new).map(|(track, _, clip)| Op::SetClip { track, clip }).collect()))
+}
+
+/// Moves the cut between `clip` and the one that follows right on to timeline
+/// time `to`: one gets longer as the other gets shorter, and nothing else
+/// moves. It stops where either has no more media, and `min_length` short of
+/// their other ends. None when no clip follows right on.
+pub fn roll(project: &Project, clip: ClipId, to: Time, min_length: Time) -> Result<Option<Vec<Op>>, EditError> {
+    let (track, a) = project.clip(clip).ok_or(EditError::UnknownClip(clip))?;
+    let Some(b) = track.clips.iter().find(|c| c.start == a.end()) else { return Ok(None) };
+    let least = all_of(project, b)?.map_or(Time::ZERO, |(first, _)| first).max(a.start + min_length);
+    let most = all_of(project, a)?.map_or(a.start + LONGEST_STILL, |(_, last)| last).min(b.end() - min_length);
+    if least > most {
+        return Err(EditError::BadRange(clip));
+    }
+    let to = to.clamp(least, most);
+    if to == a.end() {
+        return Ok(Some(Vec::new()));
+    }
+    let set = |clip| Op::SetClip { track: track.id, clip };
+    let mut ops = vec![set(a.with_end(to)), set(b.with_start(to))];
+    // The one that gets shorter makes room first.
+    if to > a.end() {
+        ops.reverse();
+    }
+    Ok(Some(ops))
 }
 
 /// Moves clips by `by` along the timeline, and onto `to_track` when given.

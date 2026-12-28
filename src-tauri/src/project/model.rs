@@ -823,6 +823,25 @@ impl Project {
         times
     }
 
+    /// The moment in the footage that is on at timeline time `t`, for a
+    /// marker: the main footage's, or else that of what is over it, or of the
+    /// sound. `first` is the file to choose when it is on then.
+    pub(super) fn footage_at(&self, t: Time, first: Option<MediaId>) -> Option<(MediaId, Time)> {
+        let lowest = self.tracks.iter().rev().filter(|t| t.kind == TrackKind::Video);
+        let on = lowest.chain(self.tracks.iter().filter(|t| t.kind == TrackKind::Audio)).flat_map(|track| &track.clips).filter(|c| c.start <= t && t < c.end());
+        let near = self.settings.rate.frame().0 / 2;
+        let found: Vec<_> = on
+            .filter_map(|c| {
+                let at = c.media_at(t).min(c.source_out() - Time(1));
+                let media = self.media.get(&c.media)?;
+                // Not a picture whose sound is somewhere else.
+                let shows = at >= Time::ZERO && at <= media.duration && self.moments(c.media, at).iter().any(|m| (*m - t).0.abs() <= near);
+                shows.then_some((c.media, at))
+            })
+            .collect();
+        found.iter().find(|(m, _)| Some(*m) == first).or(found.first()).copied()
+    }
+
     /// Whether something fills placeholder `marker` wherever it shows:
     /// another file's picture covers the whole of its length there. Titles
     /// and cards over it don't count.
