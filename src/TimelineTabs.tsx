@@ -19,6 +19,7 @@ export function TimelineTabs({
   onFind,
   onOpen,
   onNew,
+  onThumbnail,
   onRename,
   onRemove,
 }: {
@@ -36,6 +37,8 @@ export function TimelineTabs({
   /// Null is the full video's.
   onOpen: (short: number | null) => void;
   onNew: () => void;
+  /// Makes a thumbnail of the frame at the playhead; absent on one.
+  onThumbnail?: () => void;
   onRename: (short: number, name: string) => void;
   onRemove: (short: number) => void;
 }) {
@@ -96,13 +99,13 @@ export function TimelineTabs({
   return (
     <div className="tl-tabs" data-tauri-drag-region={solo || undefined}>
       <div className="side-tabs" role="tablist" aria-label="Timelines" ref={list}>
-        {all.map(({ id, name, tracks, open }) =>
+        {all.map(({ id, name, thumbnail, tracks, open }) =>
           id !== null && renaming?.id === id ? (
             <input
               key={id}
               type="text"
               autoFocus
-              aria-label="Short name"
+              aria-label="Name"
               value={renaming.name}
               onFocus={(e) => e.currentTarget.select()}
               onChange={(e) => setRenaming({ id, name: e.currentTarget.value })}
@@ -136,7 +139,7 @@ export function TimelineTabs({
               }}
             >
               <span>{name}</span>
-              <small>{clock(duration({ tracks }))}</small>
+              {thumbnail ? <Icon name="picture" /> : <small>{clock(duration({ tracks }))}</small>}
             </button>
           ),
         )}
@@ -152,13 +155,18 @@ export function TimelineTabs({
             onKeyDown={keys}
           >
             <span>{makes!.name}</span>
-            <small>{clock(makes!.length)}</small>
+            {makes!.thumbnail ? <Icon name="picture" /> : <small>{clock(makes!.length)}</small>}
           </button>
         ))}
       </div>
       <button className="ghost icon" onClick={onNew} aria-label={marked ? "New short from the marked part" : "New short"} title={marked ? "New short from the marked part" : "New short (mark a part with I and O to make it from that)"}>
         <Icon name="plus" />
       </button>
+      {onThumbnail && (
+        <button className="ghost new-thumbnail" onClick={onThumbnail} title="Make a thumbnail from the frame at the playhead">
+          New thumbnail
+        </button>
+      )}
       {onFind && (
         <button className="ghost find-shorts" onClick={onFind} title="Have the agent propose shorts from the full video, for you to keep or reject">
           Find shorts

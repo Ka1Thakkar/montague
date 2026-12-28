@@ -8,6 +8,8 @@ import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { duration as projectDuration, formatTime, isDrawn, FLICKS_PER_SECOND, fps as rateFps, baseName, projectName, secs, Snapshot, type Copied, type Edit, type Media, type Project, type ScriptDoc, type Transition, markerTimes, clipName, timelines, canMake, keepShort, type TitleStyle } from "./project";
 import { Timeline, type Drop } from "./Timeline";
 import { TimelineTabs } from "./TimelineTabs";
+import { ThumbnailBoard } from "./ThumbnailBoard";
+import { BIG, MOMENT, onThumbnail, videoLength } from "./thumbnails";
 import { NewShortBar, ReviewBar } from "./ReviewBar";
 import { CARRIES, useAway, useCarryIn, type Carry, type Panel } from "./panels";
 import { SHOW_PROPOSAL, sameMoment, useNewSession, useReview, type Focus } from "./review";
@@ -78,7 +80,11 @@ const PAGE_KEY = "montague.page";
 type Page = "script" | "edit";
 /// Menu actions that act on the timeline; on the Script page they'd change
 /// something out of sight, so they wait for the Edit page.
-const TIMELINE_ACTIONS = new Set(["import_on_top", "add_title", "voice_over", "make_subtitles", "split", "delete", "ripple_delete", "detach_sound", "freeze", "keyframe", "next_keyframe", "previous_keyframe", "nudge_left", "nudge_right", "slip_left", "slip_right", "add_marker", "next_marker", "previous_marker", "paste_insert", "duplicate", "mark_in", "mark_out", "clear_marks", "go_in", "go_out", "toggle_loop", "toggle_safe_areas", "new_short", "make_short", "delete_short"]);
+const TIMELINE_ACTIONS = new Set(["import_on_top", "add_title", "voice_over", "make_subtitles", "split", "delete", "ripple_delete", "detach_sound", "freeze", "keyframe", "next_keyframe", "previous_keyframe", "nudge_left", "nudge_right", "slip_left", "slip_right", "add_marker", "next_marker", "previous_marker", "paste_insert", "duplicate", "mark_in", "mark_out", "clear_marks", "go_in", "go_out", "toggle_loop", "toggle_safe_areas", "new_short", "make_short", "delete_short", "new_thumbnail"]);
+
+/// Those about time or sound, which a thumbnail has none of, or its size,
+/// which is always the same.
+const NOT_ON_THUMBNAILS = ["voice_over", "make_subtitles", "split", "detach_sound", "freeze", "keyframe", "next_keyframe", "previous_keyframe", "nudge_left", "nudge_right", "slip_left", "slip_right", "add_marker", "next_marker", "previous_marker", "mark_in", "mark_out", "clear_marks", "go_in", "go_out", "toggle_loop", "add_video_track", "add_audio_track", "play", "project_settings"];
 
 /// Menu actions that open something over the main window's page.
 const DIALOG_ACTIONS = new Set(["export", "project_settings", "settings"]);
@@ -150,6 +156,12 @@ const FIND_SHORTS = `Find the best shorts in this video.
 Read everything that is said in the full video and propose three, or fewer if there aren't three good ones. A good short makes sense to someone who hasn't seen the video, catches them with its first line, makes one point, and ends when it is made. Keep each under a minute, starting and ending on whole sentences. It can join parts from different places, and a strong line from later can open it.
 
 Make each with make_short and check what is said in it. Then look at a frame from every shot in it, and frame it so that what matters is in the picture. Finish by telling me in a line or two why you picked each.`;
+
+const SUGGEST_THUMBNAILS = `Suggest thumbnails for this video.
+
+Read what is said in the full video and look at frames from all through it. Propose three that are different ideas, not three versions of one. A good thumbnail is clear at the size of a phone's feed: one subject, a face or a thing, large and sharp, with three or four words at most that add to the title rather than repeat it, and nothing in the bottom right corner, where the video's length goes.
+
+Make each with make_thumbnail, put its words on it, and look at it before you go on. Finish by telling me in a line why each would get someone to click.`;
 
 /// The main window, or with `panel` just that panel, in a window of its own.
 /// What the user is doing is shared between them (see shared.ts); what comes
@@ -293,6 +305,8 @@ function App({ panel }: { panel?: Panel }) {
   const { view, toggle: toggleZoom } = useView(holeRef, shown?.settings ?? null, main && previewHost === "main" && page === "edit");
   const shownDuration = shown ? projectDuration(shown) : 0;
   const playable = shownDuration > 0;
+  /// A thumbnail is open, or shown as proposed: a picture, with no playing.
+  const still = onThumbnail(shown);
   useEffect(() => setEnd(shownDuration), [shownDuration]);
   /// Edits are to the timeline as it is, so they bring it back rather than
   /// act on it out of sight, at the same moment or at `at`. Says whether it
@@ -332,7 +346,7 @@ function App({ panel }: { panel?: Panel }) {
     wentTo.current = picked;
     // A new short plays from its start, and leaves the playhead where it was.
     const { cameFrom } = latest.current;
-    const back = making ? 0 : last?.session === session ? cameFrom : null;
+    const back = making ? (making.makes!.thumbnail ? MOMENT : 0) : last?.session === session ? cameFrom : null;
     if (making) setCameFrom(cameFrom ?? position().time);
     else if (cameFrom !== null) setCameFrom(null);
     const at = to ?? back ?? sameMoment(from, shown, position().time);
@@ -340,6 +354,12 @@ function App({ panel }: { panel?: Panel }) {
     const focus = proposedShown ? review!.focus : { changeset: null, proposal: null };
     invoke("project_play", { ...focus, at }).catch((e) => setError(String(e)));
   }, [main, session, on, shown, proposedShown, reviewKey, review, making, picked, setCameFrom]);
+  // A thumbnail is the picture at one moment, however it came to be shown.
+  useEffect(() => {
+    if (!main || !still || !playable || Math.abs(position().time - MOMENT) < 1e-3) return;
+    moveTo(MOMENT);
+    invoke("preview_seek", { time: MOMENT }).catch(fail);
+  }, [main, still, playable, shown, fail]);
   useEffect(() => {
     if (!main) return;
     const asked = listen<Focus>(SHOW_PROPOSAL, (e) => {
@@ -578,7 +598,8 @@ function App({ panel }: { panel?: Panel }) {
     const { opening, snapshot, left, making } = latest.current;
     if (making) showCurrent();
     if (to === (opening ? opening.to : (snapshot?.project.on ?? null))) return;
-    const at = left[leftKey(snapshot?.session ?? null, to)]?.at ?? 0;
+    const thumbnail = snapshot?.project.shorts.some((s) => s.id === to && s.thumbnail);
+    const at = thumbnail ? MOMENT : (left[leftKey(snapshot?.session ?? null, to)]?.at ?? 0);
     leave(to);
     setOpening({ to, at });
     invoke("timeline_open", { short: to, at }).then(() => moveTo(at), notLeft);
@@ -587,6 +608,15 @@ function App({ panel }: { panel?: Panel }) {
     showCurrent();
     leave("new");
     invoke("project_edit", { edit: { kind: "addShort", name: null } }).catch(notLeft);
+  };
+  /// Makes a thumbnail of the frame at the playhead, or on one, a copy.
+  const newThumbnail = () => {
+    // The playhead may be on the timeline as proposed.
+    if (showCurrent()) return;
+    const { project } = latest.current.snapshot ?? {};
+    const from = onThumbnail(project) ? { like: project!.on } : { at: position().time };
+    leave("new");
+    invoke("project_edit", { edit: { kind: "makeThumbnail", name: null, ...from } satisfies Edit }).catch(notLeft);
   };
   /// Has the framing of these clips go with the face, or stops looking.
   const follow = (clips: number[] | null) => {
@@ -763,6 +793,32 @@ function App({ panel }: { panel?: Panel }) {
     }
   };
 
+  /// Saves the open thumbnail as a picture.
+  const exportThumbnail = async () => {
+    if (showCurrent() || !latest.current.hasClips) return;
+    const { project } = latest.current.snapshot!;
+    const path = await save({
+      title: "Export Thumbnail",
+      defaultPath: `${project.shorts.find((s) => s.id === project.on)!.name.replace(/[\\/:]/g, "-")}.jpg`,
+      filters: [
+        { name: "JPEG", extensions: ["jpg", "jpeg"] },
+        { name: "PNG", extensions: ["png"] },
+      ],
+    });
+    if (!path) return;
+    // The dialog asked about replacing the name it gave, not another.
+    if (!/\.(jpe?g|png)$/i.test(path)) return setError("End the file's name in .jpg or .png.");
+    setExported(null);
+    setNotice(null);
+    try {
+      const { path: at, large } = await invoke<{ path: string; bytes: number; large: boolean }>("thumbnail_export", { path });
+      setExported({ path: at, frames: 1, width: project.settings.width, height: project.settings.height, encoder: "", subtitles: null, count: 1 });
+      if (large) setNotice("It is over 2 MB, which YouTube may turn down. A JPEG is smaller.");
+    } catch (e) {
+      fail(e);
+    }
+  };
+
   const exportVideo = useCallback(async (options: ExportOptions, all: boolean) => {
     if (!latest.current.hasClips || latest.current.exporting !== null) return;
     if (all) return exportShorts(options);
@@ -865,7 +921,7 @@ function App({ panel }: { panel?: Panel }) {
     const [from, to] = [leftKey(session, before.on), leftKey(session, on)];
     const there = left[to];
     const at = opening ? left[from]?.at : (cameFrom ?? position().time);
-    arrived.current = there?.at ?? 0;
+    arrived.current = onThumbnail(project) ? MOMENT : (there?.at ?? 0);
     // An edit or Undo opened it, with the playhead where this one's was.
     if (opening?.at === undefined) {
       moveTo(arrived.current);
@@ -885,7 +941,7 @@ function App({ panel }: { panel?: Panel }) {
     const template = templateOf(style);
     // The photo picked in the media, if one is.
     const photo = template === "photo" && binPicked !== null && latest.current.snapshot?.project.media[String(binPicked)]?.still ? binPicked : null;
-    edit(template ? { kind: "addCard", at, template, ...(photo !== null && { card: { picture: photo } }) } : { kind: "addTitle", at, style: style as TitleStyle });
+    edit(template ? { kind: "addCard", at, template, ...(photo !== null && { card: { picture: photo } }) } : { kind: "addTitle", at, style: style as TitleStyle, ...(style === "title" && onThumbnail(latest.current.snapshot?.project) && { title: BIG }) });
   };
   const addTransition = (kind: Transition["kind"], { clip, edge }: Pick<Join, "clip" | "edge">) => {
     if (proposedShown) return void showCurrent();
@@ -953,7 +1009,7 @@ function App({ panel }: { panel?: Panel }) {
   };
   /// Moves the selected clips by frames, or what they show.
   const nudge = (frames: number, slip: boolean) => {
-    if (latest.current.selection.size) edit({ kind: "nudge", clips: selected(), frames, slip });
+    if (latest.current.selection.size && !latest.current.still) edit({ kind: "nudge", clips: selected(), frames, slip });
   };
   /// Marks the moment at the playhead. While it's paused its name can be
   /// typed at once, and with a marker there already, that one's.
@@ -999,14 +1055,14 @@ function App({ panel }: { panel?: Panel }) {
   const redo = () => history("redo");
 
   const togglePlay = useCallback(() => {
-    if (!latest.current.playable) return;
+    if (!latest.current.playable || latest.current.still) return;
     invoke(position().playing ? "preview_pause" : "preview_play").catch(fail);
   }, [fail]);
 
   // J and L play backwards and forwards, faster on each press; K stops.
   const shuttle = useCallback(
     (direction: 1 | -1) => {
-      if (!latest.current.playable) return;
+      if (!latest.current.playable || latest.current.still) return;
       const { playing, rate } = position();
       invoke("preview_shuttle", { rate: nextShuttleRate(playing, rate, direction) }).catch(fail);
     },
@@ -1015,6 +1071,7 @@ function App({ panel }: { panel?: Panel }) {
 
   const seekTo = useCallback(
     (time: number) => {
+      if (latest.current.still) return;
       const t = Math.min(Math.max(0, time), latest.current.shownDuration);
       moveTo(t);
       invoke("preview_seek", { time: t }).catch(fail);
@@ -1060,7 +1117,7 @@ function App({ panel }: { panel?: Panel }) {
       updateSubtitles();
     },
     // These show over the main window's page.
-    export: () => latest.current.hasClips && latest.current.exporting === null && setDialog("export"),
+    export: () => onThumbnail(latest.current.snapshot?.project) ? exportThumbnail() : latest.current.hasClips && latest.current.exporting === null && setDialog("export"),
     project_settings: () => setDialog("project"),
     undo,
     redo,
@@ -1107,6 +1164,8 @@ function App({ panel }: { panel?: Panel }) {
     add_audio_track: () => edit({ kind: "addTrack", track: "audio" }),
     new_short: newShort,
     make_short: makeShort,
+    new_thumbnail: newThumbnail,
+    suggest_thumbnails: () => suggestThumbnails(),
     find_shorts: () => findShorts(),
     delete_short: () => {
       const short = latest.current.snapshot?.project.on;
@@ -1145,6 +1204,7 @@ function App({ panel }: { panel?: Panel }) {
     pop_script: () => pop("script"),
     pop_preview: () => invoke(previewHost === "main" ? "preview_detach" : "preview_attach").catch(fail),
   };
+  if (still) for (const id of NOT_ON_THUMBNAILS) actions[id] = () => {};
   /// Runs an action in the main window, in front.
   const inMain = (action: string) => {
     emitTo("main", "menu", action)
@@ -1152,8 +1212,8 @@ function App({ panel }: { panel?: Panel }) {
       .then((w) => w?.setFocus())
       .catch(fail);
   };
-  const latest = useRef({ voicing, shown, nudge, snapshot, selection, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, writing, useProxies, safeAreas, settings, dialog, covered, proposedShown, reviewKey, playable, shownDuration, left, opening, openTimeline, marked, making, cameFrom });
-  latest.current = { voicing, shown, nudge, snapshot, selection, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, writing, useProxies, safeAreas, settings, dialog, covered, proposedShown, reviewKey, playable, shownDuration, left, opening, openTimeline, marked, making, cameFrom };
+  const latest = useRef({ voicing, shown, nudge, snapshot, selection, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, writing, useProxies, safeAreas, settings, dialog, covered, proposedShown, reviewKey, playable, shownDuration, left, opening, openTimeline, marked, making, cameFrom, still });
+  latest.current = { voicing, shown, nudge, snapshot, selection, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, writing, useProxies, safeAreas, settings, dialog, covered, proposedShown, reviewKey, playable, shownDuration, left, opening, openTimeline, marked, making, cameFrom, still };
 
   useEffect(() => {
     const changes = listen<Snapshot>("project://changed", (e) => applySnapshot(e.payload));
@@ -1449,6 +1509,8 @@ function App({ panel }: { panel?: Panel }) {
   const buildFirstCut = (script: ScriptDoc) => askAgent(firstCutPrompt(script));
   /// Has it propose shorts, each to keep or turn down.
   const findShorts = () => askAgent(FIND_SHORTS);
+  /// Has it propose thumbnails.
+  const suggestThumbnails = () => askAgent(SUGGEST_THUMBNAILS);
   const askAgent = async (prompt: string) => {
     try {
       const conversation = await invoke<number>("agent_new_conversation");
@@ -1477,7 +1539,7 @@ function App({ panel }: { panel?: Panel }) {
     if (!project) return [];
     const theme = loadTheme();
     const timeline = !writing;
-    const usable: Record<string, boolean> = { select_all: timeline, undo: !!snapshot?.undo, redo: !!snapshot?.redo, export: hasClips && exporting === null, play: playable, split: hasClips, freeze: hasClips, make_subtitles: hasClips, delete: selection.size > 0, ripple_delete: selection.size > 0, nudge_left: selection.size > 0, nudge_right: selection.size > 0, slip_left: selection.size > 0, slip_right: selection.size > 0, add_marker: hasClips, next_marker: !!project.markers.length, previous_marker: !!project.markers.length, copy: timeline && selection.size > 0, cut: timeline && selection.size > 0, duplicate: selection.size > 0, paste: timeline && clipboard !== null, paste_insert: clipboard !== null, detach_sound: selectedVideoWithSound, delete_short: on !== null, make_short: marked, find_shorts: sayable };
+    const usable: Record<string, boolean> = { select_all: timeline, undo: !!snapshot?.undo, redo: !!snapshot?.redo, export: hasClips && exporting === null, play: playable, split: hasClips, freeze: hasClips, make_subtitles: hasClips, delete: selection.size > 0, ripple_delete: selection.size > 0, nudge_left: selection.size > 0, nudge_right: selection.size > 0, slip_left: selection.size > 0, slip_right: selection.size > 0, add_marker: hasClips, next_marker: !!project.markers.length, previous_marker: !!project.markers.length, copy: timeline && selection.size > 0, cut: timeline && selection.size > 0, duplicate: selection.size > 0, paste: timeline && clipboard !== null, paste_insert: clipboard !== null, detach_sound: selectedVideoWithSound, delete_short: on !== null, make_short: marked, find_shorts: sayable, suggest_thumbnails: sayable, new_thumbnail: !proposedShown, ...(still && Object.fromEntries([...NOT_ON_THUMBNAILS, "ripple_delete", "paste_insert"].map((id) => [id, false]))) };
     const act = (id: string) => () => {
       if (!main && DIALOG_ACTIONS.has(id)) return inMain(id);
       if (page === "script" && TIMELINE_ACTIONS.has(id)) setPage("edit");
@@ -1492,7 +1554,7 @@ function App({ panel }: { panel?: Panel }) {
       ...COMMANDS.filter(([id]) => usable[id] !== false).map(([id, name, icon, keys, words]) => does(id, name, icon, act(id), { keys, words })),
       ...timelines(project).filter((t) => !t.open).map((t) => does(`timeline-${t.id}`, `Open ${t.name}`, "tracks", onEdit(() => openTimeline(t.id)), { words: "timeline short switch" })),
       ...WORDS.filter(([style]) => style !== "title").map(([style, name, what]) => does(`title-${style}`, `Add a ${name.toLowerCase()}`, "text", onEdit(() => addTitle(style)), { words: `title text ${what}` })),
-      ...(hasClips ? TRANSITIONS : []).flatMap(([kind, name]) => [
+      ...(hasClips && !still ? TRANSITIONS : []).flatMap(([kind, name]) => [
         does(`transition-${kind}`, `${name} at the nearest cut`, "transition", onEdit(() => transitionAtPlayhead(kind)), { words: "add transition fade" }),
         does(`transitions-${kind}`, `${name} at ${selection.size ? "the selected clips' cuts" : "every cut"}`, "transition", onEdit(() => transitionEverywhere(kind)), { words: "add transitions all fade" }),
       ]),
@@ -1541,6 +1603,10 @@ function App({ panel }: { panel?: Panel }) {
       }),
     ];
   };
+
+  const tabStrip = snapshot && (
+    <TimelineTabs key={session} project={snapshot.project} solo={!main} marked={marked} proposed={changesets.filter(canMake)} shown={making?.id ?? null} onProposed={(id) => showReview({ changeset: id, proposal: null })} onFind={sayable ? findShorts : undefined} onOpen={openTimeline} onNew={marked ? makeShort : newShort} onThumbnail={still ? undefined : newThumbnail} onRename={renameShort} onRemove={removeShort} />
+  );
 
   /// Steps from the exact frame start, as the arrow keys do.
   const step = (frames: number) => seekTo(Math.round(position().time * fps) / fps + frames / fps);
@@ -1629,11 +1695,45 @@ function App({ panel }: { panel?: Panel }) {
             />
   );
   const hasClip = (id: number) => !!project?.tracks.some((t) => t.clips.some((c) => c.id === id));
+  const reviewBar = making ? (
+    <NewShortBar changeset={making} onKeep={() => keepShort(making).catch(fail)} onReject={() => invoke("changeset_reject", { id: making.id }).catch(fail)} onHide={() => showCurrent()} />
+  ) : review && (
+    <ReviewBar
+      review={review}
+      proposed={proposedShown}
+      onProposed={(proposed) => setPicked({ key: reviewKey, proposed })}
+      onShow={showReview}
+      onHide={() => hideReview(review.changeset.id)}
+    />
+  );
   const timelinePanel = (
-<section className="timeline-pane" aria-label="Timeline">
-            {snapshot && shown && (
+<section className="timeline-pane" aria-label={still ? "Thumbnail" : "Timeline"}>
+            {snapshot && shown && still && (
+              <ThumbnailBoard
+                project={shown}
+                fps={fps}
+                changeset={proposedShown ? review!.focus.changeset : null}
+                length={videoLength(shown)}
+                selection={selection}
+                onSelect={setSelection}
+                onEdit={edit}
+                onText={addTitle}
+                onImport={importOnTop}
+                onVariant={newThumbnail}
+                onAsk={sayable ? suggestThumbnails : undefined}
+                onOpen={openTimeline}
+                onExport={exportThumbnail}
+                dropAt={dropAt}
+                dropping={dropping !== null}
+                tabs={tabStrip}
+                notice={reviewBar}
+                solo={!main}
+                onDetach={main ? () => openPanel("timeline") : undefined}
+              />
+            )}
+            {snapshot && shown && !still && (
               <Timeline
-                tabs={<TimelineTabs key={session} project={snapshot.project} solo={!main} marked={marked} proposed={changesets.filter(canMake)} shown={making?.id ?? null} onProposed={(id) => showReview({ changeset: id, proposal: null })} onFind={sayable ? findShorts : undefined} onOpen={openTimeline} onNew={marked ? makeShort : newShort} onRename={renameShort} onRemove={removeShort} />}
+                tabs={tabStrip}
                 project={shown}
                 naming={naming}
                 onNaming={setNaming}
@@ -1744,21 +1844,11 @@ function App({ panel }: { panel?: Panel }) {
                   {voiceShown && (
                     <VoiceBar key={`${session}`} fps={fps} end={duration} has={hasClip} onReady={() => !showCurrent()} onSeek={seekTo} onTake={onTake} onClose={() => setVoiceShown(false)} onError={fail} />
                   )}
-                  {making ? (
-                    <NewShortBar changeset={making} onKeep={() => keepShort(making).catch(fail)} onReject={() => invoke("changeset_reject", { id: making.id }).catch(fail)} onHide={() => showCurrent()} />
-                  ) : review && (
-                    <ReviewBar
-                      review={review}
-                      proposed={proposedShown}
-                      onProposed={(proposed) => setPicked({ key: reviewKey, proposed })}
-                      onShow={showReview}
-                      onHide={() => hideReview(review.changeset.id)}
-                    />
-                  )}
+                  {reviewBar}
                 </>}
               />
             )}
-            <Meters />
+            {!still && <Meters />}
           </section>
   );
   const scriptPage = (
@@ -1821,8 +1911,8 @@ function App({ panel }: { panel?: Panel }) {
           {name}
         </span>
         {snapshot?.dirty && <i className="unsaved" role="img" aria-label="Unsaved changes" title="Unsaved changes" />}
-        <button className="format" onClick={() => setDialog("project")} title="Project settings: size and frame rate">
-          {resolution ?? "No media yet"}
+        <button className="format" onClick={() => setDialog("project")} disabled={onThumbnail(project)} title={onThumbnail(project) ? "The size YouTube asks for" : "Project settings: size and frame rate"}>
+          {onThumbnail(project) ? "1280×720 · thumbnail" : (resolution ?? "No media yet")}
         </button>
         <nav className="pages" role="tablist" aria-label="Pages">
           {(["script", "edit"] as const).map((p) => (
@@ -1932,7 +2022,7 @@ function App({ panel }: { panel?: Panel }) {
               {/* Transparent: the wgpu view below the webview shows through here. */}
               <div className={`preview-hole${view.zoom > 1 ? " zoomed" : ""}`} ref={holeRef}>
                 {playable && previewHost === "main" && project && (
-                  <Guides width={project.settings.width} height={project.settings.height} view={view} />
+                  <Guides width={project.settings.width} height={project.settings.height} view={view} length={still ? videoLength(project) : undefined} />
                 )}
                 {placing && previewHost === "main" && project && (!isDrawn(placing) || ownBox) && (
                   <Placer
@@ -1963,18 +2053,18 @@ function App({ panel }: { panel?: Panel }) {
                 )}
                 {snapshot && !playable && (
                   <div className="empty">
-                    <p>{on === null ? "Drop video, audio or images here to start." : "This short is empty. Paste clips from the full video, or drop files here."}</p>
+                    <p>{still ? "This thumbnail is empty. Add text or an image to it, or drop files here." : on === null ? "Drop video, audio or images here to start." : "This short is empty. Paste clips from the full video, or drop files here."}</p>
                       <button className="primary" onClick={importMedia} title="Import media (⌘I)">
                         Import media
                       </button>
-                    <p className="hint">
+                    {!still && <p className="hint">
                       <kbd>Space</kbd> play · <kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd> shuttle · <kbd>S</kbd> split ·{" "}
                       <kbd>⌫</kbd> delete · <kbd>I</kbd> <kbd>O</kbd> mark · <kbd>⌘L</kbd> loop
-                    </p>
+                    </p>}
                   </div>
                 )}
               </div>
-            <div className="transport">
+            <div className={`transport${still ? " still" : ""}`}>
               <div className="transport-time">
                 <Timecode fps={fps} disabled={!playable} onSeek={seekTo} onError={setError} />
                 <span className="faint total">{formatTime(shownDuration, fps)}</span>
@@ -2012,7 +2102,7 @@ function App({ panel }: { panel?: Panel }) {
                   {view.zoom > 1 ? `${Math.round(view.zoom * 100)}%` : "Fit"}
                 </button>
                 <button
-                  className="ghost"
+                  className="ghost moving"
                   onClick={() => setSpeed(SPEEDS[(SPEEDS.indexOf(speed) + 1) % SPEEDS.length])}
                   aria-pressed={speed !== 1}
                   aria-label={`Playback speed ${speed}×`}
@@ -2021,7 +2111,7 @@ function App({ panel }: { panel?: Panel }) {
                   {speed}×
                 </button>
                 <button
-                  className="ghost icon wide"
+                  className="ghost icon wide moving"
                   onClick={() => setLooping((l) => !l)}
                   disabled={!playable}
                   aria-pressed={looping}
@@ -2032,12 +2122,12 @@ function App({ panel }: { panel?: Panel }) {
                 >
                   <Icon name="loop" />
                 </button>
-                <GuidesMenu />
-                <button className="ghost icon" onClick={toggleMute} aria-label={muted ? "Unmute" : "Mute"} title="Mute (M)">
+                <GuidesMenu thumbnail={still} />
+                <button className="ghost icon moving" onClick={toggleMute} aria-label={muted ? "Unmute" : "Mute"} title="Mute (M)">
                   <Icon name={muted ? "muted" : "sound"} />
                 </button>
                 <input
-                  className="volume"
+                  className="volume moving"
                   type="range"
                   min={0}
                   max={1}
@@ -2092,7 +2182,7 @@ function App({ panel }: { panel?: Panel }) {
       {palette}
       {dialog === "project" && project && <ProjectSettings project={project} onEdit={setFormat} onClose={() => setDialog(null)} />}
       {dialog === "export" && project && (
-        <ExportDialog timeline={project.shorts.length ? (on === null ? "the full video" : `the short “${timelines(project).find((t) => t.open)?.name}”`) : undefined} settings={project.settings} fps={fps} duration={duration} marks={marks} subtitles={subtitled(project)} shorts={timelines(project).filter((t) => t.id !== null && projectDuration(t) > 0).map((t) => ({ settings: t.settings, subtitles: subtitled(t) }))} onExport={exportVideo} onClose={() => setDialog(null)} />
+        <ExportDialog timeline={project.shorts.length ? (on === null ? "the full video" : `the short “${timelines(project).find((t) => t.open)?.name}”`) : undefined} settings={project.settings} fps={fps} duration={duration} marks={marks} subtitles={subtitled(project)} shorts={timelines(project).filter((t) => t.id !== null && !t.thumbnail && projectDuration(t) > 0).map((t) => ({ settings: t.settings, subtitles: subtitled(t) }))} onExport={exportVideo} onClose={() => setDialog(null)} />
       )}
       {settings && (
         <Settings

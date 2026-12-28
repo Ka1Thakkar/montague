@@ -7,6 +7,7 @@ import { Guides, GuidesMenu } from "./Guides";
 import { useView } from "./view";
 import { useSafeAreas } from "./prefs";
 import type { Snapshot } from "./project";
+import { onThumbnail, videoLength } from "./thumbnails";
 
 type Display = { name: string; width: number; height: number };
 
@@ -28,6 +29,9 @@ export function PreviewWindow() {
   const [safe, setSafe] = useSafeAreas();
   /// The timeline's frame size, for fitting the guides to the picture.
   const [frame, setFrame] = useState<{ width: number; height: number } | null>(null);
+  /// The full video's, when it shows a thumbnail, which there's no playing.
+  const [length, setLength] = useState<string>();
+  const still = length !== undefined;
   const { view, toggle: toggleZoom } = useView(holeRef, frame, hosting);
   const playing = useRef({ playing: false, rate: 1 });
   const fail = (e: unknown) => setError(String(e));
@@ -39,6 +43,7 @@ export function PreviewWindow() {
     const size = (s: Snapshot) => {
       const settings = s.project?.settings;
       if (settings) setFrame({ width: settings.width, height: settings.height });
+      setLength(onThumbnail(s.project) ? videoLength(s.project) : undefined);
     };
     const changes = listen<Snapshot>("project://changed", (e) => size(e.payload));
     changes
@@ -93,6 +98,7 @@ export function PreviewWindow() {
       else if (e.key === "f" && !e.metaKey && !e.ctrlKey) toggleFullscreen();
       else if (e.key === "g" && !e.metaKey && !e.ctrlKey) setSafe(!safe);
       else if (e.key === "z" && !e.metaKey && !e.ctrlKey) toggleZoom();
+      else if (still) return;
       else if (e.code === "Space") {
         e.preventDefault();
         invoke(playing.current.playing ? "preview_pause" : "preview_play").catch(fail);
@@ -114,7 +120,7 @@ export function PreviewWindow() {
       {/* Transparent: the picture below the webview shows through. */}
       <div className={`preview-hole${view.zoom > 1 ? " zoomed" : ""}`} ref={holeRef}>
         {!hosting && <div className="empty">Moving the picture here…</div>}
-        {hosting && frame && <Guides width={frame.width} height={frame.height} view={view} />}
+        {hosting && frame && <Guides width={frame.width} height={frame.height} view={view} length={length} />}
       </div>
       <div className="preview-window-controls" onDoubleClick={(e) => e.stopPropagation()}>
         {displays.length > 1 && !fullscreen && (
@@ -126,7 +132,7 @@ export function PreviewWindow() {
             ))}
           </select>
         )}
-        <GuidesMenu />
+        <GuidesMenu thumbnail={still} />
         <button onClick={toggleZoom} title="Fit the picture, or see it pixel for pixel (Z). Pinch to zoom, drag to move around.">
           {view.zoom > 1 ? `${Math.round(view.zoom * 100)}%` : "Fit"}
         </button>

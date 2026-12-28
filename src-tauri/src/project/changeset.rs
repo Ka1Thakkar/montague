@@ -119,6 +119,8 @@ pub struct Changeset {
 pub struct NewShort {
     pub id: ShortId,
     pub name: String,
+    /// It is a thumbnail.
+    pub thumbnail: bool,
     /// Seconds.
     pub length: f64,
     /// The first of its subtitles, when it has them.
@@ -174,9 +176,9 @@ impl Changeset {
         self.note_short();
     }
 
-    /// Whether it is for a short that isn't there yet.
+    /// Whether it is for a short, or a thumbnail, that isn't there yet.
     pub fn makes_short(&self) -> bool {
-        self.proposals.iter().any(|p| matches!(p.intent, Intent::MakeShort { .. }))
+        self.proposals.iter().any(|p| matches!(p.intent, Intent::MakeShort { .. } | Intent::Edit { edit: Edit::MakeThumbnail { .. } }))
     }
 
     /// Brings what it says of the short it makes up to date. When that can't
@@ -188,6 +190,7 @@ impl Changeset {
         self.makes = Some(NewShort {
             id: short.id,
             name: short.name.clone(),
+            thumbnail: short.thumbnail,
             length: self.staged.duration().as_secs_f64(),
             first_line: line.map(|t| t.text.replace('\n', " ")),
         });
@@ -252,13 +255,13 @@ pub(crate) fn named_clips(edit: &Edit) -> Vec<ClipId> {
         Edit::Split { clips, .. } | Edit::Delete { clips, .. } | Edit::DetachSound { clips } | Edit::Move { clips, .. } | Edit::Slip { clips, .. } | Edit::Nudge { clips, .. } => {
             clips.clone()
         }
-        Edit::Trim { clip, .. } | Edit::Roll { clip, .. } | Edit::SetScene { clip, .. } | Edit::MoveKeys { clip, .. } | Edit::SplitSubtitle { clip, .. } => vec![*clip],
+        Edit::Trim { clip, .. } | Edit::PickFrame { clip, .. } | Edit::Roll { clip, .. } | Edit::SetScene { clip, .. } | Edit::MoveKeys { clip, .. } | Edit::SplitSubtitle { clip, .. } => vec![*clip],
         Edit::SetLevel { clips, .. } | Edit::Place { clips, .. } | Edit::Frame { clips, .. } | Edit::Grade { clips, .. } | Edit::SetTitle { clips, .. } | Edit::SetCard { clips, .. } | Edit::SetLook { clips, .. } | Edit::SetTransition { clips, .. } | Edit::SetSpeed { clips, .. } | Edit::Key { clips, .. } | Edit::Unkey { clips, .. } | Edit::Ease { clips, .. } | Edit::Animate { clips, .. } | Edit::JoinSubtitles { clips } => clips.clone(),
         Edit::WordSubtitles { lines } => lines.iter().map(|(id, _)| *id).collect(),
         Edit::Follow { faces } => faces.iter().map(|f| f.clip).collect(),
         Edit::ColourWords { words, .. } => words.iter().map(|(id, _)| *id).collect(),
         Edit::Freeze { clip, .. } => clip.iter().copied().collect(),
-        Edit::AddMarker { .. } | Edit::SetMarker { .. } | Edit::RemoveMarker { .. } | Edit::Subtitles { .. } | Edit::Restore { .. } | Edit::Paste { .. } | Edit::Overlay { .. } | Edit::PlaceMedia { .. } | Edit::RemoveMedia { .. } | Edit::SetFormat { .. } | Edit::AddTitle { .. } | Edit::AddCard { .. } | Edit::AddScene { .. } | Edit::AddTrack { .. } | Edit::RemoveTrack { .. } | Edit::SetTrack { .. } | Edit::AddShort { .. } | Edit::MakeShort { .. } | Edit::RenameShort { .. } | Edit::RemoveShort { .. } => Vec::new(),
+        Edit::AddMarker { .. } | Edit::SetMarker { .. } | Edit::RemoveMarker { .. } | Edit::Subtitles { .. } | Edit::Restore { .. } | Edit::Paste { .. } | Edit::Overlay { .. } | Edit::PlaceMedia { .. } | Edit::RemoveMedia { .. } | Edit::SetFormat { .. } | Edit::AddTitle { .. } | Edit::AddCard { .. } | Edit::AddScene { .. } | Edit::AddTrack { .. } | Edit::RemoveTrack { .. } | Edit::SetTrack { .. } | Edit::AddShort { .. } | Edit::MakeShort { .. } | Edit::MakeThumbnail { .. } | Edit::MoveTrack { .. } | Edit::RenameShort { .. } | Edit::RemoveShort { .. } => Vec::new(),
     }
 }
 

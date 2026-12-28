@@ -223,6 +223,29 @@ pub struct MakeShort {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct MakeThumbnail {
+    /// What sets it apart, in a few words, such as "Shocked, close up".
+    name: String,
+    /// The file to take a frame of, and the frame's time in the file's own
+    /// seconds.
+    media: Option<u64>,
+    at: Option<f64>,
+    /// Instead, the id of a thumbnail in the project to start from a copy of.
+    like: Option<u64>,
+    /// Why it would make people click, in a sentence the user reads when
+    /// choosing.
+    reason: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct PickFrame {
+    clip: u64,
+    /// Seconds of the file's own time.
+    at: f64,
+    label: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct RemoveShort {
     /// The short's id, from list_shorts.
     short: u64,
@@ -1896,24 +1919,79 @@ impl Tools {
 
     #[tool(description = "The project's shorts, vertical videos made from parts of the full one, and those you have proposed (`proposed`): each one's id, name, length in seconds, and whether the user has it open. Tools that take a time also take `short`, one of these ids; tools that take clips find where they are by themselves.")]
     fn list_shorts(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>) -> Result<CallToolResult, ErrorData> {
-        let caller = caller(&context);
+        ok(json!({ "shorts": self.listed(&caller(&context), false) }))
+    }
+
+    /// The project's shorts, or its thumbnails, and those `caller` proposes.
+    fn listed(&self, caller: &Caller, thumbnails: bool) -> Vec<serde_json::Value> {
         let mut shorts = Vec::new();
         self.desk.with_session(&mut |session| {
             let project = session.project();
-            shorts = project.shorts.iter().map(|s| {
+            shorts = project.shorts.iter().filter(|s| s.thumbnail == thumbnails).map(|s| {
                 // The open one's tracks are the project's.
                 let mut there = project.clone();
                 let length = there.open(Some(s.id)).map_or(0.0, |()| secs(there.duration()));
                 json!({ "id": s.id.0, "name": s.name, "length": length, "open": project.on == Some(s.id), "proposed": false })
             }).collect();
-            let mine = session.changesets().iter().filter(|c| c.author == caller.name && c.makes_short());
+            let mine = session.changesets().iter().filter(|c| c.author == caller.name && c.makes_short() && c.makes.as_ref().is_some_and(|m| m.thumbnail == thumbnails));
             shorts.extend(mine.filter_map(|c| c.makes.as_ref().map(|m| {
                 let conflict = c.proposals.iter().find_map(|p| p.conflict.as_ref());
                 json!({ "id": m.id.0, "name": m.name, "length": m.length, "open": false, "proposed": true, "conflict": conflict })
             })));
             Changed::Nothing
         });
-        ok(json!({ "shorts": shorts }))
+        shorts
+    }
+
+    #[tool(description = "The project's thumbnails, and those you have proposed (`proposed`): each one's id, its name, and whether the user has it open. A thumbnail's id goes in `short` of the tools that take one, and remove_short deletes it.")]
+    fn list_thumbnails(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>) -> Result<CallToolResult, ErrorData> {
+        ok(json!({ "thumbnails": self.listed(&caller(&context), true) }))
+    }
+
+    #[tool(description = "Propose a thumbnail, the 1280×720 picture people choose the video by. Start from a frame of a media file, found with get_transcript, find_shots and get_frames: a face with a clear expression, sharp, with room beside it for words. Or give `like`, a thumbnail's id, for a variant that starts as a copy. Each is a separate proposal the user keeps or turns down. Build on it with the tools that take `short`, using its id (any time will do for `at`): add_title for at most four or five very large words that don't repeat the video's title, place_on_top for an image, add_scene for shapes, then set_picture, set_title and set_colour. Everything on it is a still layer. The bottom right corner is under the video's length on YouTube, so keep it clear. Look at it with get_frames at the `moment` given back, at `width` 1280 and again at 168, as it is on a phone.")]
+    fn make_thumbnail(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<MakeThumbnail>) -> Result<CallToolResult, ErrorData> {
+        let name = p.name.trim().to_string();
+        if name.is_empty() {
+            return refuse("give it a name");
+        }
+        if p.media.is_some() != p.at.is_some() || p.media.is_some() == p.like.is_some() {
+            return refuse("give `media` and `at` for a frame to start from, or else `like` for a thumbnail to copy");
+        }
+        let caller = caller(&context);
+        let reason = p.reason.trim();
+        let label = if reason.is_empty() { "Make the thumbnail".to_string() } else { reason.to_string() };
+        let edit = Edit::MakeThumbnail { name: Some(name.clone()), at: p.at, media: p.media.map(MediaId), like: p.like.map(ShortId) };
+        let mut made = Err(String::new());
+        self.desk.with_session(&mut |session| {
+            // One only proposed is there on its own changeset alone.
+            if p.like.is_some_and(|id| session.project().short(ShortId(id)).is_none_or(|s| !s.thumbnail)) {
+                made = Err("no thumbnail by that id is in the project. One you have proposed can't be copied until the user keeps it: start again from its frame".into());
+                return Changed::Nothing;
+            }
+            let id = session.open_changeset_on(None, &name, &caller.name).expect("the full video's timeline is always there");
+            made = match session.propose(id, &label, Intent::Edit { edit: edit.clone() }) {
+                Ok(_) => Ok((id, session.staged(id).expect("it was just made").clone())),
+                Err(e) => {
+                    let _ = session.reject_changeset(id);
+                    Err(e.to_string())
+                }
+            };
+            if made.is_ok() { Changed::Changesets } else { Changed::Nothing }
+        });
+        match made {
+            Err(why) => refuse(why),
+            Ok((changeset, project)) => ok(json!({
+                "short": project.on.map(|id| id.0),
+                "changeset": changeset,
+                "moment": crate::project::thumbnail::MOMENT,
+                "clips": project.tracks.iter().flat_map(|t| &t.clips).map(|c| c.id.0).collect::<Vec<_>>(),
+            })),
+        }
+    }
+
+    #[tool(description = "Propose having a clip that holds one frame of a video, as on a thumbnail, hold another: the one at `at` seconds of the file's own time.")]
+    fn pick_frame(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<PickFrame>) -> Result<CallToolResult, ErrorData> {
+        self.propose_edit(&context, None, p.label, "Change the frame", Edit::PickFrame { clip: ClipId(p.clip), at: p.at })
     }
 
     #[tool(description = "Propose a short: a vertical 9:16 video of its own, made from one or more parts of the full video. Give the parts in the media's own seconds, from get_transcript, whole sentences each; a strong line from later can come first. Each short is a separate proposal, which the user keeps or turns down by itself. The footage fills the tall frame, showing the middle of the picture: look with get_frames, and use set_framing where what matters is off to a side. Cards and titles come along, and scenes don't: draw one again with add_scene if the short needs it. The result has the short's id, for the `short` of other tools, everything said in it, and what to put right.")]
@@ -2004,7 +2082,7 @@ impl Tools {
         }))
     }
 
-    #[tool(description = "Take back a short you proposed, or propose deleting one of the project's. The full video and the media files stay as they are.")]
+    #[tool(description = "Take back a short or a thumbnail you proposed, or propose deleting one of the project's. The full video and the media files stay as they are.")]
     fn remove_short(&self, context: rmcp::service::RequestContext<rmcp::RoleServer>, Parameters(p): Parameters<RemoveShort>) -> Result<CallToolResult, ErrorData> {
         let caller = caller(&context);
         let mut taken_back = false;
@@ -2996,6 +3074,7 @@ impl ServerHandler for Tools {
                  Soften a change of subject with set_transition. \
                  For shorts, vertical videos made from the best moments of the full one: read what is said, choose moments that make sense alone, propose each with make_short, \
                  and show the right part of the picture with set_framing. list_shorts lists them, and `short` says which one a tool is for. \
+                 For thumbnails, look at several frames, propose two or three different ones with make_thumbnail, and check how each looks small. \
                  Changes you ask for are proposals: they go into your changeset, which the user reviews and applies in \
                  Montague. Prefer cut_media_ranges for removing material, since media time stays right as the timeline changes.",
             )

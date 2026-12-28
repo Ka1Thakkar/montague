@@ -11,6 +11,7 @@ import { FILLING, fillScale, LARGEST, samePlacement, shapeOf, sizeIn, SMALLEST, 
 import { position, usePlayback } from "./playback";
 import { baseName, clipName, DUCK, isDrawn, FLICKS_PER_SECOND, formatTime, fps as rateFps, MOST_DUCK, secs, speedOf, type CardChange, type CardLookChange, type CardStyle, type Clip, type Edit, type Framing, type Grade, type GradeChange, type Motion, type Placement, type PlacementChange, type Paint, type Project, type SceneChange, type SceneLayer, type Template, type Track, type Transition } from "./project";
 import { useFolded } from "./prefs";
+import { onThumbnail } from "./thumbnails";
 import { Colour as Swatch, Font, LiveText, TitleLook } from "./TitleLook";
 import { transitionAt } from "./transitions";
 
@@ -92,7 +93,7 @@ export function Inspector({ head, project, selection, away, making, tried, onTry
         onChange={(e) => e.target instanceof HTMLSelectElement && release(e)}
       >
         {!project ? null : away ? (
-          <p className="insp-empty">{making ? "This short isn't yours yet. Keep it to change its clips." : "This is the timeline as the agent would leave it. Switch it to Current to change your clips."}</p>
+          <p className="insp-empty">{making ? "This isn't yours yet. Keep it to change what is on it." : "This is the timeline as the agent would leave it. Switch it to Current to change your clips."}</p>
         ) : picked.length ? (
           <Clips key={picked.map(({ clip }) => clip.id).join()} {...{ project, picked, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, onSeek, onTime, onColourWords, following, onFollow, asked }} />
         ) : all.length ? (
@@ -107,11 +108,12 @@ export function Inspector({ head, project, selection, away, making, tried, onTry
 
 function About({ project, onProject }: { project: Project; onProject: () => void }) {
   const { width, height, rate } = project.settings;
+  const still = onThumbnail(project);
   const count = project.tracks.reduce((n, t) => n + t.clips.length, 0);
   return (
     <>
-      <p className="insp-empty">Select a clip to change it.</p>
-      {count > 0 && (
+      <p className="insp-empty">{still ? "Select a layer to change it." : "Select a clip to change it."}</p>
+      {count > 0 && !still && (
         <div className="insp-rows about">
           <Row label="Frame">
             <span>
@@ -135,6 +137,8 @@ type Picked = { clip: Clip; track: Track }[];
 
 function Clips({ project, picked: kept, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, onSeek, onTime, onColourWords, following, onFollow, asked }: Pick<Props, "tried" | "onTry" | "onPlace" | "onTryGrade" | "onGrade" | "onEdit" | "onSeek" | "onTime" | "onColourWords" | "following" | "onFollow" | "asked"> & { project: Project; picked: Picked }) {
   const fps = rateFps(project.settings.rate);
+  /// On a thumbnail, where nothing is about time.
+  const still = onThumbnail(project);
   // Those that change over time show how they are at the playhead.
   const moves = kept.some(({ clip }) => clip.keys);
   const time = usePlayback((p) => (moves ? p.time : 0));
@@ -160,21 +164,23 @@ function Clips({ project, picked: kept, tried, onTry, onPlace, onTryGrade, onGra
   const start = Math.min(...clips.map((c) => c.start));
   const end = Math.max(...clips.map((c) => c.start + c.duration));
   return (
-    <Keying.Provider value={keying}>
+    <Keying.Provider value={still ? null : keying}>
     <Several.Provider value={clips.length > 1}>
       <div className="insp-who">
         {media ? (
-          <Thumb media={media} />
+          <Thumb media={media} at={still ? first.sourceIn : undefined} />
         ) : (
           <span className="bin-thumb">
             <Icon name="text" />
           </span>
         )}
         <div>
-          <b>{clips.length > 1 ? `${clips.length} clips` : clipName(project, first)}</b>
-          <span>
-            {formatTime(secs(start), fps)} to {formatTime(secs(end), fps)}
-          </span>
+          <b>{clips.length > 1 ? `${clips.length} ${still ? "layers" : "clips"}` : clipName(project, first)}</b>
+          {!still && (
+            <span>
+              {formatTime(secs(start), fps)} to {formatTime(secs(end), fps)}
+            </span>
+          )}
         </div>
       </div>
       {first.keys && <Keyframes {...{ clip: first, clips, time, fps, over, onEdit, onSeek }} />}
@@ -191,7 +197,7 @@ function Clips({ project, picked: kept, tried, onTry, onPlace, onTryGrade, onGra
       {footage.length > 0 && <Colour clips={footage} note={of(footage, clips)} onTry={onTryGrade} onGrade={onGrade} />}
       {moving.length > 0 && <Speed clips={moving} onEdit={onEdit} />}
       {heard.length > 0 && <Sound clips={heard} tracks={project.tracks.filter((t) => t.clips.some((c) => heard.some((h) => h.id === c.id)))} onEdit={onEdit} />}
-      {others.length > 0 && <Transitions {...{ picked: others, onEdit, asked }} />}
+      {others.length > 0 && !still && <Transitions {...{ picked: others, onEdit, asked }} />}
     </Several.Provider>
     </Keying.Provider>
   );
@@ -222,6 +228,7 @@ const PARTS: Partial<Record<Template, string>> = { text: "Words", quote: "Words"
 function CardWords({ project, cards, note, onChange, onTime }: { project: Project; cards: Clip[]; note: string | null; onChange: (change: CardChange) => void } & Pick<Props, "onTime">) {
   const card = cards[0].card!;
   const [text, rows, detail] = CARD_FIELDS[card.template];
+  const still = onThumbnail(project);
   const photos = Object.values(project.media).filter((m) => m.still);
   const words = <LiveText key="text" label={text} rows={rows} longest={300} value={card.text} onChange={(text) => onChange({ text })} />;
   const smaller = detail && <LiveText key="detail" label={detail} rows={1} longest={300} value={card.detail} onChange={(detail) => onChange({ detail })} />;
@@ -241,10 +248,12 @@ function CardWords({ project, cards, note, onChange, onTime }: { project: Projec
           </select>
         </Row>
       )}
-      <Row label="Motion">
-        <Choices label="Motion" options={MOTIONS} value={cards.every((c) => c.card!.motion === card.motion) ? card.motion : null} onPick={(motion) => onChange({ motion })} />
-      </Row>
-      {cards.length === 1 && PARTS[card.template] && (
+      {!still && (
+        <Row label="Motion">
+          <Choices label="Motion" options={MOTIONS} value={cards.every((c) => c.card!.motion === card.motion) ? card.motion : null} onPick={(motion) => onChange({ motion })} />
+        </Row>
+      )}
+      {!still && cards.length === 1 && PARTS[card.template] && (
         <Row label={PARTS[card.template]!}>
           <Choices
             label={PARTS[card.template]!}
@@ -324,9 +333,11 @@ function Layers({ project, clip, onChange }: { project: Project; clip: Clip; onC
       .flatMap((l) => (l.kind === "group" ? [l, ...under(l.name)] : [l]));
   return (
     <Section name="Scene" note={`${layers.length} ${layers.length === 1 ? "layer" : "layers"}`}>
-      <Row label="Motion">
-        <Choices label="Motion" options={SCENE_MOTIONS} value={motion} onPick={(motion) => onChange({ motion })} />
-      </Row>
+      {!onThumbnail(project) && (
+        <Row label="Motion">
+          <Choices label="Motion" options={SCENE_MOTIONS} value={motion} onPick={(motion) => onChange({ motion })} />
+        </Row>
+      )}
       <Check label="Backdrop" checked={backdrop !== undefined} onChange={(on) => onChange({ backdrop: on ? "panel" : null })} />
       {backdrop && <Swatch label="Colour" value={color(backdrop)} onChange={(c) => onChange({ backdrop: c as Paint })} />}
       <ul className="scene-layers">
@@ -475,7 +486,7 @@ function Frame({ project, clips, now, following, onFollow, onEdit }: { project: 
           label="Framing"
           options={[
             ["fill", "Fill", "Covers the frame, which shows a part of the picture"],
-            ...(FINDS_FACES ? [["follow", "Follow", "Covers the frame, and keeps the speaker's face in it"] as const] : []),
+            ...(FINDS_FACES && !onThumbnail(project) ? [["follow", "Follow", "Covers the frame, and keeps the speaker's face in it"] as const] : []),
             ["whole", "Whole", "All of the picture, over a blurred copy"],
           ]}
           value={follows ? "follow" : filled ? "fill" : whole ? "whole" : null}

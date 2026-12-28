@@ -20,6 +20,7 @@ use super::keys::{Ease, Key, Prop};
 use super::model::{Clip, ClipId, Crop, CueKey, EditError, History, Level, Marker, MarkerId, Media, MediaId, Placement, Op, Project, ScriptDoc, ScriptId, Settings, Short, ShortId, Track, TrackId, TrackKind, Transaction};
 use super::store::{self, StoreError};
 use super::speed::Speed;
+use super::thumbnail;
 use super::subtitles::{self, NewLine, SaidWord, Spoken, Stretch, Subtitles};
 use super::card::{Card, CardChange, Template};
 use super::look::CardLookChange;
@@ -358,6 +359,24 @@ pub enum Edit {
     /// Has footage fill the frame and the part shown go with a face, in
     /// place of where it was put and how that changed.
     Follow { faces: Vec<FacePath> },
+    /// Adds a thumbnail and opens it: a copy of the thumbnail `like`, or else
+    /// the frame at `at` seconds, of `media`'s own time or without that on the
+    /// open timeline. With none of them it is blank.
+    MakeThumbnail {
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        at: Option<f64>,
+        #[serde(default)]
+        media: Option<MediaId>,
+        #[serde(default)]
+        like: Option<ShortId>,
+    },
+    /// Has a clip that holds a frame of a video hold the one at `at`, seconds
+    /// of the video's own time.
+    PickFrame { clip: ClipId, at: f64 },
+    /// Puts a track, with all on it, at `index` from the top.
+    MoveTrack { track: TrackId, index: usize },
     RenameShort { short: ShortId, name: String },
     /// Takes a short off with all on its timeline. The full video opens if
     /// it was open.
@@ -910,6 +929,9 @@ impl Session {
         if !(at.is_finite() && lead.is_finite()) || at > 1e6 {
             return Err(SessionError::Nothing("times must be seconds on a timeline"));
         }
+        if self.project.on_thumbnail() {
+            return Err(SessionError::Nothing("a thumbnail has no sound"));
+        }
         let mut draft = Draft::new(&self.project);
         let rate = draft.project.settings.rate;
         let start = snap(at, rate);
@@ -991,6 +1013,9 @@ impl Session {
         if files.is_empty() {
             return Ok(());
         }
+        if self.project.on_thumbnail() && matches!(into, Destination::End) {
+            into = Destination::Over(thumbnail::MOMENT);
+        }
         let mut draft = Draft::new(&self.project);
         // The first video sets the format, until something depends on it or
         // the user does.
@@ -1026,7 +1051,7 @@ impl Session {
             // All there already.
             return Ok(());
         }
-        self.commit("Import", draft.ops)
+        self.commit("Import", thumbnail::layered(&self.project, draft.ops, false)?)
     }
 
     pub fn edit(&mut self, edit: &Edit) -> Result<(), SessionError> {
@@ -1307,6 +1332,9 @@ pub(super) fn edit_ops(project: &Project, edit: &Edit) -> Result<(&'static str, 
         Edit::MakeShort { ranges, name } => ("Make Short", make_short(project, ranges, name.as_deref())?),
         Edit::Frame { clips, framing } => ("Framing", frame(project, clips, *framing)?),
         Edit::Follow { faces } => ("Follow the Face", follow_faces(project, faces)?),
+        Edit::MakeThumbnail { name, at, media, like } => ("New Thumbnail", thumbnail::make(project, name.as_deref(), thumbnail::Source { at: *at, media: *media, like: *like })?),
+        Edit::PickFrame { clip, at } => ("Change Frame", thumbnail::pick_frame(project, *clip, *at)?),
+        Edit::MoveTrack { track, index } => ("Reorder", thumbnail::move_track(project, *track, *index)?),
         Edit::RenameShort { short, name } => ("Rename Short", rename_short(project, *short, name)?),
         Edit::RemoveShort { short } => ("Delete Short", remove_short(project, *short)?),
         Edit::SetTrack { track, name, muted, hidden, locked, duck } => {
@@ -1322,7 +1350,7 @@ pub(super) fn edit_ops(project: &Project, edit: &Edit) -> Result<(&'static str, 
             ("Change Track", if same { Vec::new() } else { vec![op] })
         }
     };
-    Ok((label, respect_locks(project, settle_subtitles(project, edit, ops))?))
+    Ok((label, respect_locks(project, thumbnail::settle(project, edit, settle_subtitles(project, edit, ops))?)?))
 }
 
 /// The size a new short has.
@@ -1347,7 +1375,7 @@ fn new_short(project: &Project, name: Option<&str>, tracks: Vec<Track>) -> Vec<O
     );
     let id = ShortId(project.new_id());
     let settings = short_settings(project);
-    vec![Op::AddShort { index: project.shorts.len(), short: Short { id, name, settings, tracks } }, Op::Open { short: Some(id) }]
+    vec![Op::AddShort { index: project.shorts.len(), short: Short { id, name, thumbnail: false, settings, tracks } }, Op::Open { short: Some(id) }]
 }
 
 pub(super) fn make_short(project: &Project, ranges: &[(f64, f64)], name: Option<&str>) -> Result<Vec<Op>, SessionError> {
@@ -1673,6 +1701,9 @@ fn place_media(project: &Project, media: MediaId, at: Option<f64>, track: Option
     let m = project.media.get(&media).ok_or(EditError::UnknownMedia(media))?;
     if at.is_some_and(|t| !t.is_finite() || t > 1e6) {
         return Err(SessionError::Nothing("times must be seconds on a timeline"));
+    }
+    if project.on_thumbnail() {
+        return overlay(project, media, thumbnail::MOMENT, None, None);
     }
     let kind = match track {
         Some(id) => project.track(id).ok_or(EditError::UnknownTrack(id))?.kind,
@@ -2012,7 +2043,8 @@ fn freeze(project: &Project, at: f64, length: Option<f64>, clip: Option<ClipId>)
 fn paste(project: &Project, clips: &[Copied], at: f64, insert: bool) -> Result<Vec<Op>, SessionError> {
     let Some(first) = clips.iter().map(|c| c.clip.start).min() else { return Err(SessionError::Nothing("nothing copied to paste")) };
     let last = clips.iter().map(|c| c.clip.end()).max().unwrap_or(first);
-    let at = snap(at, project.settings.rate);
+    // Over nothing on a thumbnail, where all there is lasts as long.
+    let at = snap(if project.on_thumbnail() { thumbnail::LENGTH } else { at }, project.settings.rate);
     let mut draft = Draft::new(project);
     if insert {
         let ops = edit::make_room(&draft.project, at, last - first);

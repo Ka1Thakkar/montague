@@ -1,6 +1,6 @@
 import { Icon } from "./Icon";
 import { Menu } from "./Menu";
-import { useCropGuide, useSafeAreas, useWholePicture } from "./prefs";
+import { useBadgeGuide, useCropGuide, useSafeAreas, useWholePicture } from "./prefs";
 import type { View } from "./view";
 
 /// Shapes other than the timeline's own that a video may also be cut for.
@@ -20,10 +20,14 @@ const ratioOf = (crop: string) => {
 /// centre mark, inside the crop when there is one. Drawn in the webview over
 /// the picture, which the renderer fits to the timeline's shape, so the
 /// guides fit that shape inside the hole too, zoomed and moved alike.
-export function Guides({ width, height, view }: { width: number; height: number; view: View }) {
+/// `length` is for a thumbnail: the video's, which YouTube puts in its corner.
+export function Guides({ width, height, view, length }: { width: number; height: number; view: View; length?: string }) {
   const [safe] = useSafeAreas();
-  const [crop] = useCropGuide();
-  if (!(width > 0 && height > 0) || (!safe && !crop)) return null;
+  const [picked] = useCropGuide();
+  const [badge] = useBadgeGuide();
+  const crop = length === undefined ? picked : null;
+  const covered = length !== undefined && badge;
+  if (!(width > 0 && height > 0) || (!safe && !crop && !covered)) return null;
   const ratio = width / height;
   const kept = crop ? ratioOf(crop) : ratio;
   const vars = { "--ratio": ratio, "--zoom": view.zoom, "--x": view.x, "--y": view.y } as React.CSSProperties;
@@ -41,6 +45,7 @@ export function Guides({ width, height, view }: { width: number; height: number;
               <div className="safe-centre" />
             </>
           )}
+          {covered && <div className="badge-zone">{length || "0:00"}</div>}
         </div>
       </div>
     </div>
@@ -48,19 +53,20 @@ export function Guides({ width, height, view }: { width: number; height: number;
 }
 
 /// The button that picks which guides show.
-export function GuidesMenu() {
+export function GuidesMenu({ thumbnail }: { thumbnail: boolean }) {
   const [safe, setSafe] = useSafeAreas();
   const [crop, setCrop] = useCropGuide();
   const [whole, setWhole] = useWholePicture();
+  const [badge, setBadge] = useBadgeGuide();
   return (
     <Menu
       label={
         <>
-          <Icon name="safe" /> {crop}
+          <Icon name="safe" /> {!thumbnail && crop}
         </>
       }
       title="Guides over the picture; they aren't exported"
-      on={safe || crop !== null}
+      on={safe || (thumbnail ? badge : crop !== null)}
     >
       {() => (
         <>
@@ -70,8 +76,13 @@ export function GuidesMenu() {
           <button role="menuitemcheckbox" aria-checked={whole} onClick={() => setWhole(!whole)}>
             Whole picture <small>When only a part shows</small>
           </button>
-          <hr />
-          {CROPS.map(([shape, use]) => (
+          {thumbnail && (
+            <button role="menuitemcheckbox" aria-checked={badge} onClick={() => setBadge(!badge)}>
+              Length badge <small>What it covers on a phone</small>
+            </button>
+          )}
+          {!thumbnail && <hr />}
+          {!thumbnail && CROPS.map(([shape, use]) => (
             <button key={shape} role="menuitemradio" aria-checked={crop === shape} onClick={() => setCrop(crop === shape ? null : shape)}>
               {shape} <small>{use}</small>
             </button>
