@@ -180,6 +180,8 @@ function App({ panel }: { panel?: Panel }) {
   const [notice, setNotice] = useState<string | null>(null);
   /// How far looking for faces has got, from 0 to 1, while it goes on.
   const [following, setFollowing] = useState<number | null>(null);
+  /// The subject of a picture is being looked for.
+  const [finding, setFinding] = useState(false);
   /// The marker whose name is being typed.
   const [naming, setNaming] = useState<number | null>(null);
   /// The markers there were when one was asked for, to name the new one.
@@ -627,6 +629,16 @@ function App({ panel }: { panel?: Panel }) {
     invoke<number>("framing_follow", { clips })
       .then((without) => without > 0 && setNotice(`${without === 1 ? "One clip has" : `${without} clips have`} no face to follow, and stayed as ${without === 1 ? "it was" : "they were"}.`), fail)
       .finally(() => setFollowing(null));
+  };
+  /// Makes an edit that cuts out what `clip`'s picture is of, once that is
+  /// found. The first look since the app started takes a few seconds.
+  const cutOut = (clip: number, then: Edit) => {
+    if (finding) return;
+    setNotice(null);
+    setFinding(true);
+    invoke<boolean>("cut_out_finds", { clip })
+      .then((found) => (found ? edit(then) : setNotice("Nothing in that picture stands out enough to cut out. Try another frame.")), fail)
+      .finally(() => setFinding(false));
   };
   /// Makes a short from the marked part of the full video.
   const makeShort = () => {
@@ -1690,6 +1702,8 @@ function App({ panel }: { panel?: Panel }) {
               onColourWords={(on) => invoke("subtitles_colour_words", { on }).catch(fail)}
               following={following}
               onFollow={follow}
+              finding={finding}
+              onCutOut={cutOut}
               asked={asked}
               onProject={() => (main ? setDialog("project") : inMain("project_settings"))}
             />
@@ -1720,6 +1734,8 @@ function App({ panel }: { panel?: Panel }) {
                 onText={addTitle}
                 onImport={importOnTop}
                 onVariant={newThumbnail}
+                onFront={(clip) => cutOut(clip, { kind: "inFront", clip })}
+                finding={finding}
                 onAsk={sayable ? suggestThumbnails : undefined}
                 onOpen={openTimeline}
                 onExport={exportThumbnail}

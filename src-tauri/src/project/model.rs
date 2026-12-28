@@ -19,15 +19,15 @@ use super::speed::Speed;
 use super::subtitles::{Spoken, Subtitles};
 use super::time::{Rate, Time};
 use super::grade::Grade;
-use super::title::Title;
+use super::title::{Color, Title};
 use super::transition::Transition;
 
 /// 2 added scripts, 3 titles, whose clips have no media, 4 transitions,
 /// 5 speeds, 6 colour, 7 keyframes, 8 subtitles, 9 cards,
 /// 10 more kinds of them, 11 how they look, 12 their beats and cues,
 /// 13 scenes, 14 shorts, 15 whole pictures over a blurred copy, 16 the words
-/// of subtitles, 17 tracks lowered under the others, and 18 thumbnails.
-pub const FORMAT_VERSION: u32 = 18;
+/// of subtitles, 17 tracks lowered under the others, 18 thumbnails, and 19 cut-outs.
+pub const FORMAT_VERSION: u32 = 19;
 
 /// Ids fit in 53 bits so they survive a round trip through JavaScript
 /// numbers in the UI.
@@ -279,6 +279,10 @@ pub struct Clip {
     /// How that picture's colours are changed.
     #[serde(default, skip_serializing_if = "Grade::is_neutral")]
     pub grade: Grade,
+    /// Its subject is cut out of what is behind it, for one that holds still
+    /// (see [`Project::cut_out`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_out: Option<CutOut>,
     /// The words it shows, for a title, which has no media.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<Title>,
@@ -325,6 +329,26 @@ pub struct Placement {
     /// What it leaves of the frame is filled with a blurred, larger copy of
     /// it, for footage.
     pub backdrop: bool,
+}
+
+/// How the subject of a picture, such as the person in it, is cut out.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CutOut {
+    /// How wide the line around it is, as a part of the picture's height;
+    /// 0 for none.
+    pub outline: f64,
+    pub color: Color,
+}
+
+impl Default for CutOut {
+    fn default() -> Self {
+        Self { outline: 0.0, color: Color::WHITE }
+    }
+}
+
+impl CutOut {
+    pub const WIDEST: f64 = 0.05;
 }
 
 /// How much of a picture is cut off at each side, as parts of its width or
@@ -760,6 +784,17 @@ impl Project {
         clip.is_drawn() || self.media.get(&clip.media).is_some_and(|m| m.still)
     }
 
+    /// Whether the subject of `clip` can be cut out: it is footage or an
+    /// image, and holds one picture.
+    pub fn can_cut_out(&self, clip: &Clip) -> bool {
+        !clip.is_drawn() && self.media.get(&clip.media).is_some_and(|m| m.has_video && (m.still || clip.speed.frozen()))
+    }
+
+    /// How `clip`'s subject is cut out, when it is.
+    pub fn cut_out<'a>(&self, clip: &'a Clip) -> Option<&'a CutOut> {
+        clip.cut_out.as_ref().filter(|_| self.can_cut_out(clip))
+    }
+
     /// Whether `clip`'s media has sound to play at its speed, whether or not
     /// the clip plays it.
     pub fn has_sound(&self, clip: &Clip) -> bool {
@@ -971,6 +1006,7 @@ impl Project {
             || !clip.level.valid()
             || !clip.placement.valid()
             || !clip.grade.valid()
+            || clip.cut_out.is_some_and(|c| !(0.0..=CutOut::WIDEST).contains(&c.outline))
             || !clip.keys.valid()
             || [clip.enter, clip.exit].iter().flatten().any(|t| !t.valid())
         {
@@ -1378,7 +1414,7 @@ mod tests {
     }
 
     fn clip(id: u64, media: MediaId, start: i64, source_in: i64, duration: i64) -> Clip {
-        Clip { id: ClipId(id), media, start: Time(start), source_in: Time(source_in), duration: Time(duration), sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), title: None, card: None, scene: None, enter: None, exit: None, speed: Default::default(), keys: Default::default(), spoken: None, cue: None }
+        Clip { id: ClipId(id), media, start: Time(start), source_in: Time(source_in), duration: Time(duration), sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), cut_out: None, title: None, card: None, scene: None, enter: None, exit: None, speed: Default::default(), keys: Default::default(), spoken: None, cue: None }
     }
 
     #[test]

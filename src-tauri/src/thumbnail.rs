@@ -40,6 +40,7 @@ pub fn draw(project: &Project, width: u32) -> Result<ffmpeg_next::frame::Video, 
     let (width, height) = (project.settings.width, project.settings.height);
     let picture = if project.duration().0 > 0 {
         crate::preview::lut::check(&project)?;
+        crate::preview::cutout::check(&project)?;
         stills::timeline_pictures(Arc::new(project), &[MOMENT]).map_err(|e| e.to_string())?.remove(0)
     } else {
         Arc::new(crate::preview::Picture { layers: Vec::new(), aspect: f64::from(width) / f64::from(height) })

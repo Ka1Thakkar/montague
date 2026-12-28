@@ -1,6 +1,7 @@
 // Everything about the selected clips, in one place beside the picture.
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { Colour } from "./Colour";
 import { Amount, Check, Choices, Keying, Row, Section, Several, Slide } from "./controls";
 import { Icon } from "./Icon";
@@ -9,7 +10,7 @@ import { CARDS } from "./Library";
 import { Thumb } from "./MediaBin";
 import { FILLING, fillScale, LARGEST, samePlacement, shapeOf, sizeIn, SMALLEST, type Tried } from "./placement";
 import { position, usePlayback } from "./playback";
-import { baseName, clipName, DUCK, isDrawn, FLICKS_PER_SECOND, formatTime, fps as rateFps, MOST_DUCK, secs, speedOf, type CardChange, type CardLookChange, type CardStyle, type Clip, type Edit, type Framing, type Grade, type GradeChange, type Motion, type Placement, type PlacementChange, type Paint, type Project, type SceneChange, type SceneLayer, type Template, type Track, type Transition } from "./project";
+import { baseName, canCutOut, clipName, DUCK, FINDS_SUBJECTS, isDrawn, FLICKS_PER_SECOND, formatTime, fps as rateFps, MOST_DUCK, secs, speedOf, type CardChange, type CardLookChange, type CardStyle, type Clip, type Edit, type Framing, type Grade, type GradeChange, type Motion, type Placement, type PlacementChange, type Paint, type Project, type SceneChange, type SceneLayer, type Template, type Track, type Transition } from "./project";
 import { useFolded } from "./prefs";
 import { onThumbnail } from "./thumbnails";
 import { Colour as Swatch, Font, LiveText, TitleLook } from "./TitleLook";
@@ -65,6 +66,10 @@ type Props = {
   /// Has the part of these clips that shows go with the face; null stops
   /// looking for it.
   onFollow: (clips: number[] | null) => void;
+  /// The subject of a picture is being looked for.
+  finding: boolean;
+  /// Makes this edit once the clip's picture is seen to have a subject.
+  onCutOut: (clip: number, edit: Edit) => void;
   /// The transition last pressed on the timeline, to bring into view.
   asked: { clip: number; edge: ClipEdge } | null;
   onProject: () => void;
@@ -72,7 +77,7 @@ type Props = {
 
 /// With several clips selected each part starts from the first it's about,
 /// and changes only what is touched, on all of them.
-export function Inspector({ head, project, selection, away, making, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, onSeek, onTime, onColourWords, following, onFollow, asked, onProject }: Props) {
+export function Inspector({ head, project, selection, away, making, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, onSeek, onTime, onColourWords, following, onFollow, finding, onCutOut, asked, onProject }: Props) {
   const all = (project?.tracks ?? []).flatMap((track) => track.clips.filter((c) => selection.has(c.id)).map((clip) => ({ clip, track })));
   const picked = all.filter(({ track }) => !track.locked);
   // Once a control has been used with the pointer, the keys go back to the
@@ -95,7 +100,7 @@ export function Inspector({ head, project, selection, away, making, tried, onTry
         {!project ? null : away ? (
           <p className="insp-empty">{making ? "This isn't yours yet. Keep it to change what is on it." : "This is the timeline as the agent would leave it. Switch it to Current to change your clips."}</p>
         ) : picked.length ? (
-          <Clips key={picked.map(({ clip }) => clip.id).join()} {...{ project, picked, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, onSeek, onTime, onColourWords, following, onFollow, asked }} />
+          <Clips key={picked.map(({ clip }) => clip.id).join()} {...{ project, picked, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, onSeek, onTime, onColourWords, following, onFollow, finding, onCutOut, asked }} />
         ) : all.length ? (
           <p className="insp-empty">{all.length > 1 ? "These clips are on locked tracks." : `${all[0].track.name} is locked. Unlock it to change this clip.`}</p>
         ) : (
@@ -135,7 +140,7 @@ function About({ project, onProject }: { project: Project; onProject: () => void
 
 type Picked = { clip: Clip; track: Track }[];
 
-function Clips({ project, picked: kept, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, onSeek, onTime, onColourWords, following, onFollow, asked }: Pick<Props, "tried" | "onTry" | "onPlace" | "onTryGrade" | "onGrade" | "onEdit" | "onSeek" | "onTime" | "onColourWords" | "following" | "onFollow" | "asked"> & { project: Project; picked: Picked }) {
+function Clips({ project, picked: kept, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, onSeek, onTime, onColourWords, following, onFollow, finding, onCutOut, asked }: Pick<Props, "tried" | "onTry" | "onPlace" | "onTryGrade" | "onGrade" | "onEdit" | "onSeek" | "onTime" | "onColourWords" | "following" | "onFollow" | "finding" | "onCutOut" | "asked"> & { project: Project; picked: Picked }) {
   const fps = rateFps(project.settings.rate);
   /// On a thumbnail, where nothing is about time.
   const still = onThumbnail(project);
@@ -160,6 +165,7 @@ function Clips({ project, picked: kept, tried, onTry, onPlace, onTryGrade, onGra
   const pictures = others.filter(({ track }) => track.kind === "video").map(({ clip }) => clip);
   const footage = pictures.filter((c) => !isDrawn(c));
   const heard = clips.filter((c) => c.sound && project.media[String(c.media)]?.hasAudio);
+  const held = pictures.filter((c) => canCutOut(project, c));
   const moving = clips.filter((c) => !isDrawn(c) && c.speed !== 0 && !project.media[String(c.media)]?.still);
   const start = Math.min(...clips.map((c) => c.start));
   const end = Math.max(...clips.map((c) => c.start + c.duration));
@@ -194,6 +200,7 @@ function Clips({ project, picked: kept, tried, onTry, onPlace, onTryGrade, onGra
       {cards.length > 0 && <Look project={project} cards={cards} onEdit={onEdit} />}
       {scene && <Layers project={project} clip={scene} onChange={(change) => onEdit({ kind: "setScene", clip: scene.id, change })} />}
       {pictures.length > 0 && <Picture {...{ project, clips: pictures, note: of(pictures, clips), tried, onTry, onPlace, following, onFollow, onEdit }} />}
+      {FINDS_SUBJECTS && held.length > 0 && <CutOut {...{ project, clips: held, note: of(held, clips), finding, onCutOut, onEdit }} />}
       {footage.length > 0 && <Colour clips={footage} note={of(footage, clips)} onTry={onTryGrade} onGrade={onGrade} />}
       {moving.length > 0 && <Speed clips={moving} onEdit={onEdit} />}
       {heard.length > 0 && <Sound clips={heard} tracks={project.tracks.filter((t) => t.clips.some((c) => heard.some((h) => h.id === c.id)))} onEdit={onEdit} />}
@@ -577,6 +584,39 @@ function Picture({ project, clips, note, tried, onTry, onPlace, following, onFol
           ))}
         </div>
       </Row>
+    </Section>
+  );
+}
+
+/// Has what a picture is of stand alone, without what is behind it.
+function CutOut({ project, clips, note, finding, onCutOut, onEdit }: { project: Project; clips: Clip[]; note: string | null } & Pick<Props, "finding" | "onCutOut" | "onEdit">) {
+  const [clip] = clips;
+  const cut = clip.cutOut;
+  const [missing, setMissing] = useState(false);
+  // Another frame may have nothing in it to cut out.
+  useEffect(() => {
+    setMissing(false);
+    if (!cut) return;
+    let current = true;
+    invoke<boolean>("cut_out_finds", { clip: clip.id }).then(
+      (found) => current && setMissing(!found),
+      () => {},
+    );
+    return () => void (current = false);
+  }, [clip.id, clip.media, clip.sourceIn, !cut]);
+  const set = (change: { outline?: number; color?: string }) => onEdit({ kind: "cutOut", clips: ids(clips), on: true, ...change });
+  return (
+    <Section name="Cut-out" note={note}>
+      <Check label="Cut out the subject" checked={!!cut} onChange={(on) => (on ? onCutOut(clip.id, { kind: "cutOut", clips: ids(clips), on }) : onEdit({ kind: "cutOut", clips: ids(clips), on }))} />
+      {finding && (
+        <p className="insp-help" role="status">
+          Finding the subject…
+        </p>
+      )}
+      {cut && missing && <p className="insp-help missing">Nothing in this picture stands out enough to cut out, so none of it shows. Pick another frame.</p>}
+      {cut && <Slide label="Outline" unit="%" min={0} max={100} home={0} step={1} value={cut.outline * 2000} onSet={(v) => set({ outline: v / 2000 })} />}
+      {cut && cut.outline > 0 && <Swatch label="Its colour" value={cut.color} onChange={(color) => set({ color })} />}
+      {!cut && onThumbnail(project) && <p className="insp-help">To have words go behind the subject, press Subject in front, above the layers.</p>}
     </Section>
   );
 }

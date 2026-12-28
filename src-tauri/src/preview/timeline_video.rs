@@ -14,14 +14,16 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use super::backdrop;
+use super::cutout::{self, Cut as CutOutOf};
 use super::decode::{self, Error};
 use super::frames::{FrameSource, Prepared, ready_bytes};
 use super::cards::{self, Laid, Pose};
 use super::scenes::{self, LaidScene, ScenePose};
 use super::titles::{self, Drawn, Lit};
 use super::lut::Cube;
+use crate::index::subject;
 use super::{Effect, Layer, Look, Picture, Trying, VideoFrame};
-use crate::project::{Card, CardLook, Clip, ClipId, Direction, MediaId, OnScreen, Passage, Placement, Project, Rate, Scene, Speed, Time, Title, TrackKind, TransitionKind};
+use crate::project::{Card, CardLook, Clip, ClipId, CutOut, Direction, MediaId, OnScreen, Passage, Placement, Project, Rate, Scene, Speed, Time, Title, TrackKind, TransitionKind};
 
 /// Media files kept open at once, unless more are on screen together. Each
 /// holds a decoder and a frame cache.
@@ -156,6 +158,9 @@ pub struct TimelineVideo {
     said: HashMap<ClipId, Vec<(Time, Range<usize>)>>,
     /// The blurred copies last put behind clips, and the frames they are of.
     backdrops: HashMap<ClipId, (Arc<VideoFrame>, Arc<VideoFrame>)>,
+    /// The clips whose subjects are cut out, as last made: the frame and how,
+    /// and what came of it, `None` with nothing in it to cut out.
+    cut_outs: HashMap<ClipId, (Arc<VideoFrame>, CutOut, Option<CutOutOf>)>,
     shapes: HashMap<MediaId, Shape>,
     paths: Option<MediaPaths>,
     tick: u64,
@@ -238,7 +243,13 @@ impl Preparer {
                             let pictures: Option<HashMap<_, _>> = cut.pictures.iter().map(|(id, path)| Some((*id, Arc::new(decode::still(path).ok()?)))).collect();
                             pictures.map(|pictures| Ready::Scene(Arc::new(scenes::lay_out(scene, &cut.look, &pictures, cut.frame))))
                         } else if cut.still {
-                            decode::still(&cut.path).ok().map(|f| Ready::Still(Arc::new(f)))
+                            decode::still(&cut.path).ok().map(|f| {
+                                // Finding the subject is the slow part, and is remembered.
+                                if cut.clip.cut_out.is_some() {
+                                    let _ = subject::mask(&f);
+                                }
+                                Ready::Still(Arc::new(f))
+                            })
                         } else {
                             Prepared::open(&cut.path, cut.source_time, &cancelled).ok().flatten().map(Ready::Video)
                         };
@@ -282,9 +293,12 @@ impl TimelineVideo {
         let aspect = f64::from(project.settings.width) / f64::from(project.settings.height);
         let (mut sources, mut stills, mut drawn, mut shapes) = (Vec::new(), HashMap::new(), HashMap::new(), HashMap::new());
         let (mut preparer, mut luts, mut laid, mut scenes) = (None, HashMap::new(), HashMap::new(), HashMap::new());
+        let mut cut_outs = HashMap::new();
         if let Some(previous) = previous {
             preparer = Some(previous.preparer);
             luts = previous.luts;
+            // Checked against the frame and the clip when used.
+            cut_outs = previous.cut_outs;
             // One that couldn't be read may be there now, and another may
             // have been written again.
             luts.retain(|path, lut| lut.as_ref().is_some_and(|l| l.written == written_at(path)));
@@ -326,6 +340,7 @@ impl TimelineVideo {
             beats,
             said,
             backdrops: HashMap::new(),
+            cut_outs,
             shapes,
             paths,
             tick: 0,
@@ -431,7 +446,8 @@ impl TimelineVideo {
             return Shape { aspect: self.aspect, solid: false };
         }
         let imported = || self.project.media.get(&clip.media).and_then(|m| m.aspect).map(|aspect| Shape { aspect, solid: true });
-        self.shapes.get(&clip.media).copied().or_else(imported).unwrap_or(Shape { aspect: self.aspect, solid: true })
+        let shape = self.shapes.get(&clip.media).copied().or_else(imported).unwrap_or(Shape { aspect: self.aspect, solid: true });
+        Shape { solid: shape.solid && self.project.cut_out(clip).is_none(), ..shape }
     }
 
     /// Whether nothing of `below` can be seen past `above`.
@@ -654,6 +670,13 @@ impl TimelineVideo {
                 self.shapes.insert(clip.media, Shape { aspect: frame.display_aspect, solid: frame.alpha.is_none() });
             }
             let look = self.look(clip);
+            if let Some(how) = self.project.cut_out(clip).copied() {
+                if let Some(cut) = self.cut_out(clip.id, &frame, how) {
+                    layers.push(Layer { frame: cut.frame, placement, own_size, look, effect: shot.effect });
+                    layers.extend(cut.line.map(|frame| Layer { frame, placement, own_size, look: Look::default(), effect: shot.effect }));
+                }
+                continue;
+            }
             let behind = if own_size.is_none() { self.behind(shot, &frame, &look) } else { Vec::new() };
             layers.push(Layer { frame, placement, own_size, look, effect: shot.effect });
             layers.extend(behind);
@@ -667,9 +690,27 @@ impl TimelineVideo {
             }
         }
         self.backdrops.retain(|id, _| on_screen.contains(id));
+        self.cut_outs.retain(|id, _| on_screen.contains(id));
         layers.reverse();
         let picture = Arc::new(Picture { layers, aspect: self.aspect });
         Ok(Shown { picture, time: t.as_secs_f64(), exact, decoded, cached, prepared })
+    }
+
+    /// `frame` of `clip` with its subject cut out; `None` when there is none.
+    /// Where it can't be done, all of it shows.
+    fn cut_out(&mut self, clip: ClipId, frame: &Arc<VideoFrame>, how: CutOut) -> Option<CutOutOf> {
+        if let Some((of, by, made)) = self.cut_outs.get(&clip)
+            && Arc::ptr_eq(of, frame)
+            && *by == how
+        {
+            return made.clone();
+        }
+        let made = cutout::of(frame, &how).unwrap_or_else(|e| {
+            eprintln!("[preview] {e}");
+            Some(CutOutOf { frame: frame.clone(), line: None })
+        });
+        self.cut_outs.insert(clip, (frame.clone(), how, made.clone()));
+        made
     }
 
     /// What is drawn behind `shot`'s own picture, `frame`, where it has a

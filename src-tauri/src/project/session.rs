@@ -17,7 +17,7 @@ use super::follow::{self, FacePath};
 use super::framing::{self, Framing};
 use super::grade::{Grade, GradeChange};
 use super::keys::{Ease, Key, Prop};
-use super::model::{Clip, ClipId, Crop, CueKey, EditError, History, Level, Marker, MarkerId, Media, MediaId, Placement, Op, Project, ScriptDoc, ScriptId, Settings, Short, ShortId, Track, TrackId, TrackKind, Transaction};
+use super::model::{Clip, ClipId, Crop, CueKey, CutOut, EditError, History, Level, Marker, MarkerId, Media, MediaId, Placement, Op, Project, ScriptDoc, ScriptId, Settings, Short, ShortId, Track, TrackId, TrackKind, Transaction};
 use super::store::{self, StoreError};
 use super::speed::Speed;
 use super::thumbnail;
@@ -160,6 +160,22 @@ pub enum Edit {
         #[serde(default)]
         at: Option<f64>,
     },
+    /// Cuts the subjects of images and held frames out of what is behind
+    /// them, or with `on` false, puts that back. What is left out stays as
+    /// it is.
+    CutOut {
+        clips: Vec<ClipId>,
+        #[serde(default = "yes")]
+        on: bool,
+        /// As in [`CutOut`].
+        #[serde(default)]
+        outline: Option<f64>,
+        #[serde(default)]
+        color: Option<Color>,
+    },
+    /// Puts the subject of a layer of a thumbnail in front of everything on
+    /// it, cut out of a copy, so words can be behind it.
+    InFront { clip: ClipId },
     /// Gives clips keyframes at `at` for `props`, as they are then; or with
     /// `on` false, takes them away. Left out, it does whichever changes
     /// something.
@@ -1294,6 +1310,8 @@ pub(super) fn edit_ops(project: &Project, edit: &Edit) -> Result<(&'static str, 
         Edit::SetLevel { clips, gain, fade_in, fade_out, at } => ("Volume", set_level(project, clips, *gain, *fade_in, *fade_out, *at)?),
         Edit::Place { clips, change, reset, at } => ("Change Picture", place(project, clips, change, *reset, *at)?),
         Edit::Grade { clips, change, reset, at } => ("Change Colour", grade(project, clips, change, *reset, *at)?),
+        Edit::CutOut { clips, on, outline, color } => (if *on { "Cut Out" } else { "Undo Cut-out" }, cut_out(project, clips, *on, *outline, *color)?),
+        Edit::InFront { clip } => ("Put in Front", thumbnail::in_front(project, *clip)?),
         Edit::Key { clips, props, at, on } => key(project, clips, props, *at, *on)?,
         Edit::Unkey { clips, props, at } => ("Remove Keyframes", with_keys(project, clips, props, *at, |c, props, at, near| c.unkeyed(props, at, near, true))?),
         Edit::MoveKeys { clip, from, to } => ("Move Keyframe", move_keys(project, *clip, *from, *to)?),
@@ -1553,6 +1571,25 @@ fn grade(project: &Project, clips: &[ClipId], change: &GradeChange, reset: bool,
     Ok(ops)
 }
 
+fn cut_out(project: &Project, clips: &[ClipId], on: bool, outline: Option<f64>, color: Option<Color>) -> Result<Vec<Op>, SessionError> {
+    if outline.is_some_and(|v| !v.is_finite()) {
+        return Err(SessionError::Nothing("the outline's width must be a number"));
+    }
+    let mut ids = clips.to_vec();
+    ids.sort();
+    ids.dedup();
+    let held: Vec<_> = ids.iter().filter_map(|&id| project.clip(id)).filter(|(t, c)| t.kind == TrackKind::Video && project.can_cut_out(c)).collect();
+    if held.is_empty() {
+        return Err(SessionError::Nothing("only an image or a held frame can be cut out"));
+    }
+    let changed = held.into_iter().filter_map(|(track, c)| {
+        let was = c.cut_out.unwrap_or_default();
+        let cut_out = on.then(|| CutOut { outline: outline.unwrap_or(was.outline).clamp(0.0, CutOut::WIDEST), color: color.unwrap_or(was.color) });
+        (cut_out != c.cut_out).then(|| Op::SetClip { track: track.id, clip: Clip { cut_out, ..c.clone() } })
+    });
+    Ok(changed.collect())
+}
+
 fn finite(at: Option<f64>) -> Result<(), SessionError> {
     if at.is_some_and(|t| !t.is_finite()) { Err(SessionError::Nothing("times must be seconds on a timeline")) } else { Ok(()) }
 }
@@ -1684,6 +1721,7 @@ fn overlay(project: &Project, media: MediaId, at: f64, from: Option<f64>, length
         level: Default::default(),
         placement: Default::default(),
         grade: Default::default(),
+        cut_out: None,
         title: None,
         card: None,
         scene: None,
@@ -1834,6 +1872,7 @@ fn drawn_clip(project: &Project, at: f64, length: Option<f64>) -> Result<Clip, S
         level: Default::default(),
         placement: Default::default(),
         grade: Default::default(),
+        cut_out: None,
         title: None,
         card: None,
         scene: None,
@@ -2173,6 +2212,7 @@ fn set_subtitles(project: &Project, add: &[NewLine], remove: &[ClipId], ends: &[
             level: Default::default(),
             placement: look.placement,
             grade: Default::default(),
+            cut_out: None,
             title: Some(Title { text: line.text.clone(), ..look.title.clone() }.clamped()),
             card: None,
             scene: None,

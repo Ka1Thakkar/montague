@@ -9,6 +9,7 @@ pub mod models;
 pub mod peaks;
 pub mod shots;
 pub mod stills;
+pub mod subject;
 pub mod transcript;
 
 use std::collections::HashMap;

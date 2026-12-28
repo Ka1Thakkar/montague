@@ -13,6 +13,7 @@
 pub mod audio;
 mod backdrop;
 pub mod cards;
+pub mod cutout;
 pub mod scenes;
 pub mod decode;
 pub mod frames;
