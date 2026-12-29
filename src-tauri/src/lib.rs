@@ -17,6 +17,7 @@ pub mod preview;
 pub mod project;
 pub mod proxy;
 mod recovery;
+pub mod screen;
 pub mod script;
 mod scripts;
 mod speech;
@@ -67,7 +68,12 @@ pub fn run() {
             _ => {}
         })
         .menu(workspace::menu)
-        .on_menu_event(|app, event| workspace::on_menu_event(app, event.id().as_ref()))
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            // Of the item in the menu bar while the screen is recorded.
+            "screen_stop" => screen::screen_stop(app.clone()),
+            "screen_discard" => screen::discard(app),
+            id => workspace::on_menu_event(app, id),
+        })
         .setup(|app| {
             preview::setup(app.handle())?;
             speech::setup(app.handle())?;
@@ -79,6 +85,7 @@ pub fn run() {
             windows::setup(app.handle())?;
             app.manage(follow::Following::default());
             app.manage(voice::Voice::default());
+            app.manage(screen::Recorder::default());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -131,6 +138,10 @@ pub fn run() {
             voice::voice_close,
             voice::voice_start,
             voice::voice_stop,
+            screen::screen_recordable,
+            screen::screen_record,
+            screen::screen_cancel,
+            screen::screen_stop,
             workspace::project_undo,
             workspace::project_redo,
             workspace::project_export,
@@ -180,6 +191,7 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
+                screen::quitting(app);
                 if let Some(agents) = app.try_state::<agents::Agents>() {
                     agents::stop(&agents);
                 }

@@ -75,6 +75,11 @@ export const useFolded = () => usePref("montague.inspector.folded", names, Strin
 /// and whether the timeline is silent meanwhile.
 export const useVoiceInput = () => usePref("montague.voice.input", (raw) => raw || null, (id) => id ?? "");
 export const useVoiceMute = () => usePref("montague.voice.mute", onOff(true), showOnOff);
+/// What is recorded with the screen: the microphone, and what the computer
+/// plays; and whether Montague hides meanwhile.
+export const useScreenVoice = () => usePref("montague.screen.voice", onOff(true), showOnOff);
+export const useScreenSound = () => usePref("montague.screen.sound", onOff(false), showOnOff);
+export const useScreenHide = () => usePref("montague.screen.hide", onOff(true), showOnOff);
 /// Which panel is beside the preview.
 export type Side = "inspector" | "agent";
 const side = (raw: string | null): Side => (raw === "agent" ? "agent" : "inspector");

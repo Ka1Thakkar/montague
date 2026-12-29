@@ -26,9 +26,13 @@ const LEVELS_EVERY: Duration = Duration::from_millis(33);
 /// microphone on it, and is left out.
 const UNUSED: f64 = 0.01;
 
-/// Sound being recorded, kept as it comes until it is finished.
+/// The size of the header of a [`Take`]'s file before it is finished.
+const HEADER: usize = 44;
+
+/// Sound being recorded, kept as it comes until it is finished. That file is
+/// a WAV file too, one that doesn't say how long it is, so what a crash
+/// leaves can be opened.
 pub struct Take {
-    dir: PathBuf,
     raw: PathBuf,
     out: BufWriter<File>,
     rate: u32,
@@ -43,9 +47,28 @@ impl Take {
     pub fn start(dir: &Path, rate: u32, channels: u16) -> io::Result<Take> {
         fs::create_dir_all(dir)?;
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let raw = dir.join(format!(".recording-{}-{nanos:x}.part", std::process::id()));
-        let out = BufWriter::new(OpenOptions::new().write(true).create_new(true).open(&raw)?);
-        Ok(Take { dir: dir.into(), raw, out, rate, power: vec![0.0; usize::from(channels).max(1)], frames: 0 })
+        Self::start_as(dir.join(format!(".recording-{}-{nanos:x}.part", std::process::id())), rate, channels)
+    }
+
+    /// Starts one that is kept at `raw` until it is finished.
+    pub fn start_as(raw: PathBuf, rate: u32, channels: u16) -> io::Result<Take> {
+        let mut out = BufWriter::new(OpenOptions::new().write(true).create_new(true).open(&raw)?);
+        let channels = channels.max(1);
+        out.write_all(b"RIFF\xff\xff\xff\xffWAVEfmt ")?;
+        out.write_all(&16u32.to_le_bytes())?;
+        out.write_all(&3u16.to_le_bytes())?; // Floating point
+        out.write_all(&channels.to_le_bytes())?;
+        out.write_all(&rate.to_le_bytes())?;
+        out.write_all(&(rate * u32::from(channels) * 4).to_le_bytes())?;
+        out.write_all(&(channels * 4).to_le_bytes())?;
+        out.write_all(&32u16.to_le_bytes())?;
+        out.write_all(b"data\xff\xff\xff\xff")?;
+        Ok(Take { raw, out, rate, power: vec![0.0; usize::from(channels)], frames: 0 })
+    }
+
+    /// Has what there is so far on the disk, should Montague go down.
+    pub fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
     }
 
     pub fn write(&mut self, samples: &[f32]) -> io::Result<()> {
@@ -62,14 +85,27 @@ impl Take {
     /// Writes it as "Voice-over 1.wav", or the first number not taken: mono,
     /// from the channels that have a voice on them. `None`, and no file, when
     /// there was only silence.
-    pub fn finish(mut self) -> io::Result<Option<PathBuf>> {
+    pub fn finish(self) -> io::Result<Option<PathBuf>> {
+        let mut n = 1;
+        loop {
+            let path = self.raw.with_file_name(format!("Voice-over {n}.wav"));
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
+                opened => return self.finish_as(path, opened?),
+            }
+        }
+    }
+
+    /// Writes it to `file`, which is at `path` and is taken away again when
+    /// there was only silence.
+    pub fn finish_as(mut self, path: PathBuf, file: File) -> io::Result<Option<PathBuf>> {
         self.out.flush()?;
         let loudest = self.power.iter().copied().fold(0.0, f64::max);
         if loudest <= 0.0 {
+            fs::remove_file(&path)?;
             return Ok(None);
         }
         let used: Vec<usize> = (0..self.power.len()).filter(|&c| self.power[c] >= loudest * UNUSED).collect();
-        let (path, file) = self.new_file()?;
         let written = self.mix(file, &used);
         if written.is_err() {
             let _ = fs::remove_file(&path);
@@ -77,20 +113,10 @@ impl Take {
         written.map(|()| Some(path))
     }
 
-    fn new_file(&self) -> io::Result<(PathBuf, File)> {
-        let mut n = 1;
-        loop {
-            let path = self.dir.join(format!("Voice-over {n}.wav"));
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
-                opened => return opened.map(|file| (path, file)),
-            }
-        }
-    }
-
     /// The average of the `used` channels, as a 24-bit WAV file.
     fn mix(&self, file: File, used: &[usize]) -> io::Result<()> {
         let mut raw = BufReader::new(File::open(&self.raw)?);
+        raw.read_exact(&mut [0; HEADER])?;
         let mut out = BufWriter::new(file);
         let bytes = u32::try_from(self.frames * 3).ok().filter(|b| *b < u32::MAX - 64).ok_or_else(|| io::Error::other("the recording is too long"))?;
         // Chunks have an even length.
@@ -148,6 +174,98 @@ enum Msg {
     /// its first sample was spoken. Without `true` nothing is kept.
     Finish(bool, Sender<Result<Option<(PathBuf, Instant)>, String>>),
     Close,
+    /// The recording it goes with starts then.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Zero(Instant),
+}
+
+/// A microphone recorded along with the screen, on a thread of its own.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) struct Beside {
+    to: Sender<Msg>,
+    heard: std::thread::JoinHandle<(Option<Take>, Option<String>)>,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl Beside {
+    /// Opens microphone `input`, or the system's own, for a recording kept at
+    /// `raw` until it is finished.
+    pub(crate) fn open(input: Option<String>, raw: PathBuf) -> Result<Beside, String> {
+        let (to, rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let sound = to.clone();
+        let heard = std::thread::Builder::new()
+            .name("montague-voice".into())
+            .spawn(move || {
+                let opened = start(input.as_deref(), sound).and_then(|(stream, rate, channels)| {
+                    let take = Take::start_as(raw, rate, channels).map_err(|e| format!("the voice couldn't be written: {e}"))?;
+                    Ok((stream, take, rate, usize::from(channels).max(1)))
+                });
+                let (stream, take, rate, channels) = match opened {
+                    Ok(o) => o,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return (None, None);
+                    }
+                };
+                let _ = ready_tx.send(Ok(()));
+                let heard = beside(&rx, take, rate, channels);
+                drop(stream);
+                heard
+            })
+            .map_err(|e| e.to_string())?;
+        ready_rx.recv().map_err(|_| "the microphone couldn't be opened".to_string())??;
+        Ok(Beside { to, heard })
+    }
+
+    /// The recording starts at `zero`; nothing before it is kept.
+    pub(crate) fn begin(&self, zero: Instant) {
+        let _ = self.to.send(Msg::Zero(zero));
+    }
+
+    /// Writes it to `path`. Also what went wrong with it, if anything did;
+    /// there is no file when nothing was heard.
+    pub(crate) fn finish(self, path: PathBuf) -> (Option<PathBuf>, Option<String>) {
+        let _ = self.to.send(Msg::Close);
+        let (take, trouble) = self.heard.join().unwrap_or((None, Some("the voice was lost".into())));
+        let Some(take) = take else { return (None, trouble) };
+        let written = OpenOptions::new().write(true).create_new(true).open(&path).and_then(|file| take.finish_as(path, file));
+        match written {
+            Ok(Some(path)) => (Some(path), trouble),
+            Ok(None) => (None, Some(trouble.unwrap_or_else(|| SILENT.into()))),
+            Err(e) => (None, Some(format!("the voice couldn't be written: {e}"))),
+        }
+    }
+}
+
+/// Writes what is heard to `take` until the microphone is closed.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn beside(rx: &Receiver<Msg>, mut take: Take, rate: u32, channels: usize) -> (Option<Take>, Option<String>) {
+    let mut placed = crate::screen::movie::Placed::new(rate);
+    let (mut zero, mut trouble) = (None, None);
+    let mut flushed = Instant::now();
+    for msg in rx {
+        match msg {
+            Msg::Zero(at) => zero = Some(at),
+            Msg::Sound(at, samples) => {
+                let Some(zero) = zero.filter(|_| trouble.is_none()) else { continue };
+                let into = if at >= zero { (at - zero).as_secs_f64() } else { -(zero - at).as_secs_f64() };
+                let (silence, skip) = placed.put((into * f64::from(rate)).round() as i64, samples.len() / channels);
+                let mut written = take.write(&vec![0.0; silence * channels]).and_then(|()| take.write(&samples[skip * channels..]));
+                if flushed.elapsed() > Duration::from_secs(1) {
+                    flushed = Instant::now();
+                    written = written.and_then(|()| take.flush());
+                }
+                if let Err(e) = written {
+                    trouble = Some(format!("the voice stops part way, as it couldn't be written: {e}"));
+                }
+            }
+            Msg::Lost(why) => trouble = Some(format!("the voice stops part way: {why}")),
+            Msg::Close => break,
+            Msg::Start(..) | Msg::Finish(..) => {}
+        }
+    }
+    (Some(take), trouble)
 }
 
 /// The open microphone, if any.
@@ -438,6 +556,7 @@ fn hear(app: &AppHandle, rx: &Receiver<Msg>, rate: u32, channels: u16) {
                 let _ = reply.send(finished);
             }
             Ok(Msg::Close) | Err(RecvTimeoutError::Disconnected) => return,
+            Ok(Msg::Zero(_)) => {}
             Err(RecvTimeoutError::Timeout) => {}
         }
         if told.elapsed() >= LEVELS_EVERY {

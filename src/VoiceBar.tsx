@@ -21,19 +21,21 @@ export const VOICE = "voice://record";
 export type Voicing = { from: number; count: number; mute: boolean; window: string };
 export const useVoicing = () => useShared<Voicing | null>("voice.recording", null);
 
-type Input = { id: string; name: string; default: boolean };
+export type Input = { id: string; name: string; default: boolean };
 type Take = { clip: number; at: number };
 
 const COUNT = 3;
 /// The bottom of the level's scale, dB below full scale.
 const FLOOR = -60;
+/// How far along the scale a peak is, 0 to 1.
+export const levelOf = (peak: number) => 1 - (peak > 0 ? Math.max(FLOOR, 20 * Math.log10(peak)) : FLOOR) / FLOOR;
 /// Not a sound for this long, ms: it isn't a quiet room, it isn't on.
 const DEAD = 2500;
 
 // Opening and closing the microphone, one after the other in the order they
 // were asked for, so it's never left open.
 let turn: Promise<unknown> = Promise.resolve();
-const inTurn = (ask: () => Promise<unknown>) => (turn = turn.then(ask, ask));
+export const inTurn = (ask: () => Promise<unknown>) => (turn = turn.then(ask, ask));
 
 export function VoiceBar({
   fps,
@@ -204,8 +206,7 @@ export function VoiceBar({
         if (peak > 0) sound = now;
         setDead(now - sound > DEAD);
         if (!level.current) return;
-        const db = peak > 0 ? Math.max(FLOOR, 20 * Math.log10(peak)) : FLOOR;
-        level.current.style.transform = `scaleX(${1 - db / FLOOR})`;
+        level.current.style.transform = `scaleX(${levelOf(peak)})`;
         level.current.classList.toggle("loud", peak >= 0.99);
       }),
       listen<string>("voice://lost", ({ payload }) => {

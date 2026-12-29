@@ -4339,6 +4339,39 @@ button.voice-record.on:not(.ghost) {
   pointer-events: none;
 }
 
+.screen-voice {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  align-items: center;
+  margin: 4px 0 8px 21px;
+}
+
+.dialog .warn {
+  margin: 8px 0 0;
+  color: var(--warn);
+}
+
+.screen-voice .warn {
+  flex-basis: 100%;
+  margin: 0;
+}
+
+.screen-on {
+  display: grid;
+  place-items: center;
+  min-height: 90px;
+}
+
+.screen-on .voice-time {
+  font-size: 22px;
+}
+
+.screen-count {
+  font-size: 56px;
+  animation: voice-count 0.7s ease-out;
+}
+
 @keyframes voice-on {
   to {
     opacity: 0.35;

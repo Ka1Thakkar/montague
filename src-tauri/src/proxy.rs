@@ -324,6 +324,11 @@ impl Proxies {
         if out.exists() {
             return Ok(Some(out));
         }
+        // Recordings of the screen are made to be decoded as they are, and
+        // small writing on them has to be readable (see screen/movie.rs).
+        if crate::screen::pointer::beside(original).exists() {
+            return Ok(None);
+        }
         let probe = decode::probe(original).map_err(|e| e.to_string())?;
         if !probe.has_video || probe.height <= PROXY_HEIGHT {
             return Ok(None);

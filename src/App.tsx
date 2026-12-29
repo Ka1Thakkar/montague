@@ -42,6 +42,7 @@ import { refreshPictures, retryMedia } from "./clipMedia";
 import { ExportDialog } from "./ExportDialog";
 import { EXPORT_FORMATS, type ExportOptions } from "./exports";
 import { ProjectSettings } from "./ProjectSettings";
+import { RecordScreen } from "./RecordScreen";
 import { MediaBin } from "./MediaBin";
 import { Subtitles } from "./Subtitles";
 import { Inspector, type ClipEdge } from "./Inspector";
@@ -87,7 +88,7 @@ const TIMELINE_ACTIONS = new Set(["import_on_top", "add_title", "voice_over", "m
 const NOT_ON_THUMBNAILS = ["voice_over", "make_subtitles", "split", "detach_sound", "freeze", "keyframe", "next_keyframe", "previous_keyframe", "nudge_left", "nudge_right", "slip_left", "slip_right", "add_marker", "next_marker", "previous_marker", "mark_in", "mark_out", "clear_marks", "go_in", "go_out", "toggle_loop", "add_video_track", "add_audio_track", "play", "project_settings"];
 
 /// Menu actions that open something over the main window's page.
-const DIALOG_ACTIONS = new Set(["export", "project_settings", "settings"]);
+const DIALOG_ACTIONS = new Set(["export", "project_settings", "settings", "record_screen"]);
 
 const DOCKS_KEY = "montague.docks";
 /// Whether the agent panel is open, for each page.
@@ -200,7 +201,11 @@ function App({ panel }: { panel?: Panel }) {
   /// The open Settings section, or null when Settings is closed.
   const [settings, setSettings] = useState<Section | null>(null);
   /// A dialog over the page.
-  const [dialog, setDialog] = useState<"export" | "project" | "palette" | null>(null);
+  const [dialog, setDialog] = useState<"export" | "project" | "palette" | "record" | null>(null);
+  /// Whether the screen can be recorded here, and is being.
+  const [recordable, setRecordable] = useState(false);
+  const screening = useRef(false);
+  useEffect(() => void invoke<boolean>("screen_recordable").then(setRecordable, () => {}), []);
   /// The voice-over bar is open, and what is being recorded.
   const [voiceShown, setVoiceShown] = useShared("voice.shown", false);
   const [voicing, setVoicing] = useVoicing();
@@ -1112,6 +1117,12 @@ function App({ panel }: { panel?: Panel }) {
     setNaming(added.id);
   }, [snapshot]);
 
+  const recordScreen = () => {
+    if (!recordable) return;
+    // One microphone at a time.
+    setVoiceShown(false);
+    setDialog("record");
+  };
   // Handlers read the latest state through a ref, so listeners are attached
   // once instead of on every position update.
   const actions: Record<string, () => unknown> = {
@@ -1131,6 +1142,7 @@ function App({ panel }: { panel?: Panel }) {
     // These show over the main window's page.
     export: () => onThumbnail(latest.current.snapshot?.project) ? exportThumbnail() : latest.current.hasClips && latest.current.exporting === null && setDialog("export"),
     project_settings: () => setDialog("project"),
+    record_screen: recordScreen,
     undo,
     redo,
     split,
@@ -1293,7 +1305,7 @@ function App({ panel }: { panel?: Panel }) {
         setError(e.payload);
       }),
       getCurrentWindow().onCloseRequested(async (e) => {
-        if (latest.current.voicing) {
+        if (latest.current.voicing || screening.current) {
           e.preventDefault();
           setError("Stop recording before closing Montague.");
           return;
@@ -1551,7 +1563,7 @@ function App({ panel }: { panel?: Panel }) {
     if (!project) return [];
     const theme = loadTheme();
     const timeline = !writing;
-    const usable: Record<string, boolean> = { select_all: timeline, undo: !!snapshot?.undo, redo: !!snapshot?.redo, export: hasClips && exporting === null, play: playable, split: hasClips, freeze: hasClips, make_subtitles: hasClips, delete: selection.size > 0, ripple_delete: selection.size > 0, nudge_left: selection.size > 0, nudge_right: selection.size > 0, slip_left: selection.size > 0, slip_right: selection.size > 0, add_marker: hasClips, next_marker: !!project.markers.length, previous_marker: !!project.markers.length, copy: timeline && selection.size > 0, cut: timeline && selection.size > 0, duplicate: selection.size > 0, paste: timeline && clipboard !== null, paste_insert: clipboard !== null, detach_sound: selectedVideoWithSound, delete_short: on !== null, make_short: marked, find_shorts: sayable, suggest_thumbnails: sayable, new_thumbnail: !proposedShown, ...(still && Object.fromEntries([...NOT_ON_THUMBNAILS, "ripple_delete", "paste_insert"].map((id) => [id, false]))) };
+    const usable: Record<string, boolean> = { select_all: timeline, undo: !!snapshot?.undo, redo: !!snapshot?.redo, export: hasClips && exporting === null, play: playable, record_screen: recordable, split: hasClips, freeze: hasClips, make_subtitles: hasClips, delete: selection.size > 0, ripple_delete: selection.size > 0, nudge_left: selection.size > 0, nudge_right: selection.size > 0, slip_left: selection.size > 0, slip_right: selection.size > 0, add_marker: hasClips, next_marker: !!project.markers.length, previous_marker: !!project.markers.length, copy: timeline && selection.size > 0, cut: timeline && selection.size > 0, duplicate: selection.size > 0, paste: timeline && clipboard !== null, paste_insert: clipboard !== null, detach_sound: selectedVideoWithSound, delete_short: on !== null, make_short: marked, find_shorts: sayable, suggest_thumbnails: sayable, new_thumbnail: !proposedShown, ...(still && Object.fromEntries([...NOT_ON_THUMBNAILS, "ripple_delete", "paste_insert"].map((id) => [id, false]))) };
     const act = (id: string) => () => {
       if (!main && DIALOG_ACTIONS.has(id)) return inMain(id);
       if (page === "script" && TIMELINE_ACTIONS.has(id)) setPage("edit");
@@ -1648,6 +1660,7 @@ function App({ panel }: { panel?: Panel }) {
                 onTransition={(kind, where) => (where === "every" ? transitionEverywhere(kind) : transitionAtPlayhead(kind))}
                 everyCut={selection.size ? "Add it wherever a selected clip follows right on from another" : "Add it wherever a clip on the main track follows right on from another"}
                 onImport={importUnplaced}
+                onRecord={recordable ? recordScreen : undefined}
                 onEdit={edit}
                 onPlace={placeMedia}
                 onRelink={relink}
@@ -2073,6 +2086,7 @@ function App({ panel }: { panel?: Panel }) {
                       <button className="primary" onClick={importMedia} title="Import media (⌘I)">
                         Import media
                       </button>
+                      {recordable && !still && <button onClick={recordScreen}>Record the screen</button>}
                     {!still && <p className="hint">
                       <kbd>Space</kbd> play · <kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd> shuttle · <kbd>S</kbd> split ·{" "}
                       <kbd>⌫</kbd> delete · <kbd>I</kbd> <kbd>O</kbd> mark · <kbd>⌘L</kbd> loop
@@ -2196,6 +2210,7 @@ function App({ panel }: { panel?: Panel }) {
 
       {ghost}
       {palette}
+      {dialog === "record" && <RecordScreen onBusy={(busy) => (screening.current = busy)} onClose={() => setDialog(null)} onError={fail} />}
       {dialog === "project" && project && <ProjectSettings project={project} onEdit={setFormat} onClose={() => setDialog(null)} />}
       {dialog === "export" && project && (
         <ExportDialog timeline={project.shorts.length ? (on === null ? "the full video" : `the short “${timelines(project).find((t) => t.open)?.name}”`) : undefined} settings={project.settings} fps={fps} duration={duration} marks={marks} subtitles={subtitled(project)} shorts={timelines(project).filter((t) => t.id !== null && !t.thumbnail && projectDuration(t) > 0).map((t) => ({ settings: t.settings, subtitles: subtitled(t) }))} onExport={exportVideo} onClose={() => setDialog(null)} />
