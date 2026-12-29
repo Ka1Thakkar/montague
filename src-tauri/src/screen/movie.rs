@@ -128,11 +128,13 @@ impl Movie {
         let sound = if sound { Some(Sound::start(&mut file, global_header)?) } else { None };
         let mut settings = Dictionary::new();
         // Pieces of a second, on the disk as soon as they are made, and since
-        // FFmpeg 7.1, an ordinary file at the end. The header waits for the
-        // first of them, so it can say how much of the sound is run-up.
+        // FFmpeg 8.1, an ordinary file at the end. (Before that, what comes
+        // out can't be read when the header waits, so it stays in pieces.)
+        // The header waits for the first of them, so it can say how much of
+        // the sound is run-up.
         settings.set("frag_duration", "1000000");
         settings.set("flush_packets", "1");
-        let whole = ffmpeg::format::version() >= (61 << 16 | 7 << 8);
+        let whole = ffmpeg::format::version() >= (62 << 16 | 12 << 8);
         settings.set("movflags", if whole { "+hybrid_fragmented+delay_moov" } else { "+delay_moov+default_base_moof" });
         file.write_header_with(settings)?;
         Ok(Movie { file, picture, stream, shown: None, written: 0, sound, packet: Packet::empty() })
