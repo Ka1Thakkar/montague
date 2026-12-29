@@ -39,7 +39,7 @@ mod elsewhere {
     const ONLY_ON_A_MAC: &str = "recording the screen only works on a Mac so far";
 
     #[derive(Default)]
-    pub struct Recorder;
+    pub struct Recorder {}
 
     #[tauri::command]
     pub fn screen_recordable() -> bool {
