@@ -27,6 +27,7 @@ use super::look::CardLookChange;
 use super::scene::{Scene, SceneChange};
 use super::time::{Rate, Time};
 use super::title::{Color, Title, TitleChange, TitleStyle};
+use super::cursor::CursorChange;
 use super::zoom::{self, Ground, Mount, MountChange, Zoom};
 use super::transition::{Direction, Transition, TransitionKind};
 
@@ -177,6 +178,9 @@ pub enum Edit {
     /// Replaces all the zooms of clips. None stays over another: one starts
     /// where the one before it ends.
     SetZooms { clips: Vec<ClipId>, zooms: Vec<Zoom> },
+    /// How the pointer is drawn over recordings. What is left out stays as
+    /// it is.
+    SetCursor { clips: Vec<ClipId>, change: CursorChange },
     /// Sets the pictures of clips on a background, or with `on` false, takes
     /// them off it. What is left out stays as it is.
     Mount {
@@ -1137,7 +1141,7 @@ impl Session {
     pub fn edit(&mut self, edit: &Edit) -> Result<(), SessionError> {
         let (label, ops) = edit_ops(&self.project, edit)?;
         match edit {
-            Edit::SetTitle { .. } | Edit::SetCard { .. } | Edit::SetLook { .. } | Edit::SetScene { .. } | Edit::Mount { .. } | Edit::SetZooms { .. } if ops.is_empty() => Ok(()),
+            Edit::SetTitle { .. } | Edit::SetCard { .. } | Edit::SetLook { .. } | Edit::SetScene { .. } | Edit::Mount { .. } | Edit::SetZooms { .. } | Edit::SetCursor { .. } if ops.is_empty() => Ok(()),
             Edit::SetTitle { clips, change } => self.type_into(Typed::Titles(clips.clone(), (**change).clone()), label, ops),
             Edit::SetCard { clips, change } => self.type_into(Typed::Cards(clips.clone(), change.clone()), label, ops),
             Edit::Mount { clips, on: true, change } if *change != MountChange::default() => self.type_into(Typed::Mount(clips.clone(), *change), label, ops),
@@ -1377,6 +1381,7 @@ pub(super) fn edit_ops(project: &Project, edit: &Edit) -> Result<(&'static str, 
         Edit::Grade { clips, change, reset, at } => ("Change Colour", grade(project, clips, change, *reset, *at)?),
         Edit::CutOut { clips, on, outline, color } => (if *on { "Cut Out" } else { "Undo Cut-out" }, cut_out(project, clips, *on, *outline, *color)?),
         Edit::SetZooms { clips, zooms } => ("Zoom", set_zooms(project, clips, zooms)?),
+        Edit::SetCursor { clips, change } => ("Cursor", set_cursor(project, clips, change)?),
         Edit::Mount { clips, on, change } => (if *on { "Background" } else { "Remove Background" }, mount(project, clips, *on, change)?),
         Edit::InFront { clip } => ("Put in Front", thumbnail::in_front(project, *clip)?),
         Edit::Key { clips, props, at, on } => key(project, clips, props, *at, *on)?,
@@ -1675,6 +1680,15 @@ fn set_zooms(project: &Project, clips: &[ClipId], zooms: &[Zoom]) -> Result<Vec<
     Ok(changed.map(|(track, c)| Op::SetClip { track, clip: Clip { zooms: zooms.clone(), ..c.clone() } }).collect())
 }
 
+fn set_cursor(project: &Project, clips: &[ClipId], change: &CursorChange) -> Result<Vec<Op>, SessionError> {
+    let new: Vec<_> = mountable(project, clips)?.into_iter().map(|(track, c)| (track, c, change.of(c.cursor))).collect();
+    if new.iter().any(|(.., cursor)| !cursor.is_finite()) {
+        return Err(SessionError::Nothing("changes to the cursor must be numbers"));
+    }
+    let changed = new.into_iter().map(|(track, c, cursor)| (track, c, cursor.clamped())).filter(|(_, c, cursor)| c.cursor != *cursor);
+    Ok(changed.map(|(track, c, cursor)| Op::SetClip { track, clip: Clip { cursor, ..c.clone() } }).collect())
+}
+
 fn mount(project: &Project, clips: &[ClipId], on: bool, change: &MountChange) -> Result<Vec<Op>, SessionError> {
     if let Some(Ground::Picture { media }) = change.ground
         && !project.media.get(&media).ok_or(EditError::UnknownMedia(media))?.still
@@ -1825,6 +1839,7 @@ fn overlay(project: &Project, media: MediaId, at: f64, from: Option<f64>, length
         cut_out: None,
         zooms: Vec::new(),
         mount: None,
+        cursor: Default::default(),
         title: None,
         card: None,
         scene: None,
@@ -1978,6 +1993,7 @@ fn drawn_clip(project: &Project, at: f64, length: Option<f64>) -> Result<Clip, S
         cut_out: None,
         zooms: Vec::new(),
         mount: None,
+        cursor: Default::default(),
         title: None,
         card: None,
         scene: None,
@@ -2320,6 +2336,7 @@ fn set_subtitles(project: &Project, add: &[NewLine], remove: &[ClipId], ends: &[
             cut_out: None,
             zooms: Vec::new(),
             mount: None,
+            cursor: Default::default(),
             title: Some(Title { text: line.text.clone(), ..look.title.clone() }.clamped()),
             card: None,
             scene: None,

@@ -55,7 +55,7 @@ strip = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"
-objc2-app-kit = { version = "0.3.2", features = ["NSView", "NSResponder", "NSWindow"] }
+objc2-app-kit = { version = "0.3.2", features = ["NSCursor", "NSImage", "NSView", "NSResponder", "NSWindow"] }
 objc2-foundation = { version = "0.3.2", features = ["NSArray", "NSData", "NSDictionary", "NSError", "NSGeometry", "NSIndexSet", "NSProcessInfo", "NSString", "NSValue"] }
 objc2-vision = { version = "0.3.2", default-features = false, features = ["std", "VNRequest", "VNRequestHandler", "VNObservation", "VNDetectFaceRectanglesRequest", "VNFaceObservationAccepting", "VNGenerateForegroundInstanceMaskRequest", "VNGeneratePersonSegmentationRequest", "VNStatefulRequest", "VNTypes", "objc2-core-foundation", "objc2-core-video"] }
 # The masks it gives. Already in the build, by way of Tauri.

@@ -47,7 +47,7 @@ import { MediaBin } from "./MediaBin";
 import { Subtitles } from "./Subtitles";
 import { Inspector, type ClipEdge } from "./Inspector";
 import { shapeOf, sizeIn, useOwnBox, usePlacing } from "./placement";
-import { pickedZoom, setZooms, spaced, useClicks, withNew, zoomable, zoomedAt, zoomsOf, type PickedZoom } from "./zooms";
+import { pickedZoom, setZooms, spaced, useRecordings, withNew, zoomable, zoomedAt, zoomsOf, type PickedZoom } from "./zooms";
 import { ScriptPage, type ScriptPlace } from "./ScriptPage";
 import { editorUndo, flushScript } from "./ScriptEditor";
 import { Icon } from "./Icon";
@@ -1129,8 +1129,9 @@ function App({ panel }: { panel?: Panel }) {
     setNaming(added.id);
   }, [snapshot]);
 
-  /// Where the recordings on the timeline are clicked.
-  const clicks = useClicks(project);
+  /// Where the recordings on the timeline are clicked, and those the pointer
+  /// is drawn over.
+  const { clicks, pointed } = useRecordings(project);
   const recordScreen = () => {
     if (!recordable) return;
     // One microphone at a time.
@@ -1548,7 +1549,7 @@ function App({ panel }: { panel?: Panel }) {
       (project?.tracks ?? []).flatMap((t) => (t.kind !== "video" || t.locked ? [] : t.clips.filter((c) => selection.has(c.id)))),
     [project, selection],
   );
-  const { tried, attempt, place, attemptGrade, grade, attemptZooms, attemptMount, finish } = usePlacing(project, fail);
+  const { tried, attempt, place, attemptGrade, grade, attemptZooms, attemptMount, attemptCursor, finish } = usePlacing(project, fail);
   /// The transition last pressed, for the inspector to bring into view.
   const [asked, setAsked] = useShared<{ clip: number; edge: ClipEdge } | null>("transition", null);
   const showTransition = useCallback((clip: number, at: ClipEdge) => {
@@ -1761,8 +1762,10 @@ function App({ panel }: { panel?: Panel }) {
               onGrade={grade}
               onTryZooms={attemptZooms}
               onTryMount={attemptMount}
+              onTryCursor={attemptCursor}
               onTried={(edit) => void (showCurrent() || finish(edit))}
               clicks={clicks}
+              pointed={pointed}
               zoom={zoom}
               onZoom={pickZoom}
               onClicks={zoomClicks}

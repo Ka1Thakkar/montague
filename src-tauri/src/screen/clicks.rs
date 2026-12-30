@@ -103,13 +103,23 @@ pub struct Click {
     y: f64,
 }
 
+/// What is known of a recording's pointer, for the UI.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Pointed {
+    clicks: Vec<Click>,
+    /// The pointer isn't in its picture, so it is drawn.
+    drawn: bool,
+}
+
 /// The clicks in the recording `media`; `None` for a file that isn't one, or
 /// whose pointer file is gone.
 #[tauri::command]
-pub async fn screen_clicks(workspace: State<'_, Workspace>, media: MediaId) -> Result<Option<Vec<Click>>, String> {
-    let path = workspace.lock().session.project().media.get(&media).map(|m| pointer::beside(&m.path));
-    let moments = path.and_then(|p| pointer::read(&p).ok());
-    Ok(moments.map(|m| m.iter().filter(|m| m.click.is_some()).map(|m| Click { t: m.t, x: m.x, y: m.y }).collect()))
+pub async fn screen_clicks(workspace: State<'_, Workspace>, media: MediaId) -> Result<Option<Pointed>, String> {
+    let path = workspace.lock().session.project().media.get(&media).map(|m| m.path.clone());
+    let Some(path) = path else { return Ok(None) };
+    let Ok(moments) = pointer::read(&pointer::beside(&path)) else { return Ok(None) };
+    let clicks = moments.iter().filter(|m| m.click.is_some()).map(|m| Click { t: m.t, x: m.x, y: m.y }).collect();
+    Ok(Some(Pointed { clicks, drawn: pointer::left_out(&path) }))
 }
 
 /// The edits that have those of `clips` that are recordings zoom in on what
@@ -154,8 +164,8 @@ mod tests {
     fn clicks(at: &[(f64, f64, f64)]) -> Vec<Moment> {
         let mut out = Vec::new();
         for &(t, x, y) in at {
-            out.push(Moment { t: t - 0.1, x, y, click: None });
-            out.push(Moment { t, x, y, click: Some(Button::Left) });
+            out.push(Moment { t: t - 0.1, x, y, ..Moment::default() });
+            out.push(Moment { t, x, y, click: Some(Button::Left), shape: None });
         }
         out
     }

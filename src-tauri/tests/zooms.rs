@@ -57,12 +57,12 @@ fn recording(dir: &Path) -> PathBuf {
     }
     movie.picture(0.0, f).unwrap();
     movie.finish(10.0).unwrap();
-    let mut log = Log::start(&pointer::beside(&path), SIZE.0, SIZE.1).unwrap();
-    log.at(0.0, (0.2, 0.7), &[]).unwrap();
-    log.at(3.0, SPOT, &[]).unwrap();
-    log.at(4.0, SPOT, &[Button::Left]).unwrap();
-    log.at(5.0, SPOT, &[Button::Left]).unwrap();
-    log.at(8.0, (0.2, 0.7), &[]).unwrap();
+    let mut log = Log::start(&pointer::beside(&path), SIZE.0, SIZE.1, None).unwrap();
+    log.at(0.0, (0.2, 0.7), &[], None).unwrap();
+    log.at(3.0, SPOT, &[], None).unwrap();
+    log.at(4.0, SPOT, &[Button::Left], None).unwrap();
+    log.at(5.0, SPOT, &[Button::Left], None).unwrap();
+    log.at(8.0, (0.2, 0.7), &[], None).unwrap();
     log.flush().unwrap();
     path
 }
@@ -248,7 +248,7 @@ fn it_follows_the_pointer_where_that_is_known() {
 
 #[test]
 fn a_trail_is_smooth_and_goes_where_the_pointer_does() {
-    let at = |t: f64, x: f64| Moment { t, x, y: 0.5, click: None };
+    let at = |t: f64, x: f64| Moment { t, x, y: 0.5, click: None, shape: None };
     let trail = Trail::of(&[at(0.0, 0.2), at(5.0, 0.8), at(10.0, 1.7)]);
     near(trail.at(0.0).unwrap().0, 0.2, 1e-9, "at first");
     near(trail.at(5.0).unwrap().0, 0.5, 0.02, "half way as it jumps");

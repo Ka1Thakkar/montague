@@ -4,6 +4,8 @@
 //!
 //! Places are parts of the picture, from 0 to 1 across and down it, so they
 //! hold at any size. They are outside that when the pointer was.
+//!
+//! The picture itself is without the pointer, which is drawn from this.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
@@ -30,7 +32,25 @@ pub enum Button {
     Right,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+/// What the pointer looks like.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Shape {
+    /// Also for one of an app's own.
+    #[default]
+    Arrow,
+    Text,
+    Hand,
+    Grab,
+    Cross,
+    /// For making something wider, and taller.
+    Across,
+    Down,
+    /// As while typing.
+    Hidden,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Moment {
     /// Seconds into the recording.
     pub t: f64,
@@ -39,6 +59,9 @@ pub struct Moment {
     /// What was pressed then, if this isn't only a move.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub click: Option<Button>,
+    /// What it looks like from then on, if that changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<Shape>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -46,6 +69,10 @@ struct Head {
     version: u32,
     width: u32,
     height: u32,
+    /// How large a point of the screen is, as a part of the picture's height,
+    /// where the picture is without the pointer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    point: Option<f64>,
 }
 
 /// Where what is recorded is on the screen, in points: `x`, `y`, width and
@@ -71,27 +98,33 @@ impl Area {
 pub struct Log {
     out: BufWriter<File>,
     last: Option<(f64, f64)>,
+    shape: Shape,
 }
 
 impl Log {
-    /// Starts one at `path`, which mustn't exist, for pictures of this size.
-    pub fn start(path: &Path, width: u32, height: u32) -> io::Result<Log> {
+    /// Starts one at `path`, which mustn't exist, for pictures of this size
+    /// without the pointer, in which a point of the screen is `point` of the
+    /// height. With none, the pointer is in them.
+    pub fn start(path: &Path, width: u32, height: u32, point: Option<f64>) -> io::Result<Log> {
         let mut out = BufWriter::new(OpenOptions::new().write(true).create_new(true).open(path)?);
-        line(&mut out, &Head { version: VERSION, width, height })?;
+        line(&mut out, &Head { version: VERSION, width, height, point })?;
         out.flush()?;
-        Ok(Log { out, last: None })
+        Ok(Log { out, last: None, shape: Shape::default() })
     }
 
-    /// The pointer is here. Written if it has moved, or clicked.
-    pub fn at(&mut self, t: f64, (x, y): (f64, f64), clicks: &[Button]) -> io::Result<()> {
+    /// The pointer is here, and looks like this if that is known. Written if
+    /// it has moved, changed, or clicked.
+    pub fn at(&mut self, t: f64, (x, y): (f64, f64), clicks: &[Button], shape: Option<Shape>) -> io::Result<()> {
         let round = |v: f64| (v * 1e5).round() / 1e5;
         let (t, x, y) = ((t * 1e3).round() / 1e3, round(x), round(y));
-        if self.last != Some((x, y)) {
+        let shape = shape.filter(|s| *s != self.shape);
+        if self.last != Some((x, y)) || shape.is_some() {
             self.last = Some((x, y));
-            line(&mut self.out, &Moment { t, x, y, click: None })?;
+            self.shape = shape.unwrap_or(self.shape);
+            line(&mut self.out, &Moment { t, x, y, click: None, shape })?;
         }
         for &button in clicks {
-            line(&mut self.out, &Moment { t, x, y, click: Some(button) })?;
+            line(&mut self.out, &Moment { t, x, y, click: Some(button), shape: None })?;
         }
         Ok(())
     }
@@ -109,17 +142,31 @@ fn line(out: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
 /// All that is in the file at `path`, in order. A last line cut short by a
 /// crash is left out.
 pub fn read(path: &Path) -> io::Result<Vec<Moment>> {
+    Ok(read_all(path)?.1)
+}
+
+/// Whether the pointer was left out of `recording`, so it is to be drawn.
+pub fn left_out(recording: &Path) -> bool {
+    begin(&beside(recording)).is_ok_and(|(head, _)| head.point.is_some())
+}
+
+fn begin(path: &Path) -> io::Result<(Head, impl Iterator<Item = io::Result<String>>)> {
     let mut lines = BufReader::new(File::open(path)?).lines();
     let head: Option<Head> = lines.next().transpose()?.and_then(|l| serde_json::from_str(&l).ok());
-    if head.is_none_or(|h| h.version != VERSION) {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "not a pointer file this version can read"));
+    match head.filter(|h| h.version == VERSION) {
+        Some(head) => Ok((head, lines)),
+        None => Err(io::Error::new(io::ErrorKind::InvalidData, "not a pointer file this version can read")),
     }
+}
+
+fn read_all(path: &Path) -> io::Result<(Head, Vec<Moment>)> {
+    let (head, lines) = begin(path)?;
     let mut moments = Vec::new();
     for l in lines {
         let Ok(moment) = serde_json::from_str(&l?) else { break };
         moments.push(moment);
     }
-    Ok(moments)
+    Ok((head, moments))
 }
 
 /// Where a recording's pointer went, for moving a zoom along with it: with
@@ -158,6 +205,119 @@ impl Trail {
         let (i, part) = (at as usize, at.fract());
         let (a, b) = (self.0[i], self.0[(i + 1).min(last)]);
         Some((a.0 + (b.0 - a.0) * part, a.1 + (b.1 - a.1) * part))
+    }
+}
+
+/// Where the pointer is to be drawn over a recording that is without it.
+pub struct Track {
+    moments: Vec<Moment>,
+    /// As in the file's head.
+    pub point: f64,
+    /// Which of `moments` are clicks, and which change how it looks.
+    clicks: Vec<usize>,
+    shapes: Vec<usize>,
+}
+
+/// The pointer at one moment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Seen {
+    pub at: (f64, f64),
+    pub shape: Shape,
+    /// How long it has rested for, and is still to rest, seconds.
+    pub rested: f64,
+    pub rests: f64,
+}
+
+impl Track {
+    /// How far to either side of a moment smoothing looks, at the most,
+    /// seconds.
+    const REACH: f64 = 0.3;
+    /// Places looked at to either side.
+    const LOOKS: i32 = 16;
+    /// Moments further apart than this have a rest between them, seconds.
+    const APART: f64 = 0.05;
+
+    pub fn new(moments: Vec<Moment>, point: f64) -> Option<Track> {
+        if moments.is_empty() || !(point > 0.0 && point.is_finite()) {
+            return None;
+        }
+        let which = |of: &dyn Fn(&Moment) -> bool| (0..moments.len()).filter(|&i| of(&moments[i])).collect();
+        Some(Track { clicks: which(&|m| m.click.is_some()), shapes: which(&|m| m.shape.is_some()), moments, point })
+    }
+
+    /// The last of `moments` by second `t`.
+    fn by(&self, t: f64) -> usize {
+        self.moments.partition_point(|m| m.t <= t).saturating_sub(1)
+    }
+
+    /// Where it really was at second `t`.
+    pub fn really(&self, t: f64) -> (f64, f64) {
+        let i = self.by(t);
+        let m = self.moments[i];
+        match self.moments.get(i + 1) {
+            Some(n) if t > m.t && n.t - m.t <= Self::APART => {
+                let part = (t - m.t) / (n.t - m.t);
+                (m.x + (n.x - m.x) * part, m.y + (n.y - m.y) * part)
+            }
+            _ => (m.x, m.y),
+        }
+    }
+
+    /// Where to draw it at second `t`, `smooth` from 0 to 1; `None` where it
+    /// is out of the picture or hidden.
+    pub fn at(&self, t: f64, smooth: f64) -> Option<Seen> {
+        let real = self.really(t);
+        let shape = self.shapes[..self.shapes.partition_point(|&i| self.moments[i].t <= t)].last().and_then(|&i| self.moments[i].shape).unwrap_or_default();
+        let inside = |v: f64| (0.0..=1.0).contains(&v);
+        if !inside(real.0) || !inside(real.1) || shape == Shape::Hidden {
+            return None;
+        }
+        let i = self.by(t);
+        let (rested, rests) = (t - self.moments[i].t, self.moments.get(i + 1).map_or(f64::INFINITY, |n| n.t - t));
+        Some(Seen { at: self.smoothed(t, real, smooth * Self::REACH), shape, rested, rests })
+    }
+
+    fn smoothed(&self, t: f64, real: (f64, f64), reach: f64) -> (f64, f64) {
+        if reach < 1e-3 {
+            return real;
+        }
+        let (mut sum, mut all) = ((0.0, 0.0), 0.0);
+        for i in -Self::LOOKS..=Self::LOOKS {
+            let off = f64::from(i) / f64::from(Self::LOOKS + 1);
+            let weight = 1.0 - off.abs();
+            let at = self.really(t + off * reach);
+            sum = (sum.0 + at.0 * weight, sum.1 + at.1 * weight);
+            all += weight;
+        }
+        // The nearer to a click, the nearer to where it really was.
+        let next = self.clicks.partition_point(|&i| self.moments[i].t <= t);
+        let near = [next.checked_sub(1), Some(next)].into_iter().flatten().filter_map(|i| self.clicks.get(i)).map(|&i| (self.moments[i].t - t).abs()).fold(f64::INFINITY, f64::min);
+        let on = (1.0 - near / reach).clamp(0.0, 1.0);
+        let on = on * on * (3.0 - 2.0 * on);
+        let mix = |even: f64, real: f64| even / all + (real - even / all) * on;
+        (mix(sum.0, real.0), mix(sum.1, real.1))
+    }
+
+    /// The clicks in the `within` seconds up to `t`: how long ago each was,
+    /// and where.
+    pub fn clicked(&self, t: f64, within: f64) -> impl Iterator<Item = (f64, (f64, f64))> + '_ {
+        let to = self.clicks.partition_point(|&i| self.moments[i].t <= t);
+        self.clicks[..to].iter().rev().map(move |&i| (t - self.moments[i].t, (self.moments[i].x, self.moments[i].y))).take_while(move |(ago, _)| *ago < within)
+    }
+}
+
+/// What the file beside a recording says.
+pub struct Pointer {
+    pub trail: Trail,
+    /// None where it is in the picture already.
+    pub drawn: Option<Track>,
+}
+
+impl Pointer {
+    /// That of `recording`, if it has one.
+    pub fn of(recording: &Path) -> Option<Pointer> {
+        let (head, moments) = read_all(&beside(recording)).ok()?;
+        Some(Pointer { trail: Trail::of(&moments), drawn: head.point.and_then(|p| Track::new(moments, p)) })
     }
 }
 

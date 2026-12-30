@@ -111,6 +111,7 @@ pub fn run() {
             preview::preview_try_grade,
             preview::preview_try_zooms,
             preview::preview_try_mount,
+            preview::preview_try_cursor,
             preview::lut::lut_check,
             preview::cutout::cut_out_finds,
             preview::title_fonts,

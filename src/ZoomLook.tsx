@@ -1,9 +1,9 @@
-// The inspector's parts for zooms and backgrounds.
+// The inspector's parts for zooms, backgrounds and the cursor.
 
-import { Choices, Row, Section, Slide } from "./controls";
+import { Check, Choices, Row, Section, Slide } from "./controls";
 import { position } from "./playback";
-import { baseName, clock, FLICKS_PER_SECOND, secs, type Clip, type Edit, type Ground, type Mount, type MountChange, type Project, type Zoom } from "./project";
-import { GROUNDS, LEAST, MOST, MOUNT, sameGround, setZooms, swapped, USUAL, withNew, zoomsOf, type Click, type PickedZoom } from "./zooms";
+import { baseName, clock, FLICKS_PER_SECOND, secs, type Clip, type Cursor, type Edit, type Ground, type Mount, type MountChange, type Project, type Zoom } from "./project";
+import { CURSOR, GROUNDS, LEAST, MOST, MOUNT, sameGround, setZooms, swapped, USUAL, withNew, zoomsOf, type Click, type PickedZoom } from "./zooms";
 
 /// Of these, the one the playhead is over, which is the one to try things on.
 const under = (clips: Clip[]) => {
@@ -155,6 +155,34 @@ export function Background({ project, clips, note, onTry, onEdit }: { project: P
           <Slide label="Space" unit="%" digits={1} min={0} max={15} step={0.5} {...part("space")} />
           <Slide label="Corners" unit="%" digits={1} min={0} max={10} step={0.1} {...part("corners")} />
           <Slide label="Shadow" unit="%" min={0} max={100} step={1} {...part("shadow")} />
+        </>
+      )}
+    </Section>
+  );
+}
+
+/// How the pointer is drawn over recordings.
+export function Pointer({ clips, note, onTry, onEdit }: { clips: Clip[]; note: string | null; onTry: (clip: number, cursor: Cursor | null) => void; onEdit: (edit: Edit & { clips: number[] }) => void }) {
+  const now = clips[0].cursor ?? CURSOR;
+  const set = (change: Partial<Cursor>) => onEdit({ kind: "setCursor", clips: clips.map((c) => c.id), change });
+  const part = (name: "size" | "smooth", times: number) => ({
+    value: now[name] * times,
+    home: CURSOR[name] * times,
+    onTry: (v: number | null) => {
+      const clip = under(clips);
+      onTry(clip.id, v === null ? null : { ...(clip.cursor ?? CURSOR), [name]: v / times });
+    },
+    onSet: (v: number) => set({ [name]: v / times }),
+  });
+  return (
+    <Section name="Cursor" note={note} onReset={clips.some((c) => c.cursor) ? () => set(CURSOR) : undefined}>
+      <Check label="Show the cursor" checked={now.shown} onChange={(shown) => set({ shown })} />
+      {now.shown && (
+        <>
+          <Slide label="Size" unit="×" digits={1} min={1} max={4} step={0.1} {...part("size", 1)} />
+          <Slide label="Smoothing" unit="%" min={0} max={100} step={1} {...part("smooth", 100)} />
+          <Check label="Show clicks" checked={now.clicks} onChange={(clicks) => set({ clicks })} />
+          <Check label="Hide it while it rests" checked={now.hides} onChange={(hides) => set({ hides })} />
         </>
       )}
     </Section>

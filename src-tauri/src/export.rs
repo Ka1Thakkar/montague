@@ -19,6 +19,7 @@ use ffmpeg::format::{Pixel, Sample, sample};
 use ffmpeg::software::scaling;
 use ffmpeg::{ChannelLayout, Dictionary, Packet, Rational, codec, encoder, format, frame};
 
+use crate::screen::pointer;
 use crate::lufs::{Limiter, Meter};
 use crate::preview::audio::AudioSource;
 use crate::preview::timeline_audio::TimelineAudio;
@@ -797,11 +798,12 @@ impl SoundOut {
 fn needs_compositing(project: &Project) -> bool {
     let tracks = || project.tracks.iter().filter(|t| t.kind == TrackKind::Video && !t.hidden);
     let placed = tracks().flat_map(|t| &t.clips).any(|c| c.placement != Placement::default() || !c.grade.is_neutral() || !c.keys.is_empty() || !c.zooms.is_empty() || c.mount.is_some());
+    let pointed = tracks().flat_map(|t| &t.clips).any(|c| c.cursor.shown && project.media.get(&c.media).is_some_and(|m| pointer::left_out(&m.path)));
     let stills = tracks().flat_map(|t| &t.clips).any(|c| project.is_still(c));
     let passing = tracks().flat_map(|t| &t.clips).any(|c| c.enter.is_some() || c.exit.is_some());
     let mut spans: Vec<_> = tracks().flat_map(|t| &t.clips).map(|c| (c.start, c.end())).collect();
     spans.sort();
-    placed || stills || passing || spans.windows(2).any(|w| w[1].0 < w[0].1)
+    placed || pointed || stills || passing || spans.windows(2).any(|w| w[1].0 < w[0].1)
 }
 
 /// Draws the timeline's pictures into the encoder's frames. One way for the

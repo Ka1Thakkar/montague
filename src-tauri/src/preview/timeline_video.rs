@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use super::backdrop;
+use super::cursor::{self, Art, Arts, What};
 use super::ground;
 use super::cutout::{self, Cut as CutOutOf};
 use super::decode::{self, Error};
@@ -25,7 +26,7 @@ use super::lut::Cube;
 use crate::index::subject;
 use super::{Edge, Effect, Hole, Layer, Look, Picture, Trying, VideoFrame};
 use crate::project::{Card, CardLook, Clip, ClipId, Color, Crop, CutOut, Direction, Ground, MediaId, OnScreen, Passage, Placement, Project, Rate, Scene, Speed, Time, Title, TrackKind, TransitionKind, zoom};
-use crate::screen::pointer::{self, Trail};
+use crate::screen::pointer::Pointer;
 
 /// Media files kept open at once, unless more are on screen together. Each
 /// holds a decoder and a frame cache.
@@ -50,6 +51,17 @@ const MAX_BLENDS: usize = 8;
 /// parts of the picture's height.
 const SHADOW_BLUR: f64 = 0.1;
 const SHADOW_DROP: f64 = 0.02;
+
+/// How long the ring where the pointer clicked is there, seconds, and how
+/// large it is at first and in the end, points.
+const RING_SECS: f64 = 0.55;
+const RING_SIZE: (f64, f64) = (4.0, 17.0);
+/// How solid it is at first.
+const RING_SOLID: f64 = 0.8;
+/// How long the pointer rests before it goes, and how long it takes to go and
+/// to be back before it moves, seconds.
+const REST: f64 = 1.5;
+const REST_FADE: f64 = 0.3;
 
 /// Picks the file to decode for a media file, such as its proxy. `None`
 /// decodes the file itself.
@@ -173,7 +185,9 @@ pub struct TimelineVideo {
     cut_outs: HashMap<ClipId, (Arc<VideoFrame>, CutOut, Option<CutOutOf>)>,
     /// Where the pointer went in the recordings zoomed in on so far; `None`
     /// for a file that doesn't say.
-    trails: HashMap<MediaId, Option<Trail>>,
+    trails: HashMap<MediaId, Option<Pointer>>,
+    /// The pointer as it was drawn.
+    arts: Arts,
     /// The blends last set behind clips, by their colours.
     blends: Vec<((Color, Color), Arc<VideoFrame>)>,
     /// What shadows are drawn with.
@@ -310,7 +324,7 @@ impl TimelineVideo {
         let aspect = f64::from(project.settings.width) / f64::from(project.settings.height);
         let (mut sources, mut stills, mut drawn, mut shapes) = (Vec::new(), HashMap::new(), HashMap::new(), HashMap::new());
         let (mut preparer, mut luts, mut laid, mut scenes) = (None, HashMap::new(), HashMap::new(), HashMap::new());
-        let (mut cut_outs, mut trails, mut blends, mut shade) = (HashMap::new(), HashMap::new(), Vec::new(), None);
+        let (mut cut_outs, mut trails, mut blends, mut shade, mut arts) = (HashMap::new(), HashMap::new(), Vec::new(), None, Arts::default());
         if let Some(previous) = previous {
             preparer = Some(previous.preparer);
             luts = previous.luts;
@@ -337,6 +351,7 @@ impl TimelineVideo {
                 scenes.retain(|_, kept: &mut KeptScene| kept.scene.pictures().all(same));
             }
             blends = previous.blends;
+            arts = previous.arts;
             shade = Some(previous.shade);
             // A proxy has the shape of the file it stands for.
             shapes = previous.shapes;
@@ -345,7 +360,7 @@ impl TimelineVideo {
             shapes.retain(|id, _| same(id));
             // One that wasn't there may be now.
             trails = previous.trails;
-            trails.retain(|id, trail: &mut Option<Trail>| trail.is_some() && same(id));
+            trails.retain(|id, trail: &mut Option<Pointer>| trail.is_some() && same(id));
         }
         let timed = |c: &&Clip| c.card.as_ref().is_some_and(|card| !card.beats.is_empty());
         let beats = project.tracks.iter().flat_map(|t| t.clips.iter().filter(timed).map(|c| (c.id, project.beat_times(t, c)))).collect();
@@ -365,6 +380,7 @@ impl TimelineVideo {
             backdrops: HashMap::new(),
             cut_outs,
             trails,
+            arts,
             blends,
             shade: shade.unwrap_or_else(|| Arc::new(VideoFrame::black(1.0))),
             shapes,
@@ -431,6 +447,7 @@ impl TimelineVideo {
                             Some((id, Trying::Grade(g))) if *id == c.id => Clip { grade: g.clone(), ..c.clone() },
                             Some((id, Trying::Zooms(z))) if *id == c.id => Clip { zooms: z.clone(), ..c.clone() },
                             Some((id, Trying::Mount(m))) if *id == c.id => Clip { mount: Some(*m), ..c.clone() },
+                            Some((id, Trying::Cursor(cursor))) if *id == c.id => Clip { cursor: *cursor, ..c.clone() },
                             _ => c.clone(),
                         };
                         (Shot { placement: clip.placement, on: tr.on_screen(&clip, middle), clip, effect: Effect::default() }, passage)
@@ -709,6 +726,10 @@ impl TimelineVideo {
             let (mut edge, mut ground) = (None, Vec::new());
             if own_size.is_none() {
                 (placement, edge, ground) = self.staged(shot, &frame, t, how.is_some(), &clips)?;
+                // With only its subject left, there is nothing to point at.
+                if how.is_none() {
+                    layers.extend(self.pointer_over(shot, frame.display_aspect, placement, t));
+                }
             }
             if let Some(how) = how {
                 if let Some(cut) = self.cut_out(clip.id, &frame, how) {
@@ -761,9 +782,59 @@ impl TimelineVideo {
     /// Where the pointer was in `media` at second `at` of it, with every small
     /// move smoothed away, if it says.
     fn pointer_at(&mut self, media: MediaId, at: f64) -> Option<(f64, f64)> {
+        self.pointer(media)?.trail.at(at)
+    }
+
+    fn pointer(&mut self, media: MediaId) -> Option<&Pointer> {
         let path = &self.project.media.get(&media)?.path;
-        let trail = self.trails.entry(media).or_insert_with(|| pointer::read(&pointer::beside(path)).ok().map(|m| Trail::of(&m)));
-        trail.as_ref()?.at(at)
+        self.trails.entry(media).or_insert_with(|| Pointer::of(path)).as_ref()
+    }
+
+    /// The pointer over `shot`'s picture, which is of the shape `picture` and
+    /// drawn at `drawn`, and the rings of its clicks, top first. None for one
+    /// that has the pointer in it, or isn't a recording.
+    fn pointer_over(&mut self, shot: &Shot, picture: f64, drawn: Placement, t: Time) -> Vec<Layer> {
+        let clip = &shot.clip;
+        let how = clip.cursor;
+        let (accent, aspect, tall) = (self.project.look.accent, self.aspect, f64::from(self.project.settings.height));
+        if !how.shown {
+            return Vec::new();
+        }
+        let Some(track) = self.pointer(clip.media).and_then(|p| p.drawn.as_ref()) else { return Vec::new() };
+        let at = clip.media_at(t).as_secs_f64();
+        // As long to watch at any speed.
+        let speed = clip.speed.factor().abs();
+        let speed = if speed == 0.0 { 1.0 } else { speed };
+        let mut all: Vec<(What, (f64, f64), f64, f64)> = Vec::new();
+        if let Some(seen) = track.at(at, how.smooth) {
+            let gone = ((seen.rested / speed - REST) / REST_FADE).min((seen.rests / speed - REST_FADE) / REST_FADE);
+            let solid = if how.hides { 1.0 - gone.clamp(0.0, 1.0) } else { 1.0 };
+            all.push((What::Pointer(seen.shape), seen.at, 1.0, solid));
+        }
+        if how.clicks {
+            all.extend(track.clicked(at, RING_SECS * speed).map(|(ago, place)| {
+                let on = ago / speed / RING_SECS;
+                // Fast at first.
+                let radius = RING_SIZE.0 + (RING_SIZE.1 - RING_SIZE.0) * (1.0 - (1.0 - on).powi(2));
+                (What::Ring(accent), place, radius / cursor::RING, RING_SOLID * (1.0 - on))
+            }));
+        }
+        let point = track.point;
+        let (w, h) = drawn.size(picture, aspect);
+        let crop = drawn.crop;
+        let (sin, cos) = drawn.rotation.to_radians().sin_cos();
+        let inside = |(x, y): (f64, f64)| (crop.left..=1.0 - crop.right).contains(&x) && (crop.top..=1.0 - crop.bottom).contains(&y);
+        all.retain(|(_, place, _, solid)| *solid > 0.0 && inside(*place));
+        let layers = all.into_iter().map(|(what, place, grown, solid)| {
+            // A point of the screen, in heights of the frame.
+            let one = point * h * how.size * grown;
+            let Art { frame, size, hot } = self.arts.get(what, one * tall);
+            // From the picture's middle to the middle of the pointer's.
+            let (x, y) = ((place.0 - 0.5) * w * aspect + (size.0 / 2.0 - hot.0) * one, (place.1 - 0.5) * h + (size.1 / 2.0 - hot.1) * one);
+            let placement = Placement { x: drawn.x + (x * cos - y * sin) / aspect, y: drawn.y + x * sin + y * cos, scale: 1.0, rotation: drawn.rotation, opacity: drawn.opacity * solid, ..Placement::default() };
+            Layer { frame, placement, own_size: Some((size.0 * one / aspect, size.1 * one)), look: Look::default(), effect: shot.effect, edge: None }
+        });
+        layers.collect()
     }
 
     /// Where `shot`'s picture, `frame`, is drawn at `t` once it is zoomed in
