@@ -127,6 +127,7 @@ export function AgentPanel({
   onDetach,
   onFold,
   head,
+  grip,
   onSettings,
 }: {
   changesets: Changeset[];
@@ -141,6 +142,8 @@ export function AgentPanel({
   onFold?: () => void;
   /// Tabs to show in place of its name.
   head?: ReactNode;
+  /// Moves the panel.
+  grip?: ReactNode;
   /// Opens Settings › Agents; absent in a window of its own.
   onSettings?: () => void;
 }) {
@@ -261,6 +264,7 @@ export function AgentPanel({
             <Icon name="close" />
           </button>
         )}
+        {grip}
       </div>
 
       {conversations.length > 1 && (

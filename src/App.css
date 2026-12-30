@@ -468,21 +468,40 @@ svg.i {
   }
 }
 
-/* The page's panels. The preview keeps some width whatever the others take. */
-.upper {
-  display: flex;
+/* The page's panels, each placed by its arrangement (see Stage.tsx). */
+.stage {
+  position: relative;
   flex: 1 1 0;
-  min-height: 200px;
+  min-height: 0;
 }
 
-.side {
+.stage > .pane {
+  position: absolute;
   display: flex;
-  flex: 0 1 var(--side);
-  min-width: 240px;
+  background: var(--ground);
 }
 
-.side[hidden] {
+/* The picture shows through. */
+.stage > .pane.clear {
+  background: none;
+}
+
+.stage > .pane[hidden] {
   display: none;
+}
+
+.pane > * {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+}
+
+.stage > .splitter {
+  position: absolute;
+}
+
+.grip {
+  color: var(--text-faint);
 }
 
 .splitter {
@@ -647,7 +666,7 @@ svg.i {
   display: flex;
   flex: 1 1 0;
   flex-direction: column;
-  min-width: 260px;
+  min-width: 0;
   min-height: 0;
   overflow: hidden;
 }
@@ -799,8 +818,6 @@ input.timecode {
 /* Timeline */
 .timeline-pane {
   display: flex;
-  flex: 0 1 var(--timeline);
-  min-height: 170px;
   background: var(--ground);
 }
 
@@ -3714,6 +3731,130 @@ button[hidden] {
   right: 0;
 }
 
+.menu.below {
+  top: calc(100% + 6px);
+  bottom: auto;
+}
+
+/* The menu that arranges the panels, with a picture of each choice. */
+.menu.lay-menu {
+  width: 536px;
+  max-width: calc(100vw - 24px);
+  max-height: calc(100vh - 60px);
+  padding: 8px;
+  overflow-y: auto;
+}
+
+.lay-menu h4 {
+  margin: 4px 6px 6px;
+  font-size: 12px;
+}
+
+.lay-menu h4:not(:first-child) {
+  margin: 8px 0 6px;
+  padding: 10px 6px 0;
+  border-top: 1px solid var(--line);
+}
+
+.lays {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+}
+
+.lay-own {
+  position: relative;
+}
+
+.menu.lay-menu .lay {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  height: auto;
+  padding: 7px 0 6px;
+  border-radius: 7px;
+  font-size: 11.5px;
+}
+
+.menu.lay-menu .lay[aria-pressed="true"] {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+.menu.lay-menu .lay-own > .icon {
+  position: absolute;
+  top: 9px;
+  right: 9px;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  justify-content: center;
+  background: var(--raised);
+  opacity: 0;
+}
+
+.menu.lay-menu .lay-own:is(:hover, :focus-within) > .icon {
+  opacity: 1;
+}
+
+.lay-picture {
+  position: relative;
+  display: block;
+  flex: none;
+  border-radius: 4px;
+  background: var(--ground);
+}
+
+.lay-picture i {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--line-strong);
+  color: var(--text);
+}
+
+.lay-picture i.lit {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.lay-picture .i {
+  width: 11px;
+  height: 11px;
+}
+
+.lay-picture.none {
+  display: grid;
+  place-items: center;
+  width: 112px;
+  height: 67px;
+  color: var(--text-faint);
+}
+
+.lay-panels {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  margin-bottom: 6px;
+}
+
+.menu .lay-panels button {
+  gap: 6px;
+  padding: 0 9px;
+  color: var(--text-dim);
+}
+
+.menu .lay-panels button[aria-pressed="true"] {
+  background: var(--raised);
+  color: var(--text);
+  font-weight: 600;
+}
+
 .menu button {
   justify-content: flex-start;
   height: 26px;
@@ -3999,9 +4140,8 @@ button[hidden] {
 /* The project's files, beside the preview. */
 .bin {
   display: flex;
-  flex: 0 1 var(--media);
   flex-direction: column;
-  min-width: 180px;
+  min-width: 0;
 }
 
 .bin-head,
@@ -5319,11 +5459,41 @@ div.insp-value {
 }
 
 .bin-head .side-tabs {
-  gap: 10px;
+  gap: 7px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.bin-head > :not(.side-tabs) {
+  flex-shrink: 0;
+}
+
+/* Wide and low, its sections go side by side. */
+.inspector {
+  container-type: inline-size;
+}
+
+@container (min-width: 640px) {
+  .insp-body {
+    columns: 300px;
+    column-gap: 0;
+    column-fill: auto;
+    column-rule: 1px solid var(--ground);
+    overflow: auto hidden;
+  }
+
+  .insp-body :is(.insp-row, .insp-head, .insp-who) {
+    break-inside: avoid;
+  }
+
+  .insp-head {
+    break-after: avoid;
+  }
 }
 
 /* The menu and ⌘K still pop it out. */
-@container (max-width: 290px) {
+@container (max-width: 320px) {
   .bin-head [aria-label="Pop out"] {
     display: none;
   }

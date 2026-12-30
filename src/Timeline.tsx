@@ -98,6 +98,8 @@ type Props = {
   /// In a window of its own, with the tools for its title bar.
   solo: boolean;
   onDetach?: () => void;
+  /// Moves the panel.
+  grip?: ReactNode;
   notice: ReactNode;
   /// Where on the timeline a voice-over is being recorded from, seconds.
   recording?: number;
@@ -368,7 +370,7 @@ const TrackHead = memo(function TrackHead({ track, onEdit }: { track: Track; onE
   );
 });
 
-export function Timeline({ project, duration, fps, selection, onSelect, onSeek, onEdit, onTransition, clicks, zoom, onZoom, marks, naming, onNaming, fitKey, cuts, changes, picture, dropAt, dropping, tabs, tools, solo, onDetach, notice, recording }: Props) {
+export function Timeline({ project, duration, fps, selection, onSelect, onSeek, onEdit, onTransition, clicks, zoom, onZoom, marks, naming, onNaming, fitKey, cuts, changes, picture, dropAt, dropping, tabs, tools, solo, onDetach, grip, notice, recording }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const [pps, setPps] = useState(50);
@@ -906,6 +908,7 @@ export function Timeline({ project, duration, fps, selection, onSelect, onSeek, 
             <Icon name="pop" />
           </button>
         )}
+        {grip}
       </div>
       {notice}
       <div

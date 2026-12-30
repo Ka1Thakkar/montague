@@ -62,8 +62,6 @@ export const useCropGuide = () => usePref("montague.guides.crop", cropGuide, (c)
 export const useBadgeGuide = () => usePref("montague.guides.badge", onOff(true), showOnOff);
 /// All of the picture, beside a frame that shows only a part of it.
 export const useWholePicture = () => usePref("montague.guides.whole", onOff(true), showOnOff);
-/// Whether the project's files show beside the preview.
-export const useBin = () => usePref("montague.bin", onOff(true), showOnOff);
 /// What the panel of things to add shows.
 export type BinTab = "media" | "graphics" | "transitions" | "subtitles";
 const binTab = (raw: string | null): BinTab => (raw === "titles" ? "graphics" : raw === "graphics" || raw === "transitions" || raw === "subtitles" ? raw : "media");
@@ -80,10 +78,6 @@ export const useVoiceMute = () => usePref("montague.voice.mute", onOff(true), sh
 export const useScreenVoice = () => usePref("montague.screen.voice", onOff(true), showOnOff);
 export const useScreenSound = () => usePref("montague.screen.sound", onOff(false), showOnOff);
 export const useScreenHide = () => usePref("montague.screen.hide", onOff(true), showOnOff);
-/// Which panel is beside the preview.
-export type Side = "inspector" | "agent";
-const side = (raw: string | null): Side => (raw === "agent" ? "agent" : "inspector");
-export const useSide = () => usePref("montague.side", side, String);
 /// How fast Play plays, for reviewing long cuts.
 export const SPEEDS = [1, 1.5, 2];
 const speed = (raw: string | null) => (SPEEDS.includes(Number(raw)) ? Number(raw) : 1);

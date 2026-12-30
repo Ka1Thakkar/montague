@@ -47,9 +47,11 @@ type Props = {
   notice: ReactNode;
   solo: boolean;
   onDetach?: () => void;
+  /// Moves the panel.
+  grip?: ReactNode;
 };
 
-export function ThumbnailBoard({ project, fps, changeset, length, selection, onSelect, onEdit, onText, onImport, onVariant, onFront, finding, onAsk, onOpen, onExport, dropAt, dropping, tabs, notice, solo, onDetach }: Props) {
+export function ThumbnailBoard({ project, fps, changeset, length, selection, onSelect, onEdit, onText, onImport, onVariant, onFront, finding, onAsk, onOpen, onExport, dropAt, dropping, tabs, notice, solo, onDetach, grip }: Props) {
   const root = useRef<HTMLDivElement>(null);
   const away = changeset !== null;
   const layers = project.tracks.flatMap((track, index) => track.clips.slice(0, 1).map((clip) => ({ track, index, clip })));
@@ -99,6 +101,7 @@ export function ThumbnailBoard({ project, fps, changeset, length, selection, onS
             <Icon name="pop" />
           </button>
         )}
+        {grip}
       </div>
       {notice}
       <div className={`board${dropping ? " dropping" : ""}`} ref={root}>

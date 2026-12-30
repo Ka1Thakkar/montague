@@ -23,12 +23,15 @@ import { AgentPanel } from "./AgentPanel";
 import { SpeechStatus, useSpeech } from "./Speech";
 import { SECTIONS, Settings, type Section } from "./Settings";
 import { loadTheme, saveTheme, THEMES } from "./theme";
-import { SPEEDS, useBin, useBinTab, useSide, type Side, useProxiesPref, useSafeAreas, useSpeed, useWholePicture } from "./prefs";
+import { SPEEDS, useBinTab, useProxiesPref, useSafeAreas, useSpeed, useWholePicture } from "./prefs";
 import { nextShuttleRate } from "./shuttle";
 import { Guides, GuidesMenu } from "./Guides";
 import { useView } from "./view";
 import { moveTo, position, setEnd, setPosition, usePlayback, type Position } from "./playback";
-import { PANELS, Splitter, useLayout } from "./Splitter";
+import { PANELS, useLayout } from "./Splitter";
+import { Stage } from "./Stage";
+import { LayoutMenu } from "./LayoutMenu";
+import { BIG_TIMELINE, LAYOUTS, leaves, PANEL_NAMES, revealed, scriptTree, showing, together, useArrangement, without, type Arrangement, type PanelId } from "./layouts";
 import { Timecode } from "./Timecode";
 import { Meters } from "./Meters";
 import { Menu } from "./Menu";
@@ -92,15 +95,16 @@ const NOT_ON_THUMBNAILS = ["voice_over", "add_zoom", "zoom_on_clicks", "make_sub
 const DIALOG_ACTIONS = new Set(["export", "project_settings", "settings", "record_screen"]);
 
 const DOCKS_KEY = "montague.docks";
-/// Whether the agent panel is open, for each page.
-type Docks = Record<Page, boolean>;
+/// Whether the agent is open beside the script. On the Edit page that is up
+/// to the arrangement (see layouts.ts).
+type Docks = { script: boolean };
 
 function loadDocks(): Docks {
   try {
     const d = JSON.parse(localStorage.getItem(DOCKS_KEY) ?? "{}");
-    return { script: d.script === true, edit: d.edit !== false };
+    return { script: d.script === true };
   } catch {
-    return { script: false, edit: true };
+    return { script: false };
   }
 }
 
@@ -198,7 +202,6 @@ function App({ panel }: { panel?: Panel }) {
   const [proxies, setProxies] = useState<Record<string, ProxyStatus>>({});
   const [useProxies, setUseProxies] = useProxiesPref();
   const [speed, setSpeed] = useSpeed();
-  const [binShown, setBinShown] = useBin();
   /// The open Settings section, or null when Settings is closed.
   const [settings, setSettings] = useState<Section | null>(null);
   /// A dialog over the page.
@@ -222,7 +225,10 @@ function App({ panel }: { panel?: Panel }) {
   /// The window the preview picture is in.
   const [previewHost, setPreviewHost] = useState("main");
   const root = useRef<HTMLDivElement>(null);
-  const { layout, resize, arrange } = useLayout(root);
+  const { layout, resize } = useLayout(root);
+  const [arrangement, setArrangement] = useArrangement();
+  /// What is picked in the menu that moves panels, while it is open.
+  const [moving, setMoving] = useState<PanelId[] | null>(null);
   const [, setBinTab] = useBinTab();
   const [binPicked, setBinPicked] = useShared<number | null>("bin.picked", null);
   /// A line of a script to show, wherever the Script page is.
@@ -249,18 +255,28 @@ function App({ panel }: { panel?: Panel }) {
   /// Whether keys here are for writing, and the timeline is out of sight.
   const writing = page === "script" || panel === "script";
   const openPanel = useCallback((panel: Panel | "agent") => void invoke("panel_open", { panel }).catch(fail), [fail]);
-  const sideShown = docks[page];
-  const setSideShown = useCallback((shown: boolean) => setDocks((d) => ({ ...d, [page]: shown })), [page, setDocks]);
-  const [chosenSide, setSide] = useSide();
-  /// Opens the panel beside the page on one of its tabs.
+  const setAgentByScript = useCallback((shown: boolean) => setDocks({ script: shown }), [setDocks]);
+  /// The panels that aren't on the Edit page.
+  const gone = useMemo(() => [...arrangement.hidden, ...away.filter((id) => id !== "script")] as PanelId[], [arrangement, away]);
+  /// Whether a panel is on the Edit page, in front of what it shares its
+  /// place with.
+  const inFront = (id: PanelId) => leaves(arrangement.tree).some((l) => showing(l, gone).front === id);
+  const reveal = useCallback((id: PanelId) => setArrangement(revealed(arrangement, id)), [arrangement, setArrangement]);
+  /// Hides a panel, with those it shares its place with.
+  const hide = (id: PanelId) => setArrangement(without(arrangement, together(arrangement, id)));
+  const arrange = (to: Arrangement) => {
+    setArrangement(to);
+    setPage("edit");
+  };
+  /// Shows the inspector or the agent beside the page.
   const openSide = useCallback(
-    (tab: Side) => {
+    (tab: "inspector" | "agent") => {
       // It is open already, and coming to the front would take the keys.
       if (away.includes(tab)) return;
-      setSide(tab);
-      setSideShown(true);
+      if (page === "edit") reveal(tab);
+      else if (tab === "agent") setAgentByScript(true);
     },
-    [away, setSide, setSideShown],
+    [away, page, reveal, setAgentByScript],
   );
   const changesets = snapshot?.changesets ?? [];
   /// By session and timeline, and the one being opened from here, until it is,
@@ -496,6 +512,8 @@ function App({ panel }: { panel?: Panel }) {
     if (!hole) return;
     const send = () => {
       const r = hole.getBoundingClientRect();
+      // Not placed yet.
+      if (!r.width || !r.height) return;
       invoke("preview_set_rect", {
         x: r.left,
         y: r.top,
@@ -508,7 +526,7 @@ function App({ panel }: { panel?: Panel }) {
     const observer = new ResizeObserver(send);
     observer.observe(hole);
     window.addEventListener("resize", send);
-    // It can move without changing size, when there's no room to give.
+    // Panels can move it without changing its size.
     window.addEventListener(PANELS, send);
     send();
     return () => {
@@ -516,7 +534,7 @@ function App({ panel }: { panel?: Panel }) {
       window.removeEventListener("resize", send);
       window.removeEventListener(PANELS, send);
     };
-  }, [main, fail, previewHost, page, binShown, sideShown, chosenSide, away]);
+  }, [main, fail, previewHost, page, away]);
 
   /// Asks before throwing away unsaved changes.
   const confirmDiscard = useCallback(async () => {
@@ -1108,14 +1126,15 @@ function App({ panel }: { panel?: Panel }) {
     [fail],
   );
 
-  const tab: Side = page === "edit" ? chosenSide : "agent";
-  const sideOpen = sideShown && !away.includes(tab) ? tab : undefined;
+  const agentShown = !agentDetached && (page === "edit" ? inFront("agent") : docks.script);
   /// Shows or hides a panel; one in a window of its own comes forward.
-  const toggle = (t: Side) => (away.includes(t) ? openPanel(t) : sideOpen === t ? setSideShown(false) : openSide(t));
-  const toggleMedia = () => {
-    if (away.includes("media")) return openPanel("media");
-    setBinShown(page === "script" || !binShown);
-    setPage("edit");
+  const toggle = (id: "media" | "inspector" | "agent") => {
+    if (away.includes(id)) openPanel(id);
+    else if (page === "script" && id === "agent") setAgentByScript(!docks.script);
+    else if (page === "script" || !inFront(id)) {
+      reveal(id);
+      setPage("edit");
+    } else hide(id);
   };
   const showScript = () => (scriptAway ? openPanel("script") : main ? setPage("script") : inMain("page_script"));
   /// Puts a panel in a window of its own, or back.
@@ -1181,7 +1200,7 @@ function App({ panel }: { panel?: Panel }) {
     make_subtitles: () => {
       setBinTab("subtitles");
       if (main && away.includes("media")) openPanel("media");
-      else if (main) setBinShown(true);
+      else if (main) reveal("media");
       updateSubtitles();
     },
     // These show over the main window's page.
@@ -1245,29 +1264,18 @@ function App({ panel }: { panel?: Panel }) {
     },
     page_script: showScript,
     page_edit: () => (main ? setPage("edit") : inMain("page_edit")),
-    layout_edit: () => {
-      arrange({});
-      setBinShown(true);
-      setDocks((d) => ({ ...d, edit: true }));
+    layout_edit: () => arrange(LAYOUTS[0]),
+    layout_left: () => arrange(LAYOUTS[1]),
+    layout_both: () => arrange(LAYOUTS[2]),
+    layout_colour: () => arrange(LAYOUTS[3]),
+    layout_preview: () => arrange(LAYOUTS[4]),
+    layout_timeline: () => arrange(BIG_TIMELINE),
+    layouts: () => {
+      setPage("edit");
+      setMoving((m) => m ?? ["inspector"]);
     },
-    layout_preview: () => {
-      arrange({ timeline: 220 });
-      setBinShown(false);
-      setDocks((d) => ({ ...d, edit: false }));
-    },
-    layout_timeline: () => {
-      arrange({ timeline: 560 });
-      setBinShown(false);
-      setDocks((d) => ({ ...d, edit: false }));
-    },
-    show_media: toggleMedia,
-    show_inspector: () => {
-      if (page === "script" && !away.includes("inspector")) {
-        setPage("edit");
-        setSide("inspector");
-        setDocks((d) => ({ ...d, edit: true }));
-      } else toggle("inspector");
-    },
+    show_media: () => toggle("media"),
+    show_inspector: () => toggle("inspector"),
     show_agent: () => toggle("agent"),
     pop_media: () => pop("media"),
     pop_inspector: () => pop("inspector"),
@@ -1607,7 +1615,7 @@ function App({ panel }: { panel?: Panel }) {
     setBinPicked(media);
     setPage("edit");
     if (away.includes("media")) openPanel("media");
-    else setBinShown(true);
+    else reveal("media");
   };
   /// Everything ⌘K finds, but for what depends on what's typed.
   const findable = (): Found[] => {
@@ -1689,18 +1697,37 @@ function App({ panel }: { panel?: Panel }) {
   const finder = navigator.userAgent.includes("Mac") ? "Show in Finder" : "Show in Folder";
 
   const muted = audio.muted || audio.volume === 0;
-  // The Script page has no clips to inspect.
-  const tabs = (page === "edit" ? (["inspector", "agent"] as const) : (["agent"] as const)).filter((t) => !away.includes(t));
-  const sideHead = (
-    <div className="side-tabs" role="tablist" aria-label="Side panel">
-      {tabs.map((t) => (
-        <button key={t} role="tab" aria-selected={t === tab} onClick={() => setSide(t)}>
-          {t === "inspector" ? "Inspector" : "Agent"}
-          {t === "agent" && changesets.length > 0 && <b>{changesets.length}</b>}
-        </button>
-      ))}
-    </div>
-  );
+  /// The tabs of the place `id` is in; none for one with a place of its own.
+  const tabsOf = (id: PanelId) => {
+    const leaf = page === "edit" && leaves(arrangement.tree).find((l) => l.tabs.includes(id));
+    const { tabs, front } = leaf ? showing(leaf, gone) : { tabs: [id], front: id };
+    if (tabs.length < 2) return undefined;
+    return (
+      <div className="side-tabs" role="tablist" aria-label="Panels here">
+        {(tabs as PanelId[]).map((t) => (
+          <button key={t} role="tab" aria-selected={t === front} onClick={() => reveal(t)}>
+            {PANEL_NAMES[t]}
+            {t === "agent" && changesets.length > 0 && <b>{changesets.length}</b>}
+          </button>
+        ))}
+      </div>
+    );
+  };
+  const headOf = (id: PanelId) => tabsOf(id) ?? <span className="agent-title">{PANEL_NAMES[id]}</span>;
+  const gripOf = (id: PanelId) =>
+    main && page === "edit" ? (
+      <button
+        className="ghost icon grip"
+        onClick={() => {
+          const leaf = leaves(arrangement.tree).find((l) => l.tabs.includes(id));
+          setMoving(leaf ? (showing(leaf, gone).tabs as PanelId[]) : [id]);
+        }}
+        aria-label={`Move the ${PANEL_NAMES[id].toLowerCase()}`}
+        title="Move this panel"
+      >
+        <Icon name="grip" />
+      </button>
+    ) : undefined;
 
   const mediaPanel = project && (
 <MediaBin
@@ -1730,23 +1757,26 @@ function App({ panel }: { panel?: Panel }) {
                   />
                 }
                 onDetach={main ? () => openPanel("media") : undefined}
-                onClose={main ? () => setBinShown(false) : undefined}
+                onClose={main ? () => hide("media") : undefined}
+                head={main ? tabsOf("media") : undefined}
+                grip={gripOf("media")}
               />
   );
   const inspectorPanel = (
 <Inspector
               head={
                 <div className="agent-head" data-tauri-drag-region={main ? undefined : true}>
-                  {main ? sideHead : <span className="agent-title">Inspector</span>}
+                  {main ? headOf("inspector") : <span className="agent-title">Inspector</span>}
                   <span className="spacer" />
                   {main && (
                     <>
                       <button className="ghost icon" onClick={() => openPanel("inspector")} aria-label="Pop out" title="Open the inspector in a window of its own, for another screen (⇧⌥⌘2). Closing it puts it back.">
                         <Icon name="pop" />
                       </button>
-                      <button className="ghost icon" onClick={() => setSideShown(false)} aria-label="Hide" title="Hide this panel">
+                      <button className="ghost icon" onClick={() => hide("inspector")} aria-label="Hide" title="Hide this panel">
                         <Icon name="close" />
                       </button>
+                      {gripOf("inspector")}
                     </>
                   )}
                 </div>
@@ -1818,6 +1848,7 @@ function App({ panel }: { panel?: Panel }) {
                 notice={reviewBar}
                 solo={!main}
                 onDetach={main ? () => openPanel("timeline") : undefined}
+                grip={gripOf("timeline")}
               />
             )}
             {snapshot && shown && !still && (
@@ -1845,6 +1876,7 @@ function App({ panel }: { panel?: Panel }) {
                 dropping={dropping}
                 solo={!main}
                 onDetach={main ? () => openPanel("timeline") : undefined}
+                grip={gripOf("timeline")}
                 tools={
                   <>
                     {!main && (
@@ -1963,153 +1995,20 @@ function App({ panel }: { panel?: Panel }) {
       onResize={resize}
     />
   );
-  const palette = dialog === "palette" && (
-    <Palette found={findable()} project={project ?? null} fps={fps} onGo={goTo} onFile={goToFile} onAsk={askAgent} onClose={() => setDialog(null)} />
+  const agentPanel = (
+    <AgentPanel
+      changesets={changesets}
+      session={session}
+      shown={agentShown}
+      head={headOf("agent")}
+      grip={gripOf("agent")}
+      onError={fail}
+      onDetach={() => openPanel("agent")}
+      onFold={() => (page === "edit" ? hide("agent") : setAgentByScript(false))}
+      onSettings={() => setSettings("Agents")}
+    />
   );
-  const ghost = carried && !carried.drop?.track && (
-        <div className={`carried${carried.drop ? "" : " nowhere"}`} style={{ left: carried.x, top: carried.y }}>
-          {carriedName(carried.item)}
-        </div>
-      );
-  const toast = error && (
-        <div className="toast error" role="alert" onClick={() => setError(null)}>
-          {error}
-        </div>
-      ) || notice && (
-        <div className="toast" role="status" onClick={() => setNotice(null)}>
-          {notice}
-        </div>
-      );
-
-  // Nothing but the bar can be pressed while recording.
-  const cover = voicing && <div className="voice-cover" />;
-
-  if (panel)
-    return (
-      <div className="app solo" ref={root}>
-        {panel === "timeline" ? timelinePanel : panel === "inspector" ? inspectorPanel : panel === "script" ? scriptPage : mediaPanel}
-        {ghost}
-        {palette}
-        {cover}
-        {toast}
-      </div>
-    );
-
-  return (
-    <div className="app" ref={root}>
-      {/* The window's title bar: drag it by its empty parts. */}
-      <header className="top" data-tauri-drag-region>
-        <span className="proj-name" data-tauri-drag-region>
-          {name}
-        </span>
-        {snapshot?.dirty && <i className="unsaved" role="img" aria-label="Unsaved changes" title="Unsaved changes" />}
-        <button className="format" onClick={() => setDialog("project")} disabled={onThumbnail(project)} title={onThumbnail(project) ? "The size YouTube asks for" : "Project settings: size and frame rate"}>
-          {onThumbnail(project) ? "1280×720 · thumbnail" : (resolution ?? "No media yet")}
-        </button>
-        <nav className="pages" role="tablist" aria-label="Pages">
-          {(["script", "edit"] as const).map((p) => (
-            <button key={p} role="tab" aria-selected={page === p} onClick={p === "script" ? showScript : () => setPage(p)} title={p === "script" && scriptAway ? "The script is in its own window" : undefined}>
-              {p === "script" ? "Script" : "Edit"}
-            </button>
-          ))}
-        </nav>
-        <div className="jobs" data-tauri-drag-region>
-          {useProxies && proxyWork && (
-            <span className="job" title="Making small copies of the footage so the preview plays smoothly">
-              Proxies: {proxyWork.count} to go
-              <span className="bar">
-                <i style={{ width: `${Math.floor(proxyWork.fraction * 100)}%` }} />
-              </span>
-            </span>
-          )}
-          {exporting !== null && (
-            <span className="job">
-              Exporting
-              <span className="bar">
-                <i style={{ width: `${Math.floor(exporting * 100)}%` }} />
-              </span>
-              {Math.floor(exporting * 100)}%<button onClick={() => invoke("export_cancel").catch(fail)}>Cancel</button>
-            </span>
-          )}
-          {exported && (
-            <span className="job">
-              <span className="dot ok" /> Exported {exported.count > 1 ? `${exported.count} shorts` : <>{exported.width > 0 && `${exported.width}×${exported.height} `}to {exported.path.split(/[\\/]/).pop()}{exported.subtitles && ", with an .srt file beside it"}</>}
-              <button onClick={() => revealItemInDir(exported.path).catch(fail)}>{finder}</button>
-              <button className="ghost" onClick={() => setExported(null)} aria-label="Dismiss">
-                ×
-              </button>
-            </span>
-          )}
-          {missing.size > 0 && (
-            <button
-              className="ghost warn"
-              onClick={() => {
-                setPage("edit");
-                if (away.includes("media")) openPanel("media");
-                else setBinShown(true);
-              }}
-              title="Show the project's files, to find the ones that have moved"
-            >
-              ⚠ {missing.size} missing file{missing.size > 1 ? "s" : ""}
-            </button>
-          )}
-          {proxyFailures.length > 0 && (
-            <button className="ghost warn" onClick={() => setSettings("Playback")} title={`Could not make proxies for ${proxyFailures.join("; ")}`}>
-              ⚠ {proxyFailures.length} without proxies
-            </button>
-          )}
-          <SpeechStatus speech={speech} onOpen={() => setSettings("Speech")} />
-        </div>
-        <button className="finder" onClick={() => setDialog("palette")} title="Find anything, or ask the agent (⌘K)" aria-label="Ask or find">
-          <Icon name="search" />
-          <span>Ask or find</span>
-          <kbd>⌘K</kbd>
-        </button>
-        <button className="ghost icon" onClick={undo} disabled={!snapshot?.undo} aria-label="Undo" title={snapshot?.undo ? `Undo ${snapshot.undo} (⌘Z)` : "Undo (⌘Z)"}>
-          <Icon name="undo" />
-        </button>
-        <button className="ghost icon" onClick={redo} disabled={!snapshot?.redo} aria-label="Redo" title={snapshot?.redo ? `Redo ${snapshot.redo} (⇧⌘Z)` : "Redo (⇧⌘Z)"}>
-          <Icon name="redo" />
-        </button>
-        <span className="divider" />
-        {page === "edit" && (
-          <button className="ghost icon" onClick={toggleMedia} aria-pressed={binShown && !away.includes("media")} aria-label="Media" title={away.includes("media") ? "The media is in its own window" : "Show or hide the project's files (⌥⌘1)"}>
-            <Icon name="bin" />
-          </button>
-        )}
-        <button
-          className="ghost icon"
-          onClick={() => toggle("agent")}
-          aria-pressed={sideOpen === "agent"}
-          aria-label="Agent"
-          title={agentDetached ? "The agent is in its own window" : changesets.length ? "Changes the agent proposed, waiting for you" : "Show or hide the agent (⌥⌘3)"}
-        >
-          <Icon name="chat" />
-          {changesets.length > 0 && <b className="count">{changesets.length}</b>}
-        </button>
-        {page === "edit" && (
-          <button className="ghost icon" onClick={() => toggle("inspector")} aria-pressed={sideOpen === "inspector"} aria-label="Inspector" title={away.includes("inspector") ? "The inspector is in its own window" : "Show or hide the selected clips' settings (⌥⌘2)"}>
-            <Icon name="inspect" />
-          </button>
-        )}
-        <button className="ghost icon" onClick={() => setSettings("Appearance")} title="Settings (⌘,)" aria-label="Settings">
-          <Icon name="settings" />
-        </button>
-        <button className="primary" onClick={() => actions.export()} disabled={!hasClips || exporting !== null} title="Export (⌘E)">
-          Export
-        </button>
-      </header>
-
-      <div className="upper">
-        {page === "edit" && binShown && !away.includes("media") && project && (
-          <>
-            {mediaPanel}
-            <Splitter name="media" side="before" label="Resize the media" now={layout.media} onResize={resize} />
-          </>
-        )}
-        {page === "script" ? (
-          scriptPage
-        ) : (
+  const viewer = (
           <section className="viewer" aria-label="Preview">
               {/* Transparent: the wgpu view below the webview shows through here. */}
               <div className={`preview-hole${view.zoom > 1 ? " zoomed" : ""}`} ref={holeRef}>
@@ -2238,37 +2137,168 @@ function App({ panel }: { panel?: Panel }) {
                 >
                   <Icon name="pop" />
                 </button>
+                {gripOf("viewer")}
               </div>
             </div>
           </section>
-        )}
-        {sideOpen && <Splitter name="side" side="after" label="Resize the side panel" now={layout.side} onResize={resize} />}
-        <aside className="side" hidden={!sideOpen}>
-          {sideOpen === "inspector" && inspectorPanel}
-          <AgentPanel
-            changesets={changesets}
-            session={session}
-            shown={sideOpen === "agent"}
-            head={sideHead}
-            onError={fail}
-            onDetach={() => openPanel("agent")}
-            onFold={() => setSideShown(false)}
-            onSettings={() => setSettings("Agents")}
-          />
-        </aside>
+  );
+  const palette = dialog === "palette" && (
+    <Palette found={findable()} project={project ?? null} fps={fps} onGo={goTo} onFile={goToFile} onAsk={askAgent} onClose={() => setDialog(null)} />
+  );
+  const ghost = carried && !carried.drop?.track && (
+        <div className={`carried${carried.drop ? "" : " nowhere"}`} style={{ left: carried.x, top: carried.y }}>
+          {carriedName(carried.item)}
+        </div>
+      );
+  const toast = error && (
+        <div className="toast error" role="alert" onClick={() => setError(null)}>
+          {error}
+        </div>
+      ) || notice && (
+        <div className="toast" role="status" onClick={() => setNotice(null)}>
+          {notice}
+        </div>
+      );
+
+  // Nothing but the bar can be pressed while recording.
+  const cover = voicing && <div className="voice-cover" />;
+
+  if (panel)
+    return (
+      <div className="app solo" ref={root}>
+        {panel === "timeline" ? timelinePanel : panel === "inspector" ? inspectorPanel : panel === "script" ? scriptPage : mediaPanel}
+        {ghost}
+        {palette}
+        {cover}
+        {toast}
       </div>
+    );
+
+  return (
+    <div className="app" ref={root}>
+      {/* The window's title bar: drag it by its empty parts. */}
+      <header className="top" data-tauri-drag-region>
+        <span className="proj-name" data-tauri-drag-region>
+          {name}
+        </span>
+        {snapshot?.dirty && <i className="unsaved" role="img" aria-label="Unsaved changes" title="Unsaved changes" />}
+        <button className="format" onClick={() => setDialog("project")} disabled={onThumbnail(project)} title={onThumbnail(project) ? "The size YouTube asks for" : "Project settings: size and frame rate"}>
+          {onThumbnail(project) ? "1280×720 · thumbnail" : (resolution ?? "No media yet")}
+        </button>
+        <nav className="pages" role="tablist" aria-label="Pages">
+          {(["script", "edit"] as const).map((p) => (
+            <button key={p} role="tab" aria-selected={page === p} onClick={p === "script" ? showScript : () => setPage(p)} title={p === "script" && scriptAway ? "The script is in its own window" : undefined}>
+              {p === "script" ? "Script" : "Edit"}
+            </button>
+          ))}
+        </nav>
+        <div className="jobs" data-tauri-drag-region>
+          {useProxies && proxyWork && (
+            <span className="job" title="Making small copies of the footage so the preview plays smoothly">
+              Proxies: {proxyWork.count} to go
+              <span className="bar">
+                <i style={{ width: `${Math.floor(proxyWork.fraction * 100)}%` }} />
+              </span>
+            </span>
+          )}
+          {exporting !== null && (
+            <span className="job">
+              Exporting
+              <span className="bar">
+                <i style={{ width: `${Math.floor(exporting * 100)}%` }} />
+              </span>
+              {Math.floor(exporting * 100)}%<button onClick={() => invoke("export_cancel").catch(fail)}>Cancel</button>
+            </span>
+          )}
+          {exported && (
+            <span className="job">
+              <span className="dot ok" /> Exported {exported.count > 1 ? `${exported.count} shorts` : <>{exported.width > 0 && `${exported.width}×${exported.height} `}to {exported.path.split(/[\\/]/).pop()}{exported.subtitles && ", with an .srt file beside it"}</>}
+              <button onClick={() => revealItemInDir(exported.path).catch(fail)}>{finder}</button>
+              <button className="ghost" onClick={() => setExported(null)} aria-label="Dismiss">
+                ×
+              </button>
+            </span>
+          )}
+          {missing.size > 0 && (
+            <button
+              className="ghost warn"
+              onClick={() => {
+                setPage("edit");
+                if (away.includes("media")) openPanel("media");
+                else reveal("media");
+              }}
+              title="Show the project's files, to find the ones that have moved"
+            >
+              ⚠ {missing.size} missing file{missing.size > 1 ? "s" : ""}
+            </button>
+          )}
+          {proxyFailures.length > 0 && (
+            <button className="ghost warn" onClick={() => setSettings("Playback")} title={`Could not make proxies for ${proxyFailures.join("; ")}`}>
+              ⚠ {proxyFailures.length} without proxies
+            </button>
+          )}
+          <SpeechStatus speech={speech} onOpen={() => setSettings("Speech")} />
+        </div>
+        <button className="finder" onClick={() => setDialog("palette")} title="Find anything, or ask the agent (⌘K)" aria-label="Ask or find">
+          <Icon name="search" />
+          <span>Ask or find</span>
+          <kbd>⌘K</kbd>
+        </button>
+        <button className="ghost icon" onClick={undo} disabled={!snapshot?.undo} aria-label="Undo" title={snapshot?.undo ? `Undo ${snapshot.undo} (⌘Z)` : "Undo (⌘Z)"}>
+          <Icon name="undo" />
+        </button>
+        <button className="ghost icon" onClick={redo} disabled={!snapshot?.redo} aria-label="Redo" title={snapshot?.redo ? `Redo ${snapshot.redo} (⇧⌘Z)` : "Redo (⇧⌘Z)"}>
+          <Icon name="redo" />
+        </button>
+        <span className="divider" />
+        {page === "edit" && (
+          <button className="ghost icon" onClick={() => toggle("media")} aria-pressed={inFront("media")} aria-label="Media" title={away.includes("media") ? "The media is in its own window" : "Show or hide the project's files (⌥⌘1)"}>
+            <Icon name="bin" />
+          </button>
+        )}
+        <button
+          className="ghost icon"
+          onClick={() => toggle("agent")}
+          aria-pressed={agentShown}
+          aria-label="Agent"
+          title={agentDetached ? "The agent is in its own window" : changesets.length ? "Changes the agent proposed, waiting for you" : "Show or hide the agent (⌥⌘3)"}
+        >
+          <Icon name="chat" />
+          {changesets.length > 0 && <b className="count">{changesets.length}</b>}
+        </button>
+        {page === "edit" && (
+          <button className="ghost icon" onClick={() => toggle("inspector")} aria-pressed={inFront("inspector")} aria-label="Inspector" title={away.includes("inspector") ? "The inspector is in its own window" : "Show or hide the selected clips' settings (⌥⌘2)"}>
+            <Icon name="inspect" />
+          </button>
+        )}
+        {page === "edit" && <LayoutMenu now={arrangement} picked={moving} onPick={setMoving} onArrange={setArrangement} />}
+        <button className="ghost icon" onClick={() => setSettings("Appearance")} title="Settings (⌘,)" aria-label="Settings">
+          <Icon name="settings" />
+        </button>
+        <button className="primary" onClick={() => actions.export()} disabled={!hasClips || exporting !== null} title="Export (⌘E)">
+          Export
+        </button>
+      </header>
+
+      <Stage
+        tree={page === "edit" ? arrangement.tree : scriptTree(layout.side)}
+        gone={page === "edit" ? gone : agentShown ? [] : ["agent"]}
+        panes={[
+          ...(page === "script" ? [{ id: "script" as const, content: scriptPage }] : []),
+          { id: "media", content: mediaPanel },
+          { id: "viewer", className: "clear", content: viewer },
+          { id: "inspector", className: "side", content: inspectorPanel },
+          { id: "agent", className: "side", always: true, content: agentPanel },
+          { id: "timeline", content: timelinePanel },
+        ]}
+        onTree={(tree) => (page === "edit" ? setArrangement({ ...arrangement, tree }) : "sizes" in tree && resize("side", tree.sizes[1], true))}
+      />
 
       {page === "edit" && away.includes("timeline") && (
         <div className="timeline-away">
           The timeline is in its own window.
           <button onClick={() => pop("timeline")}>Bring it back</button>
         </div>
-      )}
-      {page === "edit" && !away.includes("timeline") && (
-        <>
-          <Splitter name="timeline" side="after" label="Resize the timeline" now={layout.timeline} onResize={resize} />
-          {timelinePanel}
-        </>
       )}
 
       {ghost}
