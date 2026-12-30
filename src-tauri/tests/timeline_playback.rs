@@ -94,6 +94,8 @@ impl Fixture {
             placement: Default::default(),
             grade: Default::default(),
             cut_out: None,
+            zooms: Vec::new(),
+            mount: None,
             title: None,
             card: None,
             scene: None,

@@ -178,6 +178,8 @@ fn the_timeline_shows_the_proxy_with_the_original_timing() {
         placement: Default::default(),
         grade: Default::default(),
         cut_out: None,
+        zooms: Vec::new(),
+        mount: None,
         title: None,
         card: None,
         scene: None,

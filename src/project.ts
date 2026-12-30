@@ -37,6 +37,10 @@ export type Clip = {
   /// Its subject is cut out of what is behind it, when it holds still. The
   /// outline is a part of the picture's height.
   cutOut?: { outline: number; color: string };
+  /// Where it moves in on its picture, in order; left out when it doesn't.
+  zooms?: Zoom[];
+  /// The background its picture is set on.
+  mount?: Mount;
   title?: Title;
   card?: Card;
   scene?: Scene;
@@ -50,6 +54,16 @@ export type Clip = {
   /// The script's cue it was made for.
   cue?: CueKey;
 };
+/// One move in on a picture and back out, `by` times larger (see zoom.rs).
+/// The times are the media's own, in flicks. It is on a place in the picture,
+/// from 0 to 1 across and down, or goes with the pointer.
+export type Zoom = { from: number; to: number; by: number; x: number; y: number; follow: boolean };
+/// What a picture is set on: nothing, two colours, or a still image.
+export type Ground = { kind: "none" } | { kind: "blend"; from: string; to: string } | { kind: "picture"; media: number };
+/// The free space around it as a part of the frame, how round its corners are
+/// as a part of its height, and how dark its shadow is.
+export type Mount = { ground: Ground; space: number; corners: number; shadow: number };
+export type MountChange = Partial<Mount>;
 /// See subtitles.rs: parts of media in their own time, in flicks.
 export type Stretch = { media: number; from: number; to: number };
 /// `words` are the media, when in it, and the word as it was heard.
@@ -319,6 +333,10 @@ export type Edit =
   /// of the video's own time.
   | { kind: "pickFrame"; clip: number; at: number }
   | { kind: "cutOut"; clips: number[]; on: boolean; outline?: number; color?: string }
+  /// All of the clips' zooms, in place of those they have.
+  | { kind: "setZooms"; clips: number[]; zooms: Zoom[] }
+  /// What is left out of `change` stays as it is.
+  | { kind: "mount"; clips: number[]; on: boolean; change?: MountChange }
   /// Puts a cut-out copy of a thumbnail's layer in front of everything.
   | { kind: "inFront"; clip: number }
   /// To `index` from the top.

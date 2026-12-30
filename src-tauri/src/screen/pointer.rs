@@ -122,6 +122,65 @@ pub fn read(path: &Path) -> io::Result<Vec<Moment>> {
     Ok(moments)
 }
 
+/// Where a recording's pointer went, for moving a zoom along with it: with
+/// each small move and sharp turn smoothed away.
+pub struct Trail(Vec<(f64, f64)>);
+
+impl Trail {
+    /// Places kept for each second.
+    const RATE: f64 = 30.0;
+    /// How much to either side of a moment is averaged for it, twice over,
+    /// seconds.
+    const REACH: f64 = 0.6;
+    /// Longer than any recording, seconds.
+    const LONGEST: f64 = 24.0 * 3600.0;
+
+    /// The one through `moments`, which are in order.
+    pub fn of(moments: &[Moment]) -> Trail {
+        let end = moments.last().map_or(0.0, |m| m.t.clamp(0.0, Self::LONGEST));
+        let count = if moments.is_empty() { 0 } else { (end * Self::RATE) as usize + 1 };
+        let mut next = 0;
+        let places = (0..count).map(|i| {
+            // It stays where it was last seen.
+            while next + 1 < moments.len() && moments[next + 1].t <= i as f64 / Self::RATE {
+                next += 1;
+            }
+            (moments[next].x.clamp(0.0, 1.0), moments[next].y.clamp(0.0, 1.0))
+        });
+        let places: Vec<_> = places.collect();
+        Trail(averaged(&averaged(&places)))
+    }
+
+    /// The place at second `t`, or at the end nearest it.
+    pub fn at(&self, t: f64) -> Option<(f64, f64)> {
+        let last = self.0.len().checked_sub(1)?;
+        let at = (t * Self::RATE).clamp(0.0, last as f64);
+        let (i, part) = (at as usize, at.fract());
+        let (a, b) = (self.0[i], self.0[(i + 1).min(last)]);
+        Some((a.0 + (b.0 - a.0) * part, a.1 + (b.1 - a.1) * part))
+    }
+}
+
+/// Each place averaged with those near it. Past its ends, it goes on as it
+/// starts and ends.
+fn averaged(places: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let reach = (Trail::REACH * Trail::RATE) as isize;
+    let at = |i: isize| places[i.clamp(0, places.len() as isize - 1) as usize];
+    let mut sum = (0.0, 0.0);
+    let mut out = Vec::with_capacity(places.len());
+    for i in 0..places.len() as isize {
+        if i == 0 {
+            sum = (-reach..=reach).map(at).fold(sum, |s, p| (s.0 + p.0, s.1 + p.1));
+        } else {
+            let (new, old) = (at(i + reach), at(i - reach - 1));
+            sum = (sum.0 + new.0 - old.0, sum.1 + new.1 - old.1);
+        }
+        let count = (2 * reach + 1) as f64;
+        out.push((sum.0 / count, sum.1 / count));
+    }
+    out
+}
+
 /// When the pointer set off for Stop, for a recording stopped with a click at
 /// `end`: the start of its last move without a pause.
 pub fn set_off(moments: &[Moment], end: f64) -> f64 {

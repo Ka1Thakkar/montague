@@ -21,13 +21,15 @@ use super::time::{Rate, Time};
 use super::grade::Grade;
 use super::title::{Color, Title};
 use super::transition::Transition;
+use super::zoom::{self, Mount, Zoom};
 
 /// 2 added scripts, 3 titles, whose clips have no media, 4 transitions,
 /// 5 speeds, 6 colour, 7 keyframes, 8 subtitles, 9 cards,
 /// 10 more kinds of them, 11 how they look, 12 their beats and cues,
 /// 13 scenes, 14 shorts, 15 whole pictures over a blurred copy, 16 the words
-/// of subtitles, 17 tracks lowered under the others, 18 thumbnails, and 19 cut-outs.
-pub const FORMAT_VERSION: u32 = 19;
+/// of subtitles, 17 tracks lowered under the others, 18 thumbnails, 19 cut-outs, and
+/// 20 zooms and backgrounds.
+pub const FORMAT_VERSION: u32 = 20;
 
 /// Ids fit in 53 bits so they survive a round trip through JavaScript
 /// numbers in the UI.
@@ -283,6 +285,13 @@ pub struct Clip {
     /// (see [`Project::cut_out`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cut_out: Option<CutOut>,
+    /// Where it moves in on a part of its picture, for footage and images: in
+    /// order, and none over another.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub zooms: Vec<Zoom>,
+    /// The background its picture is set on, for footage and images.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount: Option<Mount>,
     /// The words it shows, for a title, which has no media.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<Title>,
@@ -469,7 +478,7 @@ impl Clip {
 
     /// Whether it shows or plays anything of the file `media`.
     pub fn uses(&self, media: MediaId) -> bool {
-        self.media == media || self.photo() == Some(media) || self.scene.iter().any(|s| s.pictures().any(|p| p == media))
+        self.media == media || self.photo() == Some(media) || self.mount.and_then(|m| m.picture()) == Some(media) || self.scene.iter().any(|s| s.pictures().any(|p| p == media))
     }
 
     /// The media time shown at timeline time `t`, if the clip covers it.
@@ -632,7 +641,7 @@ impl Op {
     /// The op with every id it mentions passed through `f`.
     pub fn map_ids(self, f: &dyn Fn(u64) -> u64) -> Op {
         let media = |id: MediaId| MediaId(f(id.0));
-        let clip = |c: Clip| Clip { id: ClipId(f(c.id.0)), media: media(c.media), spoken: c.spoken.map(|s| s.map_media(&media)), card: c.card.map(|c| Card { picture: c.picture.map(media), beats: c.beats.into_iter().map(|b| b.map(|b| Beat { media: media(b.media), ..b })).collect(), ..c }), scene: c.scene.map(|s| Box::new(Scene { layers: s.layers.into_iter().map(|l| SceneLayer { media: l.media.map(media), ..l }).collect(), ..*s })), cue: c.cue.map(|k| CueKey { script: ScriptId(f(k.script.0)), ..k }), ..c };
+        let clip = |c: Clip| Clip { id: ClipId(f(c.id.0)), media: media(c.media), spoken: c.spoken.map(|s| s.map_media(&media)), mount: c.mount.map(|m| m.map_media(media)), card: c.card.map(|c| Card { picture: c.picture.map(media), beats: c.beats.into_iter().map(|b| b.map(|b| Beat { media: media(b.media), ..b })).collect(), ..c }), scene: c.scene.map(|s| Box::new(Scene { layers: s.layers.into_iter().map(|l| SceneLayer { media: l.media.map(media), ..l }).collect(), ..*s })), cue: c.cue.map(|k| CueKey { script: ScriptId(f(k.script.0)), ..k }), ..c };
         let subtitles = |s: Option<Subtitles>| s.map(|s| s.map_media(&media));
         let on_track = |t: Track| Track { id: TrackId(f(t.id.0)), clips: t.clips.into_iter().map(clip).collect(), subtitles: subtitles(t.subtitles), ..t };
         let short = |id: ShortId| ShortId(f(id.0));
@@ -684,6 +693,9 @@ pub enum EditError {
     BadRange(ClipId),
     BadTitle(ClipId),
     BadCard(ClipId),
+    /// A zoom or a background on what can't have one, or a background that
+    /// isn't a still image.
+    BadBackground(ClipId),
     WrongTrackKind { clip: ClipId, track: TrackId },
     /// Only titles go on the track with the subtitles.
     NotASubtitle(ClipId),
@@ -719,6 +731,7 @@ impl fmt::Display for EditError {
             EditError::BadCard(id) => write!(f, "{id} has a card that can't be drawn"),
             EditError::BadScene(why) => write!(f, "{why}"),
             EditError::WrongTrackKind { clip, track } => write!(f, "{clip}'s media has nothing to play on {track}"),
+            EditError::BadBackground(id) => write!(f, "{id} can't have that zoom or background"),
             EditError::NotASubtitle(_) => write!(f, "only subtitles go on the subtitles track"),
             EditError::BadTrackIndex(i) => write!(f, "no track position {i}"),
             EditError::BadLook => write!(f, "cards can't look like that"),
@@ -1008,9 +1021,20 @@ impl Project {
             || !clip.grade.valid()
             || clip.cut_out.is_some_and(|c| !(0.0..=CutOut::WIDEST).contains(&c.outline))
             || !clip.keys.valid()
+            || !zoom::valid(&clip.zooms)
+            || clip.mount.is_some_and(|m| !m.valid())
             || [clip.enter, clip.exit].iter().flatten().any(|t| !t.valid())
         {
             return Err(EditError::BadRange(clip.id));
+        }
+        if let Some(id) = clip.mount.and_then(|m| m.picture()) {
+            let picture = self.media.get(&id).ok_or(EditError::UnknownMedia(id))?;
+            if !picture.still || !picture.has_video {
+                return Err(EditError::BadBackground(clip.id));
+            }
+        }
+        if (clip.mount.is_some() || !clip.zooms.is_empty()) && (clip.is_drawn() || kind == TrackKind::Audio) {
+            return Err(EditError::BadBackground(clip.id));
         }
         let plays = match kind {
             TrackKind::Video => has_video,
@@ -1414,7 +1438,7 @@ mod tests {
     }
 
     fn clip(id: u64, media: MediaId, start: i64, source_in: i64, duration: i64) -> Clip {
-        Clip { id: ClipId(id), media, start: Time(start), source_in: Time(source_in), duration: Time(duration), sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), cut_out: None, title: None, card: None, scene: None, enter: None, exit: None, speed: Default::default(), keys: Default::default(), spoken: None, cue: None }
+        Clip { id: ClipId(id), media, start: Time(start), source_in: Time(source_in), duration: Time(duration), sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), cut_out: None, zooms: Vec::new(), mount: None, title: None, card: None, scene: None, enter: None, exit: None, speed: Default::default(), keys: Default::default(), spoken: None, cue: None }
     }
 
     #[test]

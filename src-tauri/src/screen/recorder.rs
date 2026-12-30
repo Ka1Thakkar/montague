@@ -13,6 +13,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use super::Options;
+use super::clicks;
 use super::capture::{self, Awake, Capture, Event, Picked, Picker, Presses};
 use super::movie::Movie;
 use super::pointer::{self, Area, Log};
@@ -593,8 +594,9 @@ fn place(app: &AppHandle, finished: &Finished, how: How, session: u64, on: Optio
     let screen = probe(&finished.files.screen)?;
     let voice = finished.voice.then(|| probe(&finished.files.voice)).transpose()?;
     // Reaching for Stop isn't part of what was to be shown.
+    let moments = pointer::read(&finished.files.pointer).unwrap_or_default();
     let until = match how {
-        How::Clicked => pointer::set_off(&pointer::read(&finished.files.pointer).unwrap_or_default(), finished.length),
+        How::Clicked => pointer::set_off(&moments, finished.length),
         How::Otherwise => finished.length,
     };
     let workspace = app.state::<Workspace>();
@@ -602,7 +604,7 @@ fn place(app: &AppHandle, finished: &Finished, how: How, session: u64, on: Optio
     if inner.session.id() != session || inner.session.project().on != on {
         return Err("another timeline was opened while recording".into());
     }
-    inner.session.add_recording(&screen, voice.as_ref(), until).map_err(|e| e.to_string())?;
+    inner.session.add_recording(&screen, voice.as_ref(), until, &clicks::zooms(&moments, until)).map_err(|e| e.to_string())?;
     inner.publish(app, true)
 }
 

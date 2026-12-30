@@ -23,6 +23,7 @@ pub mod thumbnail;
 pub mod time;
 pub mod title;
 pub mod transition;
+pub mod zoom;
 
 pub use model::{Clip, ClipId, CueClass, CueEntry, CueKey, CueKind, CueRef, Crop, CutOut, EditError, History, Level, Marker, MarkerId, Media, MediaId, Op, Placement, Project, ScriptDoc, ScriptId, Settings, Short, ShortId, Track, TrackId, TrackKind, Transaction};
 pub use look::{CardLook, CardLookChange, CardStyle};
@@ -35,4 +36,5 @@ pub use speed::Speed;
 pub use subtitles::{SaidWord, Spoken, Stretch, Subtitles};
 pub use time::{Rate, Time};
 pub use title::{Align, Color, Title, TitleChange, TitleStyle};
+pub use zoom::{Ground, Mount, MountChange, Zoom};
 pub use transition::{Direction, Passage, Transition, TransitionKind};

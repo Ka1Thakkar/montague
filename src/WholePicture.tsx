@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { posed } from "./keys";
 import { shapeOf, sizeIn, type Tried } from "./placement";
+import { spaced, zoomedAt } from "./zooms";
 import { usePlayback } from "./playback";
 import { isDrawn, playedAt, secs, type Clip, type Placement, type PlacementChange, type Project } from "./project";
 
@@ -41,11 +42,12 @@ export function WholePicture({
 }) {
   const time = usePlayback((p) => (p.playing ? null : p.time));
   const clip = time === null ? null : shownIn(project, chosen, time);
-  if (time === null || !clip) return null;
+  // Zoomed in on, what shows isn't where it is placed.
+  if (time === null || !clip || zoomedAt(clip, time, fps)) return null;
   const own = posed(clip, time, fps).placement;
   const placement = (tried?.clip === clip.id && tried.placement) || own;
   const [picture, frame] = [shapeOf(project, clip), project.settings.width / project.settings.height];
-  const { width, height } = sizeIn(placement.scale, picture, frame);
+  const { width, height } = sizeIn(placement.scale * spaced((tried?.clip === clip.id && tried.mount) || clip.mount), picture, frame);
   const media = project.media[String(clip.media)];
   // Nothing of it is outside the frame, or it's turned and no upright part
   // of it is what shows.

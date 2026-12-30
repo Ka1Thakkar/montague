@@ -7,6 +7,8 @@ import { Markers } from "./Markers";
 import { Recorded } from "./VoiceBar";
 import type { Span } from "./review";
 import type { Carried } from "./carry";
+import { hasZooms, ZoomLane } from "./ZoomLane";
+import type { Clicks, PickedZoom } from "./zooms";
 import { joins, passages, suits, type Join } from "./transitions";
 import { DUCK, isDrawn, baseName, Clip, clipName, sourceOut, speedName, speedOf, type Cut, type Edit, filled, FLICKS_PER_SECOND, markerTimes, type Media, Project, secs, Track } from "./project";
 
@@ -66,6 +68,10 @@ type Props = {
   onEdit: (edit: Edit) => void;
   /// A transition was clicked: the one at this end of this clip.
   onTransition: (clip: number, edge: "start" | "end") => void;
+  /// Where recordings are clicked, and the zoom picked.
+  clicks: Clicks;
+  zoom: PickedZoom | null;
+  onZoom: (zoom: PickedZoom | null) => void;
   /// Range marks, timeline seconds.
   marks: { in: number | null; out: number | null };
   /// The marker whose name is being typed.
@@ -362,7 +368,7 @@ const TrackHead = memo(function TrackHead({ track, onEdit }: { track: Track; onE
   );
 });
 
-export function Timeline({ project, duration, fps, selection, onSelect, onSeek, onEdit, onTransition, marks, naming, onNaming, fitKey, cuts, changes, picture, dropAt, dropping, tabs, tools, solo, onDetach, notice, recording }: Props) {
+export function Timeline({ project, duration, fps, selection, onSelect, onSeek, onEdit, onTransition, clicks, zoom, onZoom, marks, naming, onNaming, fitKey, cuts, changes, picture, dropAt, dropping, tabs, tools, solo, onDetach, notice, recording }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const [pps, setPps] = useState(50);
@@ -528,7 +534,10 @@ export function Timeline({ project, duration, fps, selection, onSelect, onSeek, 
   // and drag to scrub.
   const startScrub = (e: React.PointerEvent, clearSelection: boolean) => {
     if (e.button !== 0) return;
-    if (clearSelection && !(e.shiftKey || e.metaKey || e.ctrlKey)) onSelect(new Set());
+    if (clearSelection && !(e.shiftKey || e.metaKey || e.ctrlKey)) {
+      onSelect(new Set());
+      onZoom(null);
+    }
     const target = e.currentTarget as HTMLElement;
     target.setPointerCapture(e.pointerId);
     onSeek(timeAt(e.clientX));
@@ -562,6 +571,7 @@ export function Timeline({ project, duration, fps, selection, onSelect, onSeek, 
     (e: React.PointerEvent, clip: Clip, trackId: number, part: Part) => {
       if (e.button !== 0) return;
       e.preventDefault();
+      onZoom(null);
       const additive = e.shiftKey || e.metaKey || e.ctrlKey;
       if (part === "body") {
         // A click on a clip that is already selected keeps the selection,
@@ -705,7 +715,7 @@ export function Timeline({ project, duration, fps, selection, onSelect, onSeek, 
       window.addEventListener("pointercancel", cancel);
       window.addEventListener("keydown", key, true);
     },
-    [selection, pick, onSelect, project, pps, fps, onEdit],
+    [selection, pick, onSelect, onZoom, project, pps, fps, onEdit],
   );
 
   // Some room past the end, unless it all fits.
@@ -878,8 +888,8 @@ export function Timeline({ project, duration, fps, selection, onSelect, onSeek, 
         </div>
       );
     });
-    // startScrub reads pps, fps, duration, onSeek and onSelect.
-  }, [project, pps, selection, width, grab, drag, fps, duration, onSeek, onSelect, onEdit, onTransition, cuts, changes, picture, near, far, dropping]);
+    // startScrub reads pps, fps, duration, onSeek, onSelect and onZoom.
+  }, [project, pps, selection, width, grab, drag, fps, duration, onSeek, onSelect, onZoom, onEdit, onTransition, cuts, changes, picture, near, far, dropping]);
 
   return (
     <div className="tl-main">
@@ -925,6 +935,7 @@ export function Timeline({ project, duration, fps, selection, onSelect, onSeek, 
               {marks.out !== null && <span className="tl-mark out" />}
             </div>
           )}
+          {hasZooms(project, clicks) && <ZoomLane {...{ project, clicks, pps, fps, width, onSeek, onEdit }} first={near / pps} last={far / pps} picked={zoom} onPick={onZoom} />}
           {lanes}
           {recording !== undefined && <Recorded from={recording} pps={pps} left={HEAD} />}
           <div className="tl-playhead" ref={lineRef} style={{ left: HEAD }} />

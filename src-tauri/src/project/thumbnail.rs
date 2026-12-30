@@ -90,6 +90,8 @@ fn footage(project: &Project, media: &Media, at: Time) -> Clip {
         placement: Default::default(),
         grade: Default::default(),
         cut_out: None,
+        zooms: Vec::new(),
+        mount: None,
         title: None,
         card: None,
         scene: None,
@@ -117,7 +119,7 @@ fn shown_at(project: &Project, at: Time, frame: &Settings) -> Vec<Track> {
         .filter_map(|c| {
             let media = project.media.get(&c.media)?;
             let posed = c.posed(at);
-            Some(Clip { placement: posed.placement, grade: posed.grade, cut_out: project.cut_out(c).copied(), ..footage(project, media, c.media_at(at)) })
+            Some(Clip { placement: posed.placement, grade: posed.grade, cut_out: project.cut_out(c).copied(), zooms: c.zooms.clone(), mount: c.mount, ..footage(project, media, c.media_at(at)) })
         })
         .collect();
     let shape = |s: &Settings| f64::from(s.width) / f64::from(s.height);

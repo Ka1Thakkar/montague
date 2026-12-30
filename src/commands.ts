@@ -17,6 +17,8 @@ export const COMMANDS: [string, string, IconName, string?, string?][] = [
   ["nudge_right", "Nudge the selected clips a frame later", "forward", ".", "move right"],
   ["slip_left", "Slip the selected clips to a frame earlier", "back", "⌥,", "content source inside"],
   ["slip_right", "Slip the selected clips to a frame later", "forward", "⌥.", "content source inside"],
+  ["add_zoom", "Zoom in at the playhead", "search", undefined, "add punch in enlarge"],
+  ["zoom_on_clicks", "Zoom on clicks", "search", undefined, "screen recording auto automatic"],
   ["add_title", "Add a title", "text", "⌘T", "text words"],
   ["voice_over", "Record a voice-over", "speech", "⇧⌘R", "microphone narration narrate mic sound"],
   ["record_screen", "Record the screen", "screen", undefined, "capture window demo tutorial screencast"],

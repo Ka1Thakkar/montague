@@ -57,7 +57,9 @@ impl Framing {
             }
         };
         let keys = clip.keys.only(|p| p == Prop::Opacity || !Prop::PICTURE.contains(&p));
-        Clip { placement, keys, ..clip.clone() }
+        // One that fills the frame leaves nothing for a background.
+        let mount = clip.mount.filter(|_| self == Self::Whole);
+        Clip { placement, keys, mount, ..clip.clone() }
     }
 }
 

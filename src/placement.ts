@@ -5,7 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { position } from "./playback";
 import { useShared } from "./shared";
-import { isDrawn, type Clip, type Edit, type Grade, type GradeChange, type CardLook, type Placement, type PlacementChange, type Project } from "./project";
+import { isDrawn, type Clip, type Edit, type Grade, type GradeChange, type CardLook, type Mount, type Placement, type PlacementChange, type Project, type Zoom } from "./project";
 
 export const FILLING: Placement = { x: 0, y: 0, scale: 1, rotation: 0, opacity: 1, crop: { left: 0, top: 0, right: 0, bottom: 0 }, backdrop: false };
 export const SMALLEST = 0.01;
@@ -66,8 +66,8 @@ export function shapeOf(project: Project, clip: Clip) {
   return project.media[String(clip.media)]?.aspect ?? project.settings.width / project.settings.height;
 }
 
-/// A clip's placement or colours, as they'd be.
-export type Tried = { clip: number; placement?: Placement; grade?: Grade };
+/// A clip's placement, colours, zooms or background, as they'd be.
+export type Tried = { clip: number; placement?: Placement; grade?: Grade; zooms?: Zoom[]; mount?: Mount };
 
 /// A change being dragged or slid to: the preview draws it at once, and it
 /// becomes an edit, one step of undo, when let go.
@@ -75,12 +75,13 @@ export function usePlacing(project: Project | undefined, fail: (e: unknown) => v
   const [tried, setTried] = useShared<Tried | null>("tried", null);
   const due = useRef(0);
   const show = useCallback(
-    ({ clip, placement, grade }: Tried) => {
+    ({ clip, placement, grade, zooms, mount }: Tried) => {
       // The preview only needs the latest, once a frame.
       cancelAnimationFrame(due.current);
       due.current = requestAnimationFrame(() => {
-        // With neither, it goes back to how the project has it.
-        (grade ? invoke("preview_try_grade", { clip, grade }) : invoke("preview_try_placement", { clip, placement: placement ?? null })).catch(fail);
+        // With none, it goes back to how the project has it.
+        const [command, change] = grade ? (["preview_try_grade", { grade }] as const) : zooms ? (["preview_try_zooms", { zooms }] as const) : mount ? (["preview_try_mount", { mount }] as const) : (["preview_try_placement", { placement: placement ?? null }] as const);
+        invoke(command, { clip, ...change }).catch(fail);
       });
     },
     [fail],
@@ -99,6 +100,20 @@ export function usePlacing(project: Project | undefined, fail: (e: unknown) => v
     },
     [show, setTried],
   );
+  const attemptZooms = useCallback(
+    (clip: number, zooms: Zoom[] | null) => {
+      setTried(zooms && { clip, zooms });
+      show({ clip, zooms: zooms ?? undefined });
+    },
+    [show, setTried],
+  );
+  const attemptMount = useCallback(
+    (clip: number, mount: Mount | null) => {
+      setTried(mount && { clip, mount });
+      show({ clip, mount: mount ?? undefined });
+    },
+    [show, setTried],
+  );
   const finish = useCallback(
     async (edit: Edit & { clips: number[] }) => {
       cancelAnimationFrame(due.current);
@@ -114,5 +129,5 @@ export function usePlacing(project: Project | undefined, fail: (e: unknown) => v
   // The project changed some other way, such as an undo, mid-drag.
   useEffect(() => setTried(null), [project, setTried]);
   useEffect(() => () => cancelAnimationFrame(due.current), []);
-  return { tried, attempt, place, attemptGrade, grade };
+  return { tried, attempt, place, attemptGrade, grade, attemptZooms, attemptMount, finish };
 }
