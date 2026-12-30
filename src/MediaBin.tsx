@@ -70,6 +70,7 @@ export function MediaBin({
   onTransition,
   everyCut,
   onImport,
+  onRecord,
   onEdit,
   onPlace,
   onRelink,
@@ -88,6 +89,8 @@ export function MediaBin({
   /// What `every` would be.
   everyCut: string;
   onImport: () => void;
+  /// Records the screen, where that can be done.
+  onRecord?: () => void;
   onEdit: (edit: Edit) => void;
   onPlace: (media: number, how: "end" | "insert" | "over") => void;
   onRelink: (media: Media) => void;
@@ -192,6 +195,11 @@ export function MediaBin({
         <button className="ghost icon" onClick={onImport} aria-label="Add files to the project" title="Add files to the project, without putting them on the timeline">
           <Icon name="plus" />
         </button>
+        {onRecord && (
+          <button className="ghost icon" onClick={onRecord} aria-label="Record the screen" title="Record the screen">
+            <Icon name="screen" />
+          </button>
+        )}
       </div>
       <div className="bin-list" ref={list} role="listbox" aria-label="Files" onPointerDown={(e) => e.target === e.currentTarget && setPicked(null)}>
         {files.length === 0 ? <p className="faint">Files you add show up here.</p> : !listed.length && <p className="faint">No file has that in its name.</p>}

@@ -578,7 +578,10 @@ pub fn menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         .item(&item("import", "Import Media…", Some("CmdOrCtrl+I"))?)
         .item(&item("import_on_top", "Add on Top at Playhead…", Some("CmdOrCtrl+Shift+I"))?)
         .item(&item("add_title", "Add Title at Playhead", Some("CmdOrCtrl+T"))?)
-        .item(&item("voice_over", "Record Voice-over…", Some("CmdOrCtrl+Shift+R"))?)
+        .item(&item("voice_over", "Record Voice-over…", Some("CmdOrCtrl+Shift+R"))?);
+    #[cfg(target_os = "macos")]
+    let file = file.item(&item("record_screen", "Record Screen…", None)?);
+    let file = file
         .item(&item("new_thumbnail", "New Thumbnail from This Frame", None)?)
         .item(&item("export", "Export…", Some("CmdOrCtrl+E"))?)
         .separator()

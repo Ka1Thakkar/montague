@@ -639,6 +639,16 @@ impl Draft {
         let index = if kind == TrackKind::Video { edit::top(&self.project) } else { self.project.tracks.len() };
         self.add_track(kind, next_track_name(&self.project, kind), index)
     }
+
+    /// The first audio track that can be heard and has room between `start`
+    /// and `end`, or a new one.
+    fn track_to_hear(&mut self, start: Time, end: Time) -> Result<TrackId, EditError> {
+        let free = |t: &&Track| t.kind == TrackKind::Audio && !t.locked && !t.muted && t.clips.iter().all(|c| c.end() <= start || c.start >= end);
+        match self.project.tracks.iter().find(free) {
+            Some(t) => Ok(t.id),
+            None => self.add_track(TrackKind::Audio, next_track_name(&self.project, TrackKind::Audio), self.project.tracks.len()),
+        }
+    }
 }
 
 /// "V2", "A3": one more than the tracks of that kind already there.
@@ -965,16 +975,53 @@ impl Session {
             return Err(SessionError::Nothing("the recording is too short to use"));
         }
         let media = draft.add_file(file)?;
-        let free = |t: &&Track| t.kind == TrackKind::Audio && !t.locked && !t.muted && t.clips.iter().all(|c| c.end() <= start || c.start >= start + duration);
-        let track = match draft.project.tracks.iter().find(free) {
-            Some(t) => t.id,
-            None => draft.add_track(TrackKind::Audio, next_track_name(&self.project, TrackKind::Audio), self.project.tracks.len())?,
-        };
+        let track = draft.track_to_hear(start, start + duration)?;
         let Op::AddClip { clip, .. } = edit::append(&draft.project, track, media)? else { unreachable!("append builds AddClip") };
         let id = clip.id;
         draft.apply([Op::AddClip { track, clip: Clip { start, source_in, duration, ..clip } }])?;
         self.commit("Record Voice-over", draft.ops)?;
         Ok(id)
+    }
+
+    /// Adds a recording of the screen at the end of the timeline, and the
+    /// `voice` recorded with it on an audio track beneath. The clips stop at
+    /// second `until` of it; the files may go on. A screen's shape isn't
+    /// often a video's, so unlike an import it leaves the project's size.
+    pub fn add_recording(&mut self, screen: &Probe, voice: Option<&Probe>, until: f64) -> Result<(), SessionError> {
+        if !until.is_finite() {
+            return Err(SessionError::Nothing("times must be seconds on a timeline"));
+        }
+        if self.project.on_thumbnail() {
+            let files: Vec<Probe> = [Some(screen), voice].into_iter().flatten().cloned().collect();
+            return self.import_unplaced(&files);
+        }
+        let mut draft = Draft::new(&self.project);
+        let empty = draft.project.tracks.iter().all(|t| t.clips.is_empty());
+        if empty && !self.project.settings.chosen {
+            let settings = Settings { rate: Rate::from_fps(screen.fps), ..draft.project.settings.clone() };
+            draft.apply([Op::SetSettings { settings }])?;
+        }
+        let rate = draft.project.settings.rate;
+        let cut = |file: &Probe, end: Time| Time::from_frames(file.duration.min(end).frames(rate), rate);
+        let media = draft.add_file(screen)?;
+        let track = draft.first_track(TrackKind::Video)?;
+        let Op::AddClip { clip, .. } = edit::append(&draft.project, track, media)? else { unreachable!("append builds AddClip") };
+        let start = clip.start;
+        let duration = cut(screen, Time::from_secs_f64(until));
+        if duration <= Time::ZERO {
+            return Err(SessionError::Nothing("the recording is too short to use"));
+        }
+        draft.apply([Op::AddClip { track, clip: Clip { start, duration, ..clip } }])?;
+        if let Some(voice) = voice {
+            let media = draft.add_file(voice)?;
+            let length = cut(voice, duration);
+            let track = draft.track_to_hear(start, start + length)?;
+            if length > Time::ZERO {
+                let Op::AddClip { clip, .. } = edit::append(&draft.project, track, media)? else { unreachable!("append builds AddClip") };
+                draft.apply([Op::AddClip { track, clip: Clip { start, duration: length, ..clip } }])?;
+            }
+        }
+        self.commit("Record Screen", draft.ops)
     }
 
     /// Reads media from other files, such as where they have moved to. The
