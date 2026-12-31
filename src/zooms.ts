@@ -3,7 +3,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { FLICKS_PER_SECOND, isDrawn, playedAt, shownAt, sourceOut, speedOf, type Clip, type Edit, type Ground, type Mount, type Project, type Track, type Zoom } from "./project";
+import { FLICKS_PER_SECOND, isDrawn, playedAt, shownAt, sourceOut, speedOf, type Clip, type Cursor, type Edit, type Ground, type Mount, type Project, type Track, type Zoom } from "./project";
 
 /// How much a zoom can enlarge, and what a new one does.
 export const LEAST = 1.1;
@@ -20,6 +20,9 @@ export const SHORTEST = 0.4;
 export type Click = { t: number; x: number; y: number };
 /// Those of the project's recordings, by their media. Other files aren't there.
 export type Clicks = Map<number, Click[]>;
+/// The recordings the pointer was left out of, by their media: it is drawn
+/// over them.
+export type Pointed = Set<number>;
 /// The zoom picked on the timeline: which of a clip's.
 export type PickedZoom = { clip: number; index: number };
 
@@ -31,6 +34,8 @@ export const GROUNDS = [
 ] as const;
 const [[, from, to]] = GROUNDS;
 export const MOUNT: Mount = { ground: { kind: "blend", from, to }, space: 0.06, corners: 0.025, shadow: 0.5 };
+/// How the pointer is drawn. Mirrors `Cursor::default` in cursor.rs.
+export const CURSOR: Cursor = { shown: true, size: 1.6, smooth: 0.5, clicks: true, hides: false };
 export const sameGround = (a: Ground, b: Ground) => a.kind === b.kind && (a.kind !== "blend" || b.kind !== "blend" || (a.from === b.from && a.to === b.to)) && (a.kind !== "picture" || b.kind !== "picture" || a.media === b.media);
 
 /// Whether a clip can be zoomed in on and set on a background.
@@ -109,9 +114,12 @@ export function withNew(project: Project, clip: Clip, at: number, fps: number, c
   return { zooms: [...zooms.slice(0, index), made, ...zooms.slice(index)], index };
 }
 
-/// Where the project's recordings are clicked.
-export function useClicks(project: Project | undefined): Clicks {
-  const [known, setKnown] = useState<Record<string, Click[] | null>>({});
+type Known = { clicks: Click[]; drawn: boolean };
+
+/// Where the project's recordings are clicked, and which are without the
+/// pointer.
+export function useRecordings(project: Project | undefined): { clicks: Clicks; pointed: Pointed } {
+  const [known, setKnown] = useState<Record<string, Known | null>>({});
   const files = useMemo(() => {
     if (!project) return [];
     const used = new Set(project.tracks.filter((t) => t.kind === "video").flatMap((t) => t.clips.map((c) => c.media)));
@@ -123,12 +131,18 @@ export function useClicks(project: Project | undefined): Clicks {
     for (const m of files) {
       const name = `${m.id} ${m.path}`;
       if (name in known) continue;
-      invoke<Click[] | null>("screen_clicks", { media: m.id }).then(
-        (clicks) => current && setKnown((k) => ({ ...k, [name]: clicks ?? null })),
+      invoke<Known | null>("screen_clicks", { media: m.id }).then(
+        (found) => current && setKnown((k) => ({ ...k, [name]: found ?? null })),
         () => {},
       );
     }
     return () => void (current = false);
   }, [key]);
-  return useMemo(() => new Map(files.flatMap((m) => (known[`${m.id} ${m.path}`] ? [[m.id, known[`${m.id} ${m.path}`]!] as const] : []))), [key, known]);
+  return useMemo(() => {
+    const found = files.flatMap((m) => {
+      const what = known[`${m.id} ${m.path}`];
+      return what ? [[m.id, what] as const] : [];
+    });
+    return { clicks: new Map(found.map(([id, what]) => [id, what.clicks])), pointed: new Set(found.filter(([, what]) => what.drawn).map(([id]) => id)) };
+  }, [key, known]);
 }

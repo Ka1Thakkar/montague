@@ -41,6 +41,8 @@ export type Clip = {
   zooms?: Zoom[];
   /// The background its picture is set on.
   mount?: Mount;
+  /// How the pointer is drawn over a recording; left out when it is as usual.
+  cursor?: Cursor;
   title?: Title;
   card?: Card;
   scene?: Scene;
@@ -64,6 +66,10 @@ export type Ground = { kind: "none" } | { kind: "blend"; from: string; to: strin
 /// as a part of its height, and how dark its shadow is.
 export type Mount = { ground: Ground; space: number; corners: number; shadow: number };
 export type MountChange = Partial<Mount>;
+/// The pointer over a recording that is without it: how many times its real
+/// size, how smoothly it moves from 0 to 1, whether its clicks show, and
+/// whether it goes while it rests (see cursor.rs).
+export type Cursor = { shown: boolean; size: number; smooth: number; clicks: boolean; hides: boolean };
 /// See subtitles.rs: parts of media in their own time, in flicks.
 export type Stretch = { media: number; from: number; to: number };
 /// `words` are the media, when in it, and the word as it was heard.
@@ -337,6 +343,7 @@ export type Edit =
   | { kind: "setZooms"; clips: number[]; zooms: Zoom[] }
   /// What is left out of `change` stays as it is.
   | { kind: "mount"; clips: number[]; on: boolean; change?: MountChange }
+  | { kind: "setCursor"; clips: number[]; change: Partial<Cursor> }
   /// Puts a cut-out copy of a thumbnail's layer in front of everything.
   | { kind: "inFront"; clip: number }
   /// To `index` from the top.

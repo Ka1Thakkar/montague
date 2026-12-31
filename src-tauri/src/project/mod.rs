@@ -3,6 +3,7 @@
 //! change is an [`Op`] with an inverse. Independent of Tauri, so it is tested
 //! headless.
 
+pub mod cursor;
 pub mod beats;
 pub mod card;
 pub mod look;
@@ -36,5 +37,6 @@ pub use speed::Speed;
 pub use subtitles::{SaidWord, Spoken, Stretch, Subtitles};
 pub use time::{Rate, Time};
 pub use title::{Align, Color, Title, TitleChange, TitleStyle};
+pub use cursor::{Cursor, CursorChange};
 pub use zoom::{Ground, Mount, MountChange, Zoom};
 pub use transition::{Direction, Passage, Transition, TransitionKind};

@@ -2,16 +2,17 @@
 //! recorder: the picker for a screen or a window, and the stream of one.
 
 use std::ptr::NonNull;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use ffmpeg_next::format::Pixel;
 use ffmpeg_next::frame;
-use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
-use objc2::{AnyThread, DefinedClass, define_class, msg_send};
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
+use objc2::{AnyThread, ClassType, DefinedClass, define_class, msg_send, sel};
+use objc2_app_kit::NSCursor;
 use objc2_core_audio_types::AudioBufferList;
 use objc2_core_foundation::{CFDictionary, CFString, CGRect};
 use objc2_core_graphics::{CGEvent, CGEventSource, CGEventSourceStateID, CGEventType, CGRectMakeWithDictionaryRepresentation, kCGColorSpaceSRGB};
@@ -27,7 +28,7 @@ use objc2_screen_capture_kit::{
 };
 
 use super::movie::{FPS, SAMPLE_RATE};
-use super::pointer::{Area, Button};
+use super::pointer::{Area, Button, Shape};
 
 /// The largest picture the Mac's own H.264 encoder takes.
 const WIDEST: f64 = 4096.0;
@@ -50,6 +51,12 @@ impl Picked {
         // SAFETY: plain getters, there since macOS 14.
         let (rect, scale) = unsafe { (self.0.contentRect(), f64::from(self.0.pointPixelScale())) };
         fit(rect.size.width * scale, rect.size.height * scale)
+    }
+
+    /// How large a point of the screen is, as a part of its height.
+    pub fn point(&self) -> f64 {
+        // SAFETY: as above.
+        1.0 / unsafe { self.0.contentRect() }.size.height.max(1.0)
     }
 
     fn area(&self) -> Area {
@@ -226,7 +233,8 @@ impl Capture {
             settings.setColorMatrix(&CFString::from_static_str("ITU_R_709_2"));
             settings.setColorSpaceName(kCGColorSpaceSRGB);
             settings.setScalesToFit(true);
-            settings.setShowsCursor(true);
+            // It is drawn from the pointer file (see pointer.rs).
+            settings.setShowsCursor(false);
             settings.setIgnoreShadowsSingleWindow(true);
             settings.setShouldBeOpaque(true);
             settings.setQueueDepth(8);
@@ -392,6 +400,55 @@ pub fn pointer() -> (f64, f64) {
     (at.x, at.y)
 }
 
+/// What the pointer looks like now; `None` when macOS doesn't tell, as Apple
+/// says a later one won't.
+pub fn shape() -> Option<Shape> {
+    // Threads that aren't the system's have no pool of their own.
+    autoreleasepool(|_| {
+        #[allow(deprecated)]
+        let now = NSCursor::currentSystemCursor()?;
+        let look = look(&now);
+        if look.0 <= 1.0 {
+            return Some(Shape::Hidden);
+        }
+        // An app gives its own copy, so by size and by the place that points,
+        // which are different for each of these.
+        static KNOWN: OnceLock<Vec<(Shape, Look)>> = OnceLock::new();
+        let known = KNOWN.get_or_init(|| {
+            // Asked for so that one macOS doesn't have is none, not a panic,
+            // which would end the pointer's file there.
+            let named = |shape: Shape, name: Sel| {
+                // SAFETY: they are all getters of the class, or missing.
+                let there: bool = unsafe { msg_send![NSCursor::class(), respondsToSelector: name] };
+                // SAFETY: as above, and they give a cursor or null.
+                let cursor: Option<Retained<NSCursor>> = if there { unsafe { msg_send![NSCursor::class(), performSelector: name] } } else { None };
+                cursor.map(|c| (shape, self::look(&c)))
+            };
+            [
+                named(Shape::Text, sel!(IBeamCursor)),
+                named(Shape::Hand, sel!(pointingHandCursor)),
+                named(Shape::Grab, sel!(closedHandCursor)),
+                named(Shape::Grab, sel!(openHandCursor)),
+                named(Shape::Cross, sel!(crosshairCursor)),
+                named(Shape::Across, sel!(resizeLeftRightCursor)),
+                named(Shape::Down, sel!(resizeUpDownCursor)),
+            ]
+            .into_iter()
+            .flatten()
+            .collect()
+        });
+        Some(known.iter().find(|(_, l)| *l == look).map_or(Shape::Arrow, |(shape, _)| *shape))
+    })
+}
+
+/// A cursor's width and height, and the place in it that points.
+type Look = (f64, f64, f64, f64);
+
+fn look(c: &NSCursor) -> Look {
+    let (size, hot) = (c.image().size(), c.hotSpot());
+    (size.width, size.height, hot.x, hot.y)
+}
+
 /// Counts presses of the mouse's buttons. Only how many there were is asked
 /// for, which needs no permission, and none are missed between looks.
 pub struct Presses([u32; 2]);
@@ -462,5 +519,18 @@ mod tests {
         let (x, y) = pointer();
         assert!(x.is_finite() && y.is_finite());
         assert!(Presses::new().since().len() < 5);
+    }
+
+    #[test]
+    #[ignore = "needs a screen, and somebody to move the pointer about"]
+    fn what_the_pointer_looks_like() {
+        // SAFETY: the getter of the app there is in every process with windows,
+        // without which macOS has no text pointer to compare with.
+        let _: Retained<AnyObject> = unsafe { msg_send![objc2::class!(NSApplication), sharedApplication] };
+        for _ in 0..20 {
+            let from = Instant::now();
+            println!("{:?} in {:?}", shape(), from.elapsed());
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 }

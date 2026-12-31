@@ -33,6 +33,8 @@ const MOST_WAITING: usize = 12;
 const BEHIND: Duration = Duration::from_millis(400);
 /// Between looks at the pointer.
 const LOOK: Duration = Duration::from_millis(8);
+/// How many of those go by between looks at its shape, which take longer.
+const SHAPE_EVERY: u32 = 4;
 const TRAY: &str = "recording";
 
 /// The recording there is, if any.
@@ -246,7 +248,7 @@ fn begin(app: &AppHandle, options: &Options, off: &AtomicBool, picked: &Picked, 
     // The microphone and the screen are on before the count is over, so
     // nothing is missing at the start.
     let voice = options.voice.then(|| Beside::open(options.input.clone(), files.raw.clone())).transpose()?;
-    let log = Log::start(&files.pointer, size.0, size.1).map_err(|e| format!("couldn't write {}: {e}", files.pointer.display()))?;
+    let log = Log::start(&files.pointer, size.0, size.1, Some(picked.point())).map_err(|e| format!("couldn't write {}: {e}", files.pointer.display()))?;
     let movie = Movie::start(&files.screen, size.0, size.1, options.sound).map_err(|e| format!("couldn't write {}: {e}", files.screen.display()))?;
     let area = Arc::new(Mutex::new(None));
     let writing = Writing::start(app, movie, area.clone())?;
@@ -428,11 +430,16 @@ impl Watching {
                 move || {
                     let mut presses = Presses::new();
                     let mut flushed = Instant::now();
+                    let mut looks = 0;
                     while !stop.load(Ordering::Acquire) {
                         let clicks = presses.since();
                         let area = *area.lock().unwrap_or_else(|e| e.into_inner());
                         let mut written = match area.and_then(|a| a.place(capture::pointer())) {
-                            Some(at) => log.at(zero.elapsed().as_secs_f64(), at, &clicks),
+                            Some(at) => {
+                                let shape = if looks % SHAPE_EVERY == 0 { capture::shape() } else { None };
+                                looks = looks.wrapping_add(1);
+                                log.at(zero.elapsed().as_secs_f64(), at, &clicks, shape)
+                            }
                             None => Ok(()),
                         };
                         if flushed.elapsed() > Duration::from_secs(1) {

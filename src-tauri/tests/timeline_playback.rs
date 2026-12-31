@@ -96,6 +96,7 @@ impl Fixture {
             cut_out: None,
             zooms: Vec::new(),
             mount: None,
+            cursor: Default::default(),
             title: None,
             card: None,
             scene: None,

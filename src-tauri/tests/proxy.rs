@@ -180,6 +180,7 @@ fn the_timeline_shows_the_proxy_with_the_original_timing() {
         cut_out: None,
         zooms: Vec::new(),
         mount: None,
+        cursor: Default::default(),
         title: None,
         card: None,
         scene: None,

@@ -22,14 +22,15 @@ use super::grade::Grade;
 use super::title::{Color, Title};
 use super::transition::Transition;
 use super::zoom::{self, Mount, Zoom};
+use super::cursor::Cursor;
 
 /// 2 added scripts, 3 titles, whose clips have no media, 4 transitions,
 /// 5 speeds, 6 colour, 7 keyframes, 8 subtitles, 9 cards,
 /// 10 more kinds of them, 11 how they look, 12 their beats and cues,
 /// 13 scenes, 14 shorts, 15 whole pictures over a blurred copy, 16 the words
-/// of subtitles, 17 tracks lowered under the others, 18 thumbnails, 19 cut-outs, and
-/// 20 zooms and backgrounds.
-pub const FORMAT_VERSION: u32 = 20;
+/// of subtitles, 17 tracks lowered under the others, 18 thumbnails, 19 cut-outs,
+/// 20 zooms and backgrounds, and 21 drawn cursors.
+pub const FORMAT_VERSION: u32 = 21;
 
 /// Ids fit in 53 bits so they survive a round trip through JavaScript
 /// numbers in the UI.
@@ -292,6 +293,9 @@ pub struct Clip {
     /// The background its picture is set on, for footage and images.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mount: Option<Mount>,
+    /// How the pointer is drawn over it, for a recording made without it.
+    #[serde(default, skip_serializing_if = "Cursor::is_usual")]
+    pub cursor: Cursor,
     /// The words it shows, for a title, which has no media.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<Title>,
@@ -1023,6 +1027,7 @@ impl Project {
             || !clip.keys.valid()
             || !zoom::valid(&clip.zooms)
             || clip.mount.is_some_and(|m| !m.valid())
+            || !clip.cursor.valid()
             || [clip.enter, clip.exit].iter().flatten().any(|t| !t.valid())
         {
             return Err(EditError::BadRange(clip.id));
@@ -1438,7 +1443,7 @@ mod tests {
     }
 
     fn clip(id: u64, media: MediaId, start: i64, source_in: i64, duration: i64) -> Clip {
-        Clip { id: ClipId(id), media, start: Time(start), source_in: Time(source_in), duration: Time(duration), sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), cut_out: None, zooms: Vec::new(), mount: None, title: None, card: None, scene: None, enter: None, exit: None, speed: Default::default(), keys: Default::default(), spoken: None, cue: None }
+        Clip { id: ClipId(id), media, start: Time(start), source_in: Time(source_in), duration: Time(duration), sound: true, level: Default::default(), placement: Default::default(), grade: Default::default(), cut_out: None, zooms: Vec::new(), mount: None, cursor: Default::default(), title: None, card: None, scene: None, enter: None, exit: None, speed: Default::default(), keys: Default::default(), spoken: None, cue: None }
     }
 
     #[test]

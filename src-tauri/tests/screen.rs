@@ -178,7 +178,7 @@ fn a_recording_that_was_never_finished_can_be_opened() {
 }
 
 fn moment(t: f64, x: f64, click: Option<Button>) -> Moment {
-    Moment { t, x, y: 0.5, click }
+    Moment { t, x, y: 0.5, click, shape: None }
 }
 
 #[test]
@@ -186,12 +186,12 @@ fn the_pointer_is_noted_when_it_moves_or_clicks() {
     let dir = folder("screen-pointer");
     let path = pointer::beside(&dir.join("Screen 1.mp4"));
     assert_eq!(path, dir.join("Screen 1.pointer.jsonl"));
-    let mut log = Log::start(&path, 320, 200).unwrap();
-    log.at(0.0, (0.1, 0.5), &[]).unwrap();
-    log.at(0.1, (0.1, 0.5), &[]).unwrap();
-    log.at(0.2, (0.2, 0.5), &[]).unwrap();
-    log.at(0.3, (0.2, 0.5), &[Button::Left]).unwrap();
-    log.at(0.4, (1.5, 0.5), &[Button::Right]).unwrap();
+    let mut log = Log::start(&path, 320, 200, None).unwrap();
+    log.at(0.0, (0.1, 0.5), &[], None).unwrap();
+    log.at(0.1, (0.1, 0.5), &[], None).unwrap();
+    log.at(0.2, (0.2, 0.5), &[], None).unwrap();
+    log.at(0.3, (0.2, 0.5), &[Button::Left], None).unwrap();
+    log.at(0.4, (1.5, 0.5), &[Button::Right], None).unwrap();
     drop(log);
     let all = [moment(0.0, 0.1, None), moment(0.2, 0.2, None), moment(0.3, 0.2, Some(Button::Left)), moment(0.4, 1.5, None), moment(0.4, 1.5, Some(Button::Right))];
     assert_eq!(pointer::read(&path).unwrap(), all);
@@ -199,7 +199,7 @@ fn the_pointer_is_noted_when_it_moves_or_clicks() {
     let text = std::fs::read_to_string(&path).unwrap();
     std::fs::write(&path, &text[..text.len() - 10]).unwrap();
     assert_eq!(pointer::read(&path).unwrap(), all[..4]);
-    assert!(Log::start(&path, 320, 200).is_err(), "it never writes over one");
+    assert!(Log::start(&path, 320, 200, None).is_err(), "it never writes over one");
 }
 
 #[test]
@@ -293,6 +293,6 @@ fn recordings_are_previewed_as_they_are() {
         last.unwrap()
     };
     assert_eq!(status("without"), Status::Ready, "any other file this size has one");
-    drop(Log::start(&pointer::beside(&path), 960, 600).unwrap());
+    drop(Log::start(&pointer::beside(&path), 960, 600, None).unwrap());
     assert_eq!(status("with"), Status::NotNeeded);
 }

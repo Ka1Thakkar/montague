@@ -17,6 +17,7 @@ pub mod cutout;
 pub mod scenes;
 pub mod decode;
 pub mod frames;
+mod cursor;
 mod ground;
 pub mod timeline_audio;
 pub mod timeline_video;
@@ -41,7 +42,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use audio::Volume;
 use player::PlayerCmd;
 
-use crate::project::{ClipId, Color, Grade, Mount, Placement, Zoom, zoom};
+use crate::project::{ClipId, Color, Cursor, Grade, Mount, Placement, Zoom, zoom};
 
 pub struct Plane {
     pub data: Vec<u8>,
@@ -138,6 +139,7 @@ pub enum Trying {
     Grade(Grade),
     Zooms(Vec<Zoom>),
     Mount(Mount),
+    Cursor(Cursor),
 }
 
 /// What a transition does to a layer, besides moving or fading it.
@@ -629,6 +631,15 @@ pub fn preview_try_zooms(preview: State<'_, Preview>, clip: ClipId, zooms: Optio
         return Err("a zoom must be made of numbers".into());
     }
     preview.send(PlayerCmd::Try(zooms.map(|z| (clip, Trying::Zooms(zoom::settled(&z))))))
+}
+
+/// As [`preview_try_placement`], for how the pointer is drawn.
+#[tauri::command]
+pub fn preview_try_cursor(preview: State<'_, Preview>, clip: ClipId, cursor: Option<Cursor>) -> Result<(), String> {
+    if cursor.is_some_and(|c| !c.is_finite()) {
+        return Err("a cursor must be made of numbers".into());
+    }
+    preview.send(PlayerCmd::Try(cursor.map(|c| (clip, Trying::Cursor(c.clamped())))))
 }
 
 /// As [`preview_try_placement`], for the background a clip is set on.
