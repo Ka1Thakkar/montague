@@ -1,10 +1,11 @@
-// The gaps between panels, dragged to resize them.
+// The gaps between the parts of the Script page, dragged to resize them. For
+// those between panels, see Stage.tsx.
 
 import { useCallback, useLayoutEffect, useRef, type RefObject } from "react";
 import { usePref } from "./prefs";
 
 /// Each panel's size, px: as it starts, the least and the most.
-const SIZES = { media: [272, 220, 520], side: [340, 280, 620], timeline: [340, 170, 760], scripts: [210, 140, 420], cues: [320, 200, 560] } as const;
+const SIZES = { side: [340, 240, 620], scripts: [210, 140, 420], cues: [320, 200, 560] } as const;
 export type Sized = keyof typeof SIZES;
 /// Sent to the window when panels may have moved.
 export const PANELS = "panels";
@@ -23,7 +24,7 @@ function parse(raw: string | null): Layout {
   return Object.fromEntries(NAMES.map((n) => [n, fit(n, Number(saved[n]) || SIZES[n][0])])) as Layout;
 }
 
-/// The panels' sizes, set on `root` as --media, --side and so on.
+/// The panels' sizes, set on `root` as --scripts, --cues and so on.
 export function useLayout(root: RefObject<HTMLElement | null>) {
   const [layout, save] = usePref("montague.layout", parse, JSON.stringify);
   const latest = useRef(layout);
@@ -48,9 +49,7 @@ export function useLayout(root: RefObject<HTMLElement | null>) {
     },
     [show, save],
   );
-  /// Every panel's size at once, those left out as they start.
-  const arrange = useCallback((sizes: Partial<Layout>) => save(parse(JSON.stringify(sizes))), [save]);
-  return { layout, resize, arrange };
+  return { layout, resize };
 }
 
 /// The gap beside the panel `name`, which is `side` of it. Double-click for
@@ -69,22 +68,21 @@ export function Splitter({
   now: number;
   onResize: (name: Sized, size: number, keep: boolean) => void;
 }) {
-  const across = name === "timeline";
   const root = useRef<HTMLDivElement>(null);
   const size = () => {
     const panel = side === "before" ? root.current?.previousElementSibling : root.current?.nextElementSibling;
     const box = panel?.getBoundingClientRect();
-    return box ? (across ? box.height : box.width) : SIZES[name][0];
+    return box ? box.width : SIZES[name][0];
   };
   const toward = side === "before" ? 1 : -1;
   const grab = (e: React.PointerEvent) => {
     if (e.button !== 0) return;
     e.preventDefault();
     const el = root.current!;
-    const [from, start] = [across ? e.clientY : e.clientX, size()];
+    const [from, start] = [e.clientX, size()];
     let to = start;
     const move = (m: PointerEvent) => {
-      to = start + ((across ? m.clientY : m.clientX) - from) * toward;
+      to = start + (m.clientX - from) * toward;
       onResize(name, to, false);
     };
     const done = () => {
@@ -97,8 +95,8 @@ export function Splitter({
     el.addEventListener("lostpointercapture", done);
   };
   const key = (e: React.KeyboardEvent) => {
-    const by = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 }[e.key];
-    if (!by || across !== (e.key === "ArrowUp" || e.key === "ArrowDown")) return;
+    const by = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+    if (!by) return;
     e.preventDefault();
     e.stopPropagation();
     onResize(name, size() + by * toward * (e.shiftKey ? 40 : 10), true);
@@ -106,10 +104,10 @@ export function Splitter({
   return (
     <div
       ref={root}
-      className={across ? "splitter across" : "splitter"}
+      className="splitter"
       role="separator"
       tabIndex={0}
-      aria-orientation={across ? "horizontal" : "vertical"}
+      aria-orientation="vertical"
       aria-label={label}
       aria-valuenow={now}
       aria-valuemin={SIZES[name][1]}

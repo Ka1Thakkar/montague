@@ -78,6 +78,8 @@ export function MediaBin({
   subtitles,
   onDetach,
   onClose,
+  head,
+  grip,
 }: {
   project: Project;
   /// Files that aren't where they were.
@@ -100,6 +102,10 @@ export function MediaBin({
   /// Both missing when it is in a window of its own.
   onDetach?: () => void;
   onClose?: () => void;
+  /// The tabs of the panels it shares its place with.
+  head?: ReactNode;
+  /// Moves the panel.
+  grip?: ReactNode;
 }) {
   const [picked, setPicked] = useShared<number | null>("bin.picked", null);
   const [tab, setTab] = useBinTab();
@@ -131,6 +137,7 @@ export function MediaBin({
   const lost = chosen !== undefined && missing.has(chosen.id);
   return (
     <section className="bin" aria-label="Media">
+      {head && <div className="agent-head">{head}</div>}
       <div className="bin-head" data-tauri-drag-region={onClose ? undefined : true}>
         <div className="side-tabs" role="tablist" aria-label="Things to add">
           {TABS.map(([t, name]) => (
@@ -150,6 +157,7 @@ export function MediaBin({
             <Icon name="close" />
           </button>
         )}
+        {grip}
       </div>
       {tab === "graphics" && (
         <>

@@ -1,6 +1,27 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 
-/// A button with a small panel above it, closed by a press elsewhere or
+/// Closes what is `open` in `root` on a press elsewhere, or Escape.
+export function useDismiss(root: RefObject<HTMLElement | null>, open: boolean, close: () => void) {
+  const latest = useRef(close);
+  latest.current = close;
+  useEffect(() => {
+    if (!open) return;
+    const away = (e: PointerEvent) => !root.current?.contains(e.target as Node) && latest.current();
+    const key = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.stopPropagation();
+      latest.current();
+    };
+    window.addEventListener("pointerdown", away, true);
+    window.addEventListener("keydown", key, true);
+    return () => {
+      window.removeEventListener("pointerdown", away, true);
+      window.removeEventListener("keydown", key, true);
+    };
+  }, [root, open]);
+}
+
+/// A button with a small panel above it, or below, closed by a press elsewhere or
 /// Escape.
 export function Menu({
   label,
@@ -27,20 +48,12 @@ export function Menu({
   useEffect(() => {
     if (disabled) setOpen(false);
   }, [disabled]);
-  useEffect(() => {
-    if (!open) return;
-    const away = (e: PointerEvent) => !root.current?.contains(e.target as Node) && setOpen(false);
-    const key = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      e.stopPropagation();
-      setOpen(false);
-    };
-    window.addEventListener("pointerdown", away, true);
-    window.addEventListener("keydown", key, true);
-    return () => {
-      window.removeEventListener("pointerdown", away, true);
-      window.removeEventListener("keydown", key, true);
-    };
+  useDismiss(root, open, close);
+  // Under its button when there isn't room above.
+  const panel = useRef<HTMLDivElement>(null);
+  const [below, setBelow] = useState(false);
+  useLayoutEffect(() => {
+    if (open) setBelow(root.current!.getBoundingClientRect().top < panel.current!.offsetHeight + 8);
   }, [open]);
   return (
     <div className="menu-anchor" ref={root}>
@@ -48,7 +61,7 @@ export function Menu({
         {label}
       </button>
       {open && (
-        <div className={`menu ${align}`} role={role}>
+        <div className={`menu ${align}${below ? " below" : ""}`} role={role} ref={panel}>
           {children(close)}
         </div>
       )}

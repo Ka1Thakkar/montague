@@ -28,6 +28,13 @@ const PATHS = {
       <path d="M10 3v10" />
     </>
   ),
+  layout: (
+    <>
+      <rect x="1.75" y="2.75" width="12.5" height="10.5" rx="1.5" />
+      <path d="M6 3v10M6 9h8" />
+    </>
+  ),
+  grip: <path d="M6 4h.01M10 4h.01M6 8h.01M10 8h.01M6 12h.01M10 12h.01" strokeWidth={2} strokeLinecap="round" />,
   bin: <path d="M2 12.5v-9h4l1.5 1.5H14v7.5zM2 7h12" />,
   trash: <path d="M3 4.5h10M6 4.5V3h4v1.5M4.5 4.5l.5 9h6l.5-9M7 7v4M9 7v4" />,
   import: <path d="M8 2.5v8M4.5 7 8 10.5 11.5 7M2.5 13.5h11" />,
