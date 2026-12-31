@@ -2,7 +2,10 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Dialog } from "./Dialog";
 import { EXPORT_FORMATS, EXPORT_LOUDNESS, type ExportFormat, type ExportLoudness, type ExportOptions, type ExportQuality, type ExportSubtitles, useExportPrefs } from "./exports";
-import { formatTime, type Settings } from "./project";
+import { Icon } from "./Icon";
+import { clock, formatTime, type Settings } from "./project";
+import { position } from "./playback";
+import { useMoment } from "./thumbnails";
 
 const QUALITIES: { id: ExportQuality; name: string }[] = [
   { id: "high", name: "High" },
@@ -17,28 +20,24 @@ const SUBTITLES: Record<ExportSubtitles, { name: string; about: string }> = {
 const SIDES = [2160, 1440, 1080, 720, 480];
 const even = (v: number) => 2 * Math.round(v / 2);
 
+/// A timeline that can be exported: the full video has no id.
+type Video = { id: number | null; name: string; open: boolean; settings: Settings; subtitles: boolean; duration: number };
+
 /// What to export, and as what.
 export function ExportDialog({
-  settings: open,
+  videos,
+  pictures,
   fps,
-  duration,
   marks,
-  subtitles: subtitled,
-  timeline,
-  shorts,
   onExport,
   onClose,
 }: {
-  /// Which is open, when there is more than one.
-  timeline?: string;
-  /// The shorts with something on them.
-  shorts: { settings: Settings; subtitles: boolean }[];
-  settings: Settings;
+  /// The one that is open, and the others with something on them.
+  videos: Video[];
+  /// All that how they look depends on.
+  pictures: string;
   fps: number;
-  duration: number;
   marks: { in: number | null; out: number | null };
-  /// Whether there are any.
-  subtitles: boolean;
   /// With `all`, every short, and not the timeline that is open.
   onExport: (options: ExportOptions, all: boolean) => void;
   onClose: () => void;
@@ -51,8 +50,10 @@ export function ExportDialog({
       .catch(() => setFormats(["h264"]));
   }, []);
   const [all, setAll] = useState(false);
-  const settings = all ? shorts[0].settings : open;
-  const subtitles = all ? shorts.some((s) => s.subtitles) : subtitled;
+  const open = videos.find((v) => v.open)!;
+  const shorts = videos.filter((v) => v.id !== null && v.duration > 0);
+  const { settings, duration } = all ? shorts[0] : open;
+  const subtitles = all ? shorts.some((s) => s.subtitles) : open.subtitles;
   const [side, setSide] = useState<number | null>(null);
   const [from, to] = [Math.min(marks.in ?? 0, duration), Math.min(marks.out ?? duration, duration)];
   const marked = (marks.in !== null || marks.out !== null) && to > from;
@@ -64,11 +65,43 @@ export function ExportDialog({
   const size = (s: number) =>
     s === own ? `${settings.width & ~1}×${settings.height & ~1}` : `${even((settings.width * s) / own)}×${even((settings.height * s) / own)}`;
   const ranged = marked && range && !all;
+  // The moment on screen, as it is the one that was last looked at.
+  const [shown] = useState(() => position().time);
+  const poster = useMoment(pictures, all ? shorts[0].id : open.id, null, all || shown >= duration ? duration / 3 : shown, 480);
+  const goes = (v: Video) => (all ? v.id !== null : v.open);
   return (
-    <Dialog title="Export" onClose={onClose}>
-      {timeline && <p className="help">{all ? "Exporting each short to a file named after it." : `Exporting ${timeline}.`}</p>}
+    <Dialog
+      title="Export"
+      onClose={onClose}
+      beside={
+        <>
+          <div className="poster" style={{ aspectRatio: `${settings.width} / ${settings.height}` }}>
+            {poster && <img src={poster} alt="" draggable={false} />}
+          </div>
+          <p>
+            <b>{all ? `${shorts.length} ${shorts.length === 1 ? "short" : "shorts"}` : open.name}</b>
+            <span>
+              {all ? "Each to a file named after it" : clock(ranged ? to - from : duration)}
+              {picture && ` at ${size(side ?? own)}`}
+            </span>
+          </p>
+          {videos.length > 1 && (
+            <ul aria-label="What is exported">
+              {videos.map((v) => (
+                <li key={v.id ?? "full"} className={goes(v) ? "goes" : undefined}>
+                  <Icon name={v.id === null ? "media" : "short"} />
+                  <span>{v.name}</span>
+                  <small>{clock(v.duration)}</small>
+                </li>
+              ))}
+            </ul>
+          )}
+        </>
+      }
+    >
       {shorts.length > 0 && (
         <div className="setrow">
+          <Icon name="edit" />
           <span>What</span>
           <span className="segments cut" role="group" aria-label="What">
             <button type="button" aria-pressed={!all} onClick={() => setAll(false)}>
@@ -81,6 +114,7 @@ export function ExportDialog({
         </div>
       )}
       <div className="setrow">
+        <Icon name="media" />
         <span>
           Format
           <div className="help">{about}</div>
@@ -102,6 +136,7 @@ export function ExportDialog({
       {picture && (
         <>
           <div className="setrow">
+            <Icon name="picture" />
             <span>
               Size
               {side !== null && side > own && <div className="help">Bigger than the project: footage is enlarged.</div>}
@@ -116,6 +151,7 @@ export function ExportDialog({
             </select>
           </div>
           <div className="setrow">
+            <Icon name="eye" />
             <span>Quality</span>
             <span className="segments cut" role="group" aria-label="Quality">
               {QUALITIES.map((q) => (
@@ -127,6 +163,7 @@ export function ExportDialog({
           </div>
           {subtitles && (
             <div className="setrow">
+              <Icon name="subtitles" />
               <span>
                 Subtitles
                 <div className="help">{SUBTITLES[prefs.subtitles].about}</div>
@@ -143,6 +180,7 @@ export function ExportDialog({
         </>
       )}
       <div className="setrow">
+        <Icon name="sound" />
         <span>
           Loudness
           <div className="help">{EXPORT_LOUDNESS[prefs.loudness].about}</div>
@@ -156,6 +194,7 @@ export function ExportDialog({
         </span>
       </div>
       {!all && <div className="setrow">
+        <Icon name="ripple" />
         <span>
           Range
           <div className="help">{marked ? `${formatTime(ranged ? from : 0, fps)} to ${formatTime(ranged ? to : duration, fps)}` : "Mark a part with I and O to export only that."}</div>
@@ -180,7 +219,7 @@ export function ExportDialog({
             onExport({ format, quality: prefs.quality, shortSide: picture ? side : null, from: ranged ? from : null, to: ranged ? to : null, subtitles: picture && subtitles ? prefs.subtitles : "off", loudness: prefs.loudness }, all)
           }
         >
-          {all ? "Choose a folder…" : "Choose where…"}
+          <Icon name="export" /> {all ? "Choose a folder…" : "Choose where…"}
         </button>
       </div>
     </Dialog>

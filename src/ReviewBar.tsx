@@ -2,7 +2,7 @@
 // they'd do, and a switch between the timeline now and as they'd leave it.
 
 import { clock, type Changeset } from "./project";
-import { Icon } from "./Icon";
+import { Icon, Lozenge } from "./Icon";
 import type { Focus, Review } from "./review";
 
 const length = (seconds: number) => (seconds >= 60 ? clock(seconds) : `${seconds.toFixed(1)} s`);
@@ -37,7 +37,7 @@ export function ReviewBar({
   ].filter(Boolean);
   return (
     <div className="review-bar">
-      <span className="dot wait" aria-hidden />
+      <Lozenge state="half" />
       {all.length > 1 && (
         <span className="review-step">
           <button className="ghost icon" onClick={() => step(-1)} aria-label="Previous suggestion">
@@ -80,7 +80,7 @@ export function NewShortBar({ changeset, onKeep, onReject, onHide }: { changeset
   const { name, length: seconds, thumbnail } = changeset.makes!;
   return (
     <div className="review-bar">
-      <span className="dot wait" aria-hidden />
+      <Lozenge state="half" />
       <span className="review-what">
         <b>{name}</b>
         <span className="dim"> proposed {thumbnail ? "thumbnail" : `short · ${length(seconds)}`}</span>

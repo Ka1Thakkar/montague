@@ -3,7 +3,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { canMake, clock, keepShort, makes, type Changeset } from "./project";
 import { useThumbnail } from "./thumbnails";
-import { Icon } from "./Icon";
+import { Icon, Lozenge, type IconName, type Standing } from "./Icon";
+import { toolWords } from "./agentTools";
 import { showProposal } from "./review";
 import { AgentPicker } from "./AgentPicker";
 import { useAgentConnections } from "./agentConnections";
@@ -29,20 +30,29 @@ type Conversation = {
 
 /// What the list shows for a conversation. A finished one with proposals
 /// still to apply or reject is waiting for the user.
-function status(c: Conversation, changesets: Changeset[]): { key: string; label: string } {
-  if (c.state === "working") return { key: "working", label: "Working" };
-  if (changesets.some((cs) => cs.author === c.author && cs.proposals.length)) return { key: "waiting", label: "Waiting for you" };
+function status(c: Conversation, changesets: Changeset[]): { key: string; label: string; standing: Standing } {
+  if (c.state === "working") return { key: "working", label: "Working", standing: "hollow" };
+  if (changesets.some((cs) => cs.author === c.author && cs.proposals.length)) return { key: "waiting", label: "Waiting for you", standing: "half" };
   switch (c.state) {
     case "failed":
-      return { key: "failed", label: "Failed" };
+      return { key: "failed", label: "Failed", standing: "need" };
     case "stopped":
-      return { key: "stopped", label: "Stopped" };
+      return { key: "stopped", label: "Stopped", standing: "hollow" };
     case "done":
-      return { key: "done", label: "Done" };
+      return { key: "done", label: "Done", standing: "full" };
     default:
-      return { key: "new", label: "New" };
+      return { key: "new", label: "New", standing: "hollow" };
   }
 }
+
+/// To start from, before anything has been asked.
+const STARTS: [IconName, string][] = [
+  ["split", "Cut the silences"],
+  ["colour", "Match the colour of the clips"],
+  ["subtitles", "Add subtitles"],
+  ["thumb", "Suggest thumbnails"],
+  ["short", "Find shorts"],
+];
 
 type Entry =
   | { kind: "user"; text: string }
@@ -75,7 +85,19 @@ function brief(input: unknown) {
   const parts = Object.entries(input as Record<string, unknown>)
     .filter(([k]) => k !== "label")
     .map(([k, v]) => `${k} ${Array.isArray(v) ? `${v.length} item${v.length === 1 ? "" : "s"}` : JSON.stringify(v)}`);
-  return parts.join(" · ");
+  return parts.join(", ");
+}
+
+/// Something the agent did, with what it asked for and got on hover.
+function Did({ tool, input, result }: Extract<Entry, { kind: "tool" }>) {
+  const [icon, words] = toolWords(tool);
+  return (
+    <div className={`agent-tool${result?.error ? " failed" : ""}`} title={[tool, brief(input), result?.summary].filter(Boolean).join("\n")}>
+      <Icon name={icon} />
+      <span>{words}</span>
+      <small>{!result ? "…" : result.error ? "didn't work" : ""}</small>
+    </div>
+  );
 }
 
 /// A short the agent proposes: what it is and why, to keep or turn down.
@@ -87,12 +109,12 @@ function NewShort({ changeset, onError }: { changeset: Changeset; onError: (e: u
   return (
     <div className="changeset new-short">
       <div className="changeset-head">
+        <Lozenge state="half" />
         <button className="changeset-title" disabled={!fits} onClick={() => showProposal({ changeset: changeset.id, proposal: null })} title={thumbnail ? "Show it in the preview" : "Show it on the timeline and play it"}>
           {name}
         </button>
         <span className="meta">
-          {" "}
-          · {thumbnail ? "thumbnail" : `short, ${clock(length)}`} · {changeset.author}
+          {thumbnail ? "thumbnail" : `short, ${clock(length)}`}, {changeset.author}
         </span>
       </div>
       {thumbnail && fits && <Pictured changeset={changeset} />}
@@ -160,6 +182,7 @@ export function AgentPanel({
   /// Proposals left unticked, by id; everything else is applied.
   const [skipped, setSkipped] = useState<Set<number>>(new Set());
   const logRef = useRef<HTMLDivElement>(null);
+  const input = useRef<HTMLTextAreaElement>(null);
   useEffect(() => setSkipped(new Set()), [session]);
 
   // Conversations live in the backend, so a panel opened later (or in
@@ -212,7 +235,7 @@ export function AgentPanel({
 
   useEffect(() => {
     logRef.current?.scrollTo({ top: logRef.current.scrollHeight });
-  }, [entries, shown]);
+  }, [entries, shown, changesets.length]);
 
   const send = async () => {
     const text = prompt.trim();
@@ -274,7 +297,9 @@ export function AgentPanel({
             return (
               <li key={c.id} className={c.id === selected ? "chosen" : undefined}>
                 <button className="agent-run" onClick={() => setChosen(c.id)} title={c.state === "failed" ? c.error : c.author}>
-                  <span className={`run-dot ${st.key}`} aria-hidden />
+                  <span className={`run-stand ${st.key}`}>
+                    <Lozenge state={st.standing} />
+                  </span>
                   <span className="run-title">{c.title || "New conversation"}</span>
                   <span className="meta run-state">{st.label}</span>
                 </button>
@@ -285,7 +310,7 @@ export function AgentPanel({
                     title="Close this conversation"
                     onClick={() => invoke("agent_close_conversation", { conversation: c.id }).catch(onError)}
                   >
-                    ×
+                    <Icon name="close" />
                   </button>
                 )}
               </li>
@@ -295,18 +320,31 @@ export function AgentPanel({
       )}
 
       <div className="agent-log" ref={logRef}>
-        {entries.length === 0 && (
-          <p className="meta agent-empty">
-            Ask {agent?.cliName ?? "an agent"} for an edit, like “cut the silences”. Its changes arrive below as a proposal you apply or
-            reject.
-          </p>
+        {entries.length === 0 && !changesets.length && (
+          <>
+            <p className="agent-empty">
+              Ask {agent?.cliName ?? "an agent"} for an edit. You don't need a script. Its changes arrive below, for you to apply or reject.
+            </p>
+            <div className="agent-starts">
+              {STARTS.map(([icon, text]) => (
+                <button
+                  key={text}
+                  className="ghost"
+                  onClick={() => {
+                    setPrompt(text);
+                    input.current?.focus();
+                  }}
+                  title="Put this in the box below, to add to or send"
+                >
+                  <Icon name={icon} /> {text}
+                </button>
+              ))}
+            </div>
+          </>
         )}
         {entries.map((e, i) =>
           e.kind === "tool" ? (
-            <div key={i} className={`agent-tool${e.result?.error ? " failed" : ""}`} title={e.result?.summary}>
-              <span className="mono">{e.tool}</span> <span className="meta">{brief(e.input)}</span>
-              {!e.result && <span className="meta"> …</span>}
-            </div>
+            <Did key={i} {...e} />
           ) : (
             <div key={i} className={`agent-${e.kind}`}>
               {e.text}
@@ -314,54 +352,55 @@ export function AgentPanel({
           ),
         )}
         {running !== null && <div className="meta agent-working">Working…</div>}
-      </div>
-
-      {changesets.length > 0 && (
-        <div className="proposed">
-          {changesets.map((c) => {
-            if (c.makes) return <NewShort key={c.id} changeset={c} onError={onError} />;
-            const blocked = c.proposals.some((p) => p.conflict && !skipped.has(p.id));
-            const chosen = c.proposals.filter((p) => !skipped.has(p.id)).length;
-            return (
-              <div key={c.id} className="changeset">
-                <div className="changeset-head">
-                  <button className="changeset-title" onClick={() => showProposal({ changeset: c.id, proposal: null })} title="Show all of these on the timeline">
-                    {c.title}
-                  </button>
-                  <span className="meta"> · {c.author}</span>
-                </div>
-                {c.proposals.map((p) => (
-                  <div key={p.id} className={`proposal${p.conflict ? " conflict" : ""}`}>
-                    <input type="checkbox" aria-label={`Include “${p.label}”`} checked={!skipped.has(p.id)} onChange={() => toggle(p.id)} />
-                    <button
-                      disabled={!!p.conflict}
-                      onClick={() => showProposal({ changeset: c.id, proposal: p.id })}
-                      title={p.conflict ?? "Show just this on the timeline"}
-                    >
-                      {p.label}
+        {changesets.length > 0 && (
+          <div className="proposed">
+            {changesets.map((c) => {
+              if (c.makes) return <NewShort key={c.id} changeset={c} onError={onError} />;
+              const blocked = c.proposals.some((p) => p.conflict && !skipped.has(p.id));
+              const chosen = c.proposals.filter((p) => !skipped.has(p.id)).length;
+              return (
+                <div key={c.id} className="changeset">
+                  <div className="changeset-head">
+                    <Lozenge state="half" />
+                    <button className="changeset-title" onClick={() => showProposal({ changeset: c.id, proposal: null })} title="Show all of these on the timeline">
+                      {c.title}
                     </button>
-                    {p.conflict && <span className="proposal-conflict">no longer fits</span>}
+                    <span className="meta">{c.author}</span>
                   </div>
-                ))}
-                <div className="changeset-actions">
-                  <button
-                    className="primary"
-                    onClick={() => apply(c)}
-                    disabled={blocked || chosen === 0}
-                    title={blocked ? "Untick the proposals that no longer fit" : "Apply as one undo step"}
-                  >
-                    {chosen === c.proposals.length ? "Apply" : `Apply ${chosen}`}
-                  </button>
-                  <button onClick={() => invoke("changeset_reject", { id: c.id }).catch(onError)}>Reject</button>
+                  {c.proposals.map((p) => (
+                    <div key={p.id} className={`proposal${p.conflict ? " conflict" : ""}`}>
+                      <input type="checkbox" aria-label={`Include “${p.label}”`} checked={!skipped.has(p.id)} onChange={() => toggle(p.id)} />
+                      <button
+                        disabled={!!p.conflict}
+                        onClick={() => showProposal({ changeset: c.id, proposal: p.id })}
+                        title={p.conflict ?? "Show just this on the timeline"}
+                      >
+                        {p.label}
+                      </button>
+                      {p.conflict && <span className="proposal-conflict">no longer fits</span>}
+                    </div>
+                  ))}
+                  <div className="changeset-actions">
+                    <button
+                      className="primary"
+                      onClick={() => apply(c)}
+                      disabled={blocked || chosen === 0}
+                      title={blocked ? "Untick the proposals that no longer fit" : "Apply as one undo step"}
+                    >
+                      {chosen === c.proposals.length ? "Apply" : `Apply ${chosen}`}
+                    </button>
+                    <button onClick={() => invoke("changeset_reject", { id: c.id }).catch(onError)}>Reject</button>
+                  </div>
                 </div>
-              </div>
-            );
-          })}
-        </div>
-      )}
+              );
+            })}
+          </div>
+        )}
+      </div>
 
       <div className="agent-input">
         <textarea
+          ref={input}
           value={prompt}
           placeholder={running !== null ? "Working…" : "Ask for an edit"}
           rows={2}

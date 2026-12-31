@@ -1,10 +1,11 @@
-// The script as it reads: its Markdown rendered, cues as numbered chips and
+// The script as it reads: its Markdown rendered, cues as chips and
 // notes set apart. Rendered from the same parse as the editor (lezer's
 // Markdown with GitHub's additions) and the cues and notes the Rust parser
 // found, so all three agree on what the script says.
 
 import type { ReactNode } from "react";
 import { GFM, parser as baseParser } from "@lezer/markdown";
+import { Icon, KindIcon, type IconName, type Kind } from "./Icon";
 import type { Parsed } from "./project";
 
 const parser = baseParser.configure(GFM);
@@ -34,7 +35,17 @@ const MARKS = new Set([
   "CodeInfo",
 ]);
 
-export function ScriptRead({ source, parsed, onPick }: { source: string; parsed: Parsed; onPick: (from: number, to: number) => void }) {
+type Props = {
+  source: string;
+  parsed: Parsed;
+  /// When each section starts, as it's said.
+  starts: string[];
+  /// What each cue asks for.
+  kinds: [Kind, IconName][];
+  onPick: (from: number, to: number) => void;
+};
+
+export function ScriptRead({ source, parsed, starts, kinds, onPick }: Props) {
   const chars = [...source.split("")];
   const swap = (from: number, to: number, code: number) => {
     if (from >= to || to > chars.length) return;
@@ -62,6 +73,7 @@ export function ScriptRead({ source, parsed, onPick }: { source: string; parsed:
           if (note) {
             out.push(
               <span key={`n${i}`} className="read-note" data-from={note.span.from} onClick={() => onPick(note.span.from, note.span.to)}>
+                <Icon name="pencil" />
                 {note.text}
               </span>,
             );
@@ -70,8 +82,8 @@ export function ScriptRead({ source, parsed, onPick }: { source: string; parsed:
           const cue = parsed.cues[code - CUE];
           if (cue) {
             out.push(
-              <button key={`c${i}`} className="read-cue" data-from={cue.span.from} onClick={() => onPick(cue.span.from, cue.span.to)} title="Show it in the Markdown">
-                <sup>{cue.number}</sup>
+              <button key={`c${i}`} className="read-cue" data-from={cue.span.from} onClick={() => onPick(cue.span.from, cue.span.to)} title={`Cue ${cue.number}: show it in the Markdown`}>
+                <KindIcon kind={kinds[code - CUE][0]} icon={kinds[code - CUE][1]} />
                 {cue.text}
               </button>,
             );
@@ -136,7 +148,14 @@ export function ScriptRead({ source, parsed, onPick }: { source: string; parsed:
       const heading = /^(?:ATX|Setext)Heading(\d)$/.exec(node.name);
       if (heading) {
         const level = Number(heading[1]);
-        const content = inline(node);
+        const { from, to } = node;
+        const section = parsed.sections.findIndex(({ heading }) => heading && heading.span.from >= from && heading.span.from <= to);
+        const content = (
+          <>
+            {inline(node)}
+            {section >= 0 && <small>{starts[section]}</small>}
+          </>
+        );
         out.push(level === 1 ? <h1 key={key} {...at}>{content}</h1> : level === 2 ? <h2 key={key} {...at}>{content}</h2> : <h3 key={key} {...at}>{content}</h3>);
         continue;
       }
