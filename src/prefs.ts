@@ -69,6 +69,11 @@ export const useBinTab = () => usePref("montague.bin.tab", binTab, String);
 /// The inspector's sections that are folded away.
 const names = (raw: string | null): string[] => (raw ? raw.split(",") : []);
 export const useFolded = () => usePref("montague.inspector.folded", names, String);
+/// Whether it lists all of its sections, or only those with something changed.
+export const useShowAll = () => usePref("montague.inspector.all", onOff(false), showOnOff);
+/// Colour and Background as dials, and the names beside the tools.
+export const useDials = () => usePref("montague.controls.dials", onOff(true), showOnOff);
+export const useToolNames = () => usePref("montague.tools.names", onOff(true), showOnOff);
 /// The microphone voice-overs are recorded with, null for the system's own,
 /// and whether the timeline is silent meanwhile.
 export const useVoiceInput = () => usePref("montague.voice.input", (raw) => raw || null, (id) => id ?? "");

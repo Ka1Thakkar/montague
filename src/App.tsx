@@ -23,14 +23,14 @@ import { AgentPanel } from "./AgentPanel";
 import { SpeechStatus, useSpeech } from "./Speech";
 import { SECTIONS, Settings, type Section } from "./Settings";
 import { loadTheme, saveTheme, THEMES } from "./theme";
-import { SPEEDS, useBinTab, useProxiesPref, useSafeAreas, useSpeed, useWholePicture } from "./prefs";
+import { SPEEDS, useBinTab, useProxiesPref, useSafeAreas, useSpeed, useWholePicture, useToolNames } from "./prefs";
 import { nextShuttleRate } from "./shuttle";
 import { Guides, GuidesMenu } from "./Guides";
 import { useView } from "./view";
 import { moveTo, position, setEnd, setPosition, usePlayback, type Position } from "./playback";
 import { PANELS, useLayout } from "./Splitter";
 import { Stage } from "./Stage";
-import { LayoutMenu } from "./LayoutMenu";
+import { LayoutMenu, PANEL_ICONS } from "./LayoutMenu";
 import { BIG_TIMELINE, LAYOUTS, leaves, PANEL_NAMES, revealed, scriptTree, showing, together, useArrangement, without, type Arrangement, type PanelId } from "./layouts";
 import { Timecode } from "./Timecode";
 import { Meters } from "./Meters";
@@ -53,7 +53,7 @@ import { shapeOf, sizeIn, useOwnBox, usePlacing } from "./placement";
 import { pickedZoom, setZooms, spaced, useRecordings, withNew, zoomable, zoomedAt, zoomsOf, type PickedZoom } from "./zooms";
 import { ScriptPage, type ScriptPlace } from "./ScriptPage";
 import { editorUndo, flushScript } from "./ScriptEditor";
-import { Icon } from "./Icon";
+import { Icon, Mark } from "./Icon";
 import "./App.css";
 
 type Exported = { path: string; frames: number; width: number; height: number; encoder: string; subtitles: string | null; count: number };
@@ -1542,6 +1542,7 @@ function App({ panel }: { panel?: Panel }) {
     [changesets],
   );
 
+  const selectionMoves = project?.tracks.some((t) => t.clips.some((c) => selection.has(c.id) && !isDrawn(c) && speedOf(c) !== 0 && !project.media[String(c.media)]?.still));
   const selectedVideoWithSound = useMemo(() => {
     if (!project) return false;
     return project.tracks.some(
@@ -1565,6 +1566,12 @@ function App({ panel }: { panel?: Panel }) {
     setAsked({ clip, edge: at });
     openSide("inspector");
   }, [openSide, setAsked, setSelection]);
+  /// Opens a part of the inspector.
+  const [wanted, setWanted] = useShared<{ section: string; at: number } | null>("section", null);
+  const showSection = (section: string) => {
+    openSide("inspector");
+    setWanted({ section, at: Date.now() });
+  };
   /// The clip with handles on the picture: the only one selected, when it
   /// is on screen.
   const only = useMemo(() => {
@@ -1693,9 +1700,10 @@ function App({ panel }: { panel?: Panel }) {
 
   /// Steps from the exact frame start, as the arrow keys do.
   const step = (frames: number) => seekTo(Math.round(position().time * fps) / fps + frames / fps);
-  const resolution = project && (hasClips || on !== null) ? `${project.settings.width}×${project.settings.height} · ${Number(fps.toFixed(3))} fps` : null;
+  const resolution = project && (hasClips || on !== null) ? `${project.settings.width}×${project.settings.height}, ${Number(fps.toFixed(3))} fps` : null;
   const finder = navigator.userAgent.includes("Mac") ? "Show in Finder" : "Show in Folder";
 
+  const [names] = useToolNames();
   const muted = audio.muted || audio.volume === 0;
   /// The tabs of the place `id` is in; none for one with a place of its own.
   const tabsOf = (id: PanelId) => {
@@ -1703,17 +1711,22 @@ function App({ panel }: { panel?: Panel }) {
     const { tabs, front } = leaf ? showing(leaf, gone) : { tabs: [id], front: id };
     if (tabs.length < 2) return undefined;
     return (
-      <div className="side-tabs" role="tablist" aria-label="Panels here">
+      <div className="cut" role="tablist" aria-label="Panels here">
         {(tabs as PanelId[]).map((t) => (
           <button key={t} role="tab" aria-selected={t === front} onClick={() => reveal(t)}>
-            {PANEL_NAMES[t]}
+            <Icon name={PANEL_ICONS[t]} />
+            <span>{PANEL_NAMES[t]}</span>
             {t === "agent" && changesets.length > 0 && <b>{changesets.length}</b>}
           </button>
         ))}
       </div>
     );
   };
-  const headOf = (id: PanelId) => tabsOf(id) ?? <span className="agent-title">{PANEL_NAMES[id]}</span>;
+  const headOf = (id: PanelId) => tabsOf(id) ?? (
+      <span className="agent-title">
+        <Icon name={PANEL_ICONS[id]} /> {PANEL_NAMES[id]}
+      </span>
+    );
   const gripOf = (id: PanelId) =>
     main && page === "edit" ? (
       <button
@@ -1808,6 +1821,7 @@ function App({ panel }: { panel?: Panel }) {
               finding={finding}
               onCutOut={cutOut}
               asked={asked}
+              wanted={wanted}
               onProject={() => (main ? setDialog("project") : inMain("project_settings"))}
             />
   );
@@ -1877,6 +1891,36 @@ function App({ panel }: { panel?: Panel }) {
                 solo={!main}
                 onDetach={main ? () => openPanel("timeline") : undefined}
                 grip={gripOf("timeline")}
+                clipTools={
+                  <>
+                    <button className="ghost" onClick={split} disabled={!hasClips || proposedShown} aria-label="Split" title="Split at the playhead (S)">
+                      <Icon name="split" /> <span className="tool-name">Split</span>
+                    </button>
+                    {selectionMoves && (
+                      <button className="ghost" onClick={() => showSection("Speed")} disabled={proposedShown} aria-label="Speed" title="Change how fast it plays">
+                        <Icon name="speed" /> <span className="tool-name">Speed</span>
+                      </button>
+                    )}
+                    <button className="ghost" onClick={freeze} disabled={!hasClips || proposedShown} aria-label="Freeze frame" title="Hold the frame at the playhead for 2 seconds, then play on">
+                      <Icon name="freeze" /> <span className="tool-name">Freeze</span>
+                    </button>
+                    {selectedVideoWithSound && (
+                      <button className="ghost" onClick={detachSound} disabled={proposedShown} aria-label="Detach sound" title="Move the clip's sound to an audio track">
+                        <Icon name="detach" /> <span className="tool-name">Detach sound</span>
+                      </button>
+                    )}
+                    {selection.size > 0 && (
+                      <>
+                        <button className="ghost" onClick={() => removeZoom() || remove(false)} disabled={proposedShown} aria-label="Delete" title="Delete, leaving a gap (⌫)">
+                          <Icon name="trash" /> <span className="tool-name">Delete</span>
+                        </button>
+                        <button className="ghost icon" onClick={() => remove(true)} disabled={proposedShown} aria-label="Ripple delete" title="Delete and close the gap on every track (Shift+⌫)">
+                          <Icon name="ripple" />
+                        </button>
+                      </>
+                    )}
+                  </>
+                }
                 tools={
                   <>
                     {!main && (
@@ -1888,36 +1932,14 @@ function App({ panel }: { panel?: Panel }) {
                         <span className="divider" />
                       </>
                     )}
-                    <button className="ghost icon" onClick={split} disabled={!hasClips || proposedShown} aria-label="Split" title="Split at the playhead (S)">
-                      <Icon name="split" />
-                    </button>
-                    <button className="ghost icon" onClick={() => removeZoom() || remove(false)} disabled={!selection.size || proposedShown} aria-label="Delete" title="Delete, leaving a gap (⌫)">
-                      <Icon name="trash" />
-                    </button>
-                    <button className="ghost icon" onClick={() => remove(true)} disabled={!selection.size || proposedShown} aria-label="Ripple delete" title="Delete and close the gap on every track (Shift+⌫)">
-                      <Icon name="ripple" />
-                    </button>
-                    <button className="ghost icon" onClick={detachSound} disabled={!selectedVideoWithSound || proposedShown} aria-label="Detach sound" title="Move the clip's sound to an audio track">
-                      <Icon name="detach" />
-                    </button>
-                    <button
-                      className="ghost icon"
-                      onClick={freeze}
-                      disabled={!hasClips || proposedShown}
-                      aria-label="Freeze frame"
-                      title="Hold the frame at the playhead for 2 seconds, then play on"
-                    >
-                      <Icon name="freeze" />
-                    </button>
-                    <span className="divider" />
                     <TitleMenu disabled={!project || proposedShown} onAdd={addTitle} />
-                    <button className="ghost" onClick={() => (voiceShown ? setVoiceShown(false) : voiceOver())} aria-pressed={voiceShown} title="Record a voice-over while the timeline plays (⇧⌘R)">
-                      <Icon name="speech" /> Voice-over
+                    <button className="ghost" onClick={() => (voiceShown ? setVoiceShown(false) : voiceOver())} aria-pressed={voiceShown} aria-label="Voice-over" title="Record a voice-over while the timeline plays (⇧⌘R)">
+                      <Icon name="speech" /> <span className="tool-name">Voice-over</span>
                     </button>
                     <Menu
                       label={
                         <>
-                          <Icon name="tracks" /> Tracks
+                          <Icon name="tracks" /> <span className="tool-name">Tracks</span>
                         </>
                       }
                       title="Add or delete tracks"
@@ -2165,7 +2187,7 @@ function App({ panel }: { panel?: Panel }) {
 
   if (panel)
     return (
-      <div className="app solo" ref={root}>
+      <div className="app solo" data-nonames={names ? undefined : ""} ref={root}>
         {panel === "timeline" ? timelinePanel : panel === "inspector" ? inspectorPanel : panel === "script" ? scriptPage : mediaPanel}
         {ghost}
         {palette}
@@ -2175,19 +2197,21 @@ function App({ panel }: { panel?: Panel }) {
     );
 
   return (
-    <div className="app" ref={root}>
+    <div className="app" data-nonames={names ? undefined : ""} ref={root}>
       {/* The window's title bar: drag it by its empty parts. */}
       <header className="top" data-tauri-drag-region>
+        <Mark />
         <span className="proj-name" data-tauri-drag-region>
           {name}
         </span>
         {snapshot?.dirty && <i className="unsaved" role="img" aria-label="Unsaved changes" title="Unsaved changes" />}
         <button className="format" onClick={() => setDialog("project")} disabled={onThumbnail(project)} title={onThumbnail(project) ? "The size YouTube asks for" : "Project settings: size and frame rate"}>
-          {onThumbnail(project) ? "1280×720 · thumbnail" : (resolution ?? "No media yet")}
+          {onThumbnail(project) ? "1280×720, thumbnail" : (resolution ?? "No media yet")}
         </button>
-        <nav className="pages" role="tablist" aria-label="Pages">
+        <nav className="pages cut" role="tablist" aria-label="Pages">
           {(["script", "edit"] as const).map((p) => (
             <button key={p} role="tab" aria-selected={page === p} onClick={p === "script" ? showScript : () => setPage(p)} title={p === "script" && scriptAway ? "The script is in its own window" : undefined}>
+              <Icon name={p} />
               {p === "script" ? "Script" : "Edit"}
             </button>
           ))}
@@ -2276,7 +2300,7 @@ function App({ panel }: { panel?: Panel }) {
           <Icon name="settings" />
         </button>
         <button className="primary" onClick={() => actions.export()} disabled={!hasClips || exporting !== null} title="Export (⌘E)">
-          Export
+          <Icon name="export" /> Export
         </button>
       </header>
 

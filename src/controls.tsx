@@ -2,26 +2,36 @@
 // drag or type.
 
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
-import { Icon } from "./Icon";
+import { Icon, Lozenge, type IconName } from "./Icon";
 import type { Keyed, Prop } from "./keys";
-import { useFolded } from "./prefs";
+import { useDials, useFolded } from "./prefs";
 
-export function Section({ name, note, onReset, children }: { name: string; note?: ReactNode; onReset?: () => void; children: ReactNode }) {
+/// What the section inside has changed, in words. Null when it isn't about a
+/// change.
+export const Says = createContext<string[] | null>(null);
+
+export function Section({ name, icon, note, onReset, children }: { name: string; icon: IconName; note?: ReactNode; onReset?: () => void; children: ReactNode }) {
   const [folded, setFolded] = useFolded();
   const open = !folded.includes(name);
+  const says = useContext(Says);
+  const toggle = () => setFolded(open ? [...folded, name] : folded.filter((n) => n !== name));
   return (
-    <section className="insp-section">
+    <section className={`insp-section${open ? " open" : ""}`} data-section={name}>
       <div className="insp-head">
-        <button aria-expanded={open} onClick={() => setFolded(open ? [...folded, name] : folded.filter((n) => n !== name))}>
-          <Icon name="forward" /> {name}
+        <button aria-expanded={open} onClick={toggle}>
+          <Icon name={icon} /> {name}
         </button>
-        {onReset ? (
-          <button className="insp-reset" onClick={onReset} aria-label={`Reset ${name.toLowerCase()}`} title="Reset">
+        <span className={says?.length ? "changed" : undefined} title={says?.join(", ")} onClick={toggle}>
+          {[says && (says.length > 1 ? `${says[0]} and ${says.length - 1} more` : (says[0] ?? "As it is")), note].filter(Boolean).join(" · ")}
+        </span>
+        {onReset && (
+          <button className="insp-reset" onClick={onReset} aria-label={`Reset ${name.toLowerCase()}`} title="Put it back as it was">
             <Icon name="undo" />
           </button>
-        ) : (
-          <span>{note}</span>
         )}
+        <i className="insp-caret" onClick={toggle}>
+          <Icon name="forward" />
+        </i>
       </div>
       {open && <div className="insp-rows">{children}</div>}
     </section>
@@ -47,7 +57,9 @@ function KeyDot({ label, props }: { label: string; props: Prop[] }) {
       disabled={!toggle}
       title={!toggle ? "Put the playhead over the clip to add keyframes" : now === "here" ? "Remove the keyframe here" : now === "some" ? "Add a keyframe here" : "Change it over time: adds a keyframe here"}
       onClick={() => toggle?.(props, now !== "here")}
-    />
+    >
+      <Lozenge state={now === "here" ? "full" : "hollow"} />
+    </button>
   );
 }
 
@@ -141,7 +153,9 @@ type Draft = ReturnType<typeof useDraft>;
 const text = (value: number, digits: number) => String(Number(value.toFixed(digits)));
 
 /// A number: drag it sideways, press it to type, or use the arrow keys.
-function Number_({ label, shape, draft, prefix }: { label: string; shape: Shape; draft: Draft; prefix?: string }) {
+/// As a dial it is dragged up and down as well, and a double-click puts it
+/// back.
+function Number_({ label, shape, draft, prefix, dial }: { label: string; shape: Shape; draft: Draft; prefix?: string; dial?: (shown: string, changed: boolean) => ReactNode }) {
   const { home, min, max, unit = "", digits = 0, step, say, onSet, value } = shape;
   const [typed, setTyped] = useState<string | null>(null);
   const several = useContext(Several);
@@ -165,6 +179,9 @@ function Number_({ label, shape, draft, prefix }: { label: string; shape: Shape;
   const draftNow = useRef(draft);
   draftNow.current = draft;
   const typing = typed !== null;
+  /// A click types once it's clear there won't be another.
+  const second = useRef(0);
+  useEffect(() => () => clearTimeout(second.current), []);
   useEffect(() => {
     if (!typing) return;
     const away = (e: PointerEvent) => e.target !== field.current && finish.current();
@@ -204,12 +221,13 @@ function Number_({ label, shape, draft, prefix }: { label: string; shape: Shape;
   const grab = (e: React.PointerEvent<HTMLElement>) => {
     if (e.button !== 0) return;
     const el = e.currentTarget;
-    const [from, x0] = [draft.now, e.clientX];
+    const [from, x0, y0] = [draft.now, e.clientX, e.clientY];
     let moved = false;
     const move = (m: PointerEvent) => {
-      if (!moved && Math.abs(m.clientX - x0) < 3) return;
+      const far = m.clientX - x0 + (dial ? y0 - m.clientY : 0);
+      if (!moved && Math.abs(far) < 3) return;
       moved = true;
-      const by = (m.clientX - x0) * step * (m.shiftKey ? 10 : m.altKey ? 0.1 : 1);
+      const by = dial ? ((far * (max - min)) / 200) * (m.shiftKey || m.altKey ? 0.1 : 1) : far * step * (m.shiftKey ? 10 : m.altKey ? 0.1 : 1);
       draft.attempt(fit(Number((from + by).toFixed(m.altKey ? digits + 1 : digits))));
     };
     const stop = () => {
@@ -221,7 +239,10 @@ function Number_({ label, shape, draft, prefix }: { label: string; shape: Shape;
     const up = () => {
       stop();
       if (moved) draftNow.current.keep();
-      else type(false);
+      else if (dial) {
+        clearTimeout(second.current);
+        second.current = window.setTimeout(() => type(false), 250);
+      } else type(false);
     };
     const cancel = () => {
       stop();
@@ -239,10 +260,11 @@ function Number_({ label, shape, draft, prefix }: { label: string; shape: Shape;
     window.addEventListener("keydown", key, true);
   };
   const shown = say ? say(draft.now) : `${text(draft.now, digits).replace("-", "−")}${unit}`;
+  const changed = Math.abs(draft.now - home) > 10 ** -digits / 2;
   return (
     <div
       ref={number}
-      className={`insp-value${Math.abs(draft.now - home) > 10 ** -digits / 2 ? " changed" : ""}`}
+      className={`${dial ? "insp-turn" : "insp-value"}${changed ? " changed" : ""}`}
       role="spinbutton"
       tabIndex={0}
       aria-label={label}
@@ -250,8 +272,13 @@ function Number_({ label, shape, draft, prefix }: { label: string; shape: Shape;
       aria-valuemin={min}
       aria-valuemax={max}
       aria-valuetext={shown}
-      title="Drag sideways, or press to type"
+      title={dial ? "Drag up or down, or press to type. Double-click to put it back." : "Drag sideways, or press to type"}
       onPointerDown={grab}
+      onDoubleClick={() => {
+        if (!dial) return;
+        clearTimeout(second.current);
+        if (several || value !== home) onSet(home);
+      }}
       onKeyDown={(e) => {
         if (e.metaKey || e.ctrlKey) return;
         const by = { ArrowUp: 1, ArrowRight: 1, ArrowDown: -1, ArrowLeft: -1 }[e.key];
@@ -265,8 +292,14 @@ function Number_({ label, shape, draft, prefix }: { label: string; shape: Shape;
       onKeyUp={(e) => e.key.startsWith("Arrow") && draft.keep()}
       onBlur={draft.keep}
     >
-      {prefix && <i>{prefix}</i>}
-      {shown}
+      {dial ? (
+        dial(shown, changed)
+      ) : (
+        <>
+          {prefix && <i>{prefix}</i>}
+          {shown}
+        </>
+      )}
     </div>
   );
 }
@@ -277,8 +310,72 @@ export function Amount({ label, prefix, ...shape }: { label: string; prefix?: st
   return <Number_ label={label} shape={shape} draft={draft} prefix={prefix} />;
 }
 
+/// Values balanced against each other: dials, unless sliders are asked for in
+/// Settings.
+const Turning = createContext(false);
+export function Dials({ children }: { children: ReactNode }) {
+  const [dials] = useDials();
+  return dials ? (
+    <Turning.Provider value={true}>
+      <div className="insp-dials">{children}</div>
+    </Turning.Provider>
+  ) : (
+    children
+  );
+}
+
+/// How far round a dial goes either way, degrees, and its arc's radius.
+const ROUND = 135;
+const RADIUS = 22;
+const angle = (part: number) => (part * 2 - 1) * ROUND;
+function arc(from: number, to: number) {
+  const at = (part: number) => {
+    const r = ((angle(part) - 90) * Math.PI) / 180;
+    return `${(29 + RADIUS * Math.cos(r)).toFixed(2)} ${(29 + RADIUS * Math.sin(r)).toFixed(2)}`;
+  };
+  return `M${at(from)}A${RADIUS} ${RADIUS} 0 ${(to - from) * ROUND * 2 > 180 ? 1 : 0} 1 ${at(to)}`;
+}
+
+function Dial({ label, keys, ...shape }: { label: string; keys?: Prop[] } & Shape) {
+  const draft = useDraft(shape);
+  const { min, max, home } = shape;
+  const part = (v: number) => Math.min(1, Math.max(0, (v - min) / (max - min)));
+  const [now, usual] = [part(draft.now), part(home)];
+  return (
+    <div className="insp-dial">
+      <Number_
+        label={label}
+        shape={shape}
+        draft={draft}
+        dial={(shown, changed) => (
+          <svg viewBox="0 0 58 58" aria-hidden>
+            <path className="all" d={arc(0, 1)} />
+            {changed && <path className="by" d={arc(Math.min(now, usual), Math.max(now, usual))} />}
+            <path className="at" d="M29-1 32.8 7 29 15 25.2 7z" transform={`rotate(${angle(now)} 29 29)`} />
+            <text x="29" y="33.5">
+              {shown}
+            </text>
+          </svg>
+        )}
+      />
+      <span>
+        {keys && <KeyDot label={label} props={keys} />}
+        {label}
+      </span>
+    </div>
+  );
+}
+
+type SlideProps = Parameters<typeof Slider>[0];
+/// A value to slide, or to turn among `Dials`.
+export function Slide(props: SlideProps) {
+  if (!useContext(Turning)) return <Slider {...props} />;
+  const { from: _from, to: _to, ends: _ends, ...rest } = props;
+  return <Dial {...rest} />;
+}
+
 /// A slider with its value. Double-click the slider to put it back.
-export function Slide({
+function Slider({
   label,
   from = (v) => v,
   to = (v) => v,
@@ -356,14 +453,15 @@ export function Choices<T extends string | number>({
   onPick,
 }: {
   label: string;
-  options: readonly (readonly [T, string, string?])[];
+  options: readonly (readonly [value: T, name: string, title?: string, icon?: IconName])[];
   value: T | null;
   onPick: (value: T) => void;
 }) {
   return (
-    <div className="insp-choices" role="group" aria-label={label}>
-      {options.map(([v, name, title]) => (
+    <div className="insp-choices cut" role="group" aria-label={label}>
+      {options.map(([v, name, title, icon]) => (
         <button key={v} aria-pressed={v === value} title={title} onClick={() => onPick(v)}>
+          {icon && <Icon name={icon} />}
           {name}
         </button>
       ))}

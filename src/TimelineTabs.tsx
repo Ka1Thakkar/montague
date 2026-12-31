@@ -3,7 +3,7 @@
 // proposed come after them, to look at before they are kept.
 
 import { useEffect, useRef, useState } from "react";
-import { Icon } from "./Icon";
+import { Icon, Lozenge } from "./Icon";
 import { clock, duration, timelines, type Changeset, type Project } from "./project";
 
 /// The room the menu takes, px, to keep it inside the window.
@@ -98,7 +98,7 @@ export function TimelineTabs({
 
   return (
     <div className="tl-tabs" data-tauri-drag-region={solo || undefined}>
-      <div className="side-tabs" role="tablist" aria-label="Timelines" ref={list}>
+      <div className="cut" role="tablist" aria-label="Timelines" ref={list}>
         {all.map(({ id, name, thumbnail, tracks, open }) =>
           id !== null && renaming?.id === id ? (
             <input
@@ -138,8 +138,9 @@ export function TimelineTabs({
                 setMenu({ id, name, x: e.clientX || box.left, y: e.clientY || box.bottom });
               }}
             >
+              <Icon name={id === null ? "media" : thumbnail ? "thumb" : "short"} />
               <span>{name}</span>
-              {thumbnail ? <Icon name="picture" /> : <small>{clock(duration({ tracks }))}</small>}
+              {!thumbnail && <small>{clock(duration({ tracks }))}</small>}
             </button>
           ),
         )}
@@ -154,22 +155,23 @@ export function TimelineTabs({
             onClick={() => onProposed(id)}
             onKeyDown={keys}
           >
+            <Lozenge state="half" />
             <span>{makes!.name}</span>
-            {makes!.thumbnail ? <Icon name="picture" /> : <small>{clock(makes!.length)}</small>}
+            {makes!.thumbnail ? <Icon name="thumb" /> : <small>{clock(makes!.length)}</small>}
           </button>
         ))}
       </div>
-      <button className="ghost icon" onClick={onNew} aria-label={marked ? "New short from the marked part" : "New short"} title={marked ? "New short from the marked part" : "New short (mark a part with I and O to make it from that)"}>
-        <Icon name="plus" />
+      <button className="ghost" onClick={onNew} aria-label={marked ? "New short from the marked part" : "New short"} title={marked ? "New short from the marked part" : "New short (mark a part with I and O to make it from that)"}>
+        <Icon name="plus" /> <span className="tool-name">New short</span>
       </button>
       {onThumbnail && (
-        <button className="ghost new-thumbnail" onClick={onThumbnail} title="Make a thumbnail from the frame at the playhead">
-          New thumbnail
+        <button className="ghost new-thumbnail" onClick={onThumbnail} aria-label="New thumbnail" title="Make a thumbnail from the frame at the playhead">
+          <Icon name="thumb" /> <span className="tool-name">New thumbnail</span>
         </button>
       )}
       {onFind && (
-        <button className="ghost find-shorts" onClick={onFind} title="Have the agent propose shorts from the full video, for you to keep or reject">
-          Find shorts
+        <button className="ghost find-shorts" onClick={onFind} aria-label="Find shorts" title="Have the agent propose shorts from the full video, for you to keep or reject">
+          <Icon name="chat" /> <span className="tool-name">Find shorts</span>
         </button>
       )}
       {menu && (

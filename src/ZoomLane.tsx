@@ -2,6 +2,7 @@
 // click of a recording.
 
 import { memo, useEffect, useRef, useState } from "react";
+import { Icon, KindIcon } from "./Icon";
 import { position } from "./playback";
 import { FLICKS_PER_SECOND, secs, speedOf, type Clip, type Edit, type Project, type Zoom } from "./project";
 import { family, roomFor, setZooms, SHORTEST, shownFrom, swapped, withNew, zoomable, zoomsOf, type Clicks, type PickedZoom } from "./zooms";
@@ -116,6 +117,7 @@ export const ZoomLane = memo(function ZoomLane({ project, clicks, pps, fps, widt
   return (
     <div className="tl-row zooms">
       <div className="tl-head">
+        <KindIcon kind="plain" icon="zoom" />
         <span className="tl-head-name">Zooms</span>
       </div>
       <div className="tl-lane" style={{ width }} title="Click an empty place to zoom in there" onPointerDownCapture={(e) => (empty.current = e.target === e.currentTarget)} onClick={add}>
@@ -145,6 +147,7 @@ export const ZoomLane = memo(function ZoomLane({ project, clicks, pps, fps, widt
                 onClick={(e) => e.detail === 0 && onPick({ clip: clip.id, index })}
               >
                 <i className="start" onPointerDown={grab(clip, index, "start")} />
+                <Icon name={zoom.follow ? "pointer" : "place"} />
                 <span>{zoom.by.toFixed(1)}×</span>
                 <i className="end" onPointerDown={grab(clip, index, "end")} />
               </button>

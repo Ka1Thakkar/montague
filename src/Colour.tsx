@@ -3,24 +3,17 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import { Row, Section, Slide } from "./controls";
+import { COLOURS, signed } from "./changes";
+import { Dials, Row, Section, Slide } from "./controls";
 import { Icon } from "./Icon";
 import { animated, COLOUR_PROPS } from "./keys";
 import { position } from "./playback";
 import { AS_SHOT, baseName, FLICKS_PER_SECOND, type Clip, type Grade, type GradeChange } from "./project";
 
 type Part = Exclude<keyof Grade, "lut" | "exposure">;
-const LIGHT: [Part, string][] = [
-  ["contrast", "Contrast"],
-  ["highlights", "Highlights"],
-  ["shadows", "Shadows"],
-];
-const HUE: [Part, string, [string, string]?][] = [
-  ["temperature", "Warmth", ["--video", "--warn"]],
-  ["tint", "Tint", ["--audio", "--graphics"]],
-  ["saturation", "Saturation"],
-];
-const signed = (v: number, digits: number) => `${v > 0 ? "+" : v < 0 ? "−" : ""}${Number(Math.abs(v).toFixed(digits))}`;
+const [[, EXPOSURE], ...REST] = COLOURS;
+/// What a slider goes from and to, for those about hue.
+const ENDS: Partial<Record<Part, [string, string]>> = { temperature: ["--video", "--warn"], tint: ["--audio", "--graphics"] };
 
 export function Colour({
   clips,
@@ -57,26 +50,25 @@ export function Colour({
   const look = JSON.stringify(grade);
   const differ = clips.some((c) => JSON.stringify(c.grade ?? AS_SHOT) !== look);
   return (
-    <Section name="Colour" note={note} onReset={clips.some((c) => c.grade || animated(c, COLOUR_PROPS)) ? () => onGrade(ids, {}, true) : undefined}>
-      <Slide
-        label="Exposure"
-        keys={["exposure"]}
-        digits={2}
-        home={0}
-        min={-5}
-        max={5}
-        step={0.01}
-        say={(v) => signed(v, 2)}
-        value={grade.exposure}
-        onTry={(exposure) => attempt(exposure === null ? null : { exposure })}
-        onSet={(exposure) => set({ exposure })}
-      />
-      {LIGHT.map(([name, label]) => (
-        <Slide key={name} label={label} {...part(name)} />
-      ))}
-      {HUE.map(([name, label, ends]) => (
-        <Slide key={name} label={label} ends={ends} {...part(name)} />
-      ))}
+    <Section name="Colour" icon="colour" note={note} onReset={clips.some((c) => c.grade || animated(c, COLOUR_PROPS)) ? () => onGrade(ids, {}, true) : undefined}>
+      <Dials>
+        <Slide
+          label={EXPOSURE}
+          keys={["exposure"]}
+          digits={2}
+          home={0}
+          min={-5}
+          max={5}
+          step={0.01}
+          say={(v) => signed(v, 2)}
+          value={grade.exposure}
+          onTry={(exposure) => attempt(exposure === null ? null : { exposure })}
+          onSet={(exposure) => set({ exposure })}
+        />
+        {(REST as [Part, string][]).map(([name, label]) => (
+          <Slide key={name} label={label} ends={ENDS[name]} {...part(name)} />
+        ))}
+      </Dials>
       <LutRows lut={grade.lut ?? null} onSet={(lut) => set({ lut })} onTry={(lut) => attempt(lut ? { lut } : null)} />
       {differ && (
         <button className="insp-do" onClick={() => set({ ...grade, lut: grade.lut ?? null })} title="The colours shown here are the first clip's">

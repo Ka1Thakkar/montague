@@ -75,21 +75,21 @@ export function ThumbnailBoard({ project, fps, changeset, length, selection, onS
       {tabs}
       <div className="tl-tools" data-tauri-drag-region={solo || undefined}>
         <TitleMenu disabled={away} onAdd={onText} />
-        <button className="ghost" onClick={onImport} disabled={away} title="Put an image or a frame of another video on top">
-          <Icon name="import" /> Add image
+        <button className="ghost" onClick={onImport} aria-label="Add image" disabled={away} title="Put an image or a frame of another video on top">
+          <Icon name="picture" /> <span className="tool-name">Add image</span>
         </button>
         {FINDS_SUBJECTS && (
-          <button className="ghost" onClick={() => front && onFront(front.clip.id)} disabled={away || !front || finding} title="Cut the person, or whatever the picture is of, out of a copy of it and put that in front, so words go behind">
-            <Icon name="person" /> {finding ? "Finding the subject…" : "Subject in front"}
+          <button className="ghost" onClick={() => front && onFront(front.clip.id)} aria-label={finding ? "Finding the subject" : "Subject in front"} disabled={away || !front || finding} title="Cut the person, or whatever the picture is of, out of a copy of it and put that in front, so words go behind">
+            <Icon name="person" /> <span className="tool-name">{finding ? "Finding the subject…" : "Subject in front"}</span>
           </button>
         )}
         <span className="divider" />
-        <button className="ghost" onClick={onVariant} disabled={away} title="Make a copy of this thumbnail to try something else on">
-          <Icon name="plus" /> New variant
+        <button className="ghost" onClick={onVariant} aria-label="New variant" disabled={away} title="Make a copy of this thumbnail to try something else on">
+          <Icon name="plus" /> <span className="tool-name">New variant</span>
         </button>
         {onAsk && (
-          <button className="ghost" onClick={onAsk} title="Have the agent propose thumbnails, for you to keep or reject">
-            Suggest thumbnails
+          <button className="ghost" onClick={onAsk} aria-label="Suggest thumbnails" title="Have the agent propose thumbnails, for you to keep or reject">
+            <Icon name="chat" /> <span className="tool-name">Suggest thumbnails</span>
           </button>
         )}
         <span className="spacer" />

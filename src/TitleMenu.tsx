@@ -8,7 +8,7 @@ export function TitleMenu({ disabled, onAdd }: { disabled: boolean; onAdd: (styl
     <Menu
       label={
         <>
-          <Icon name="text" /> Text
+          <Icon name="text" /> <span className="tool-name">Text</span>
         </>
       }
       title="Add a title or a card at the playhead"
