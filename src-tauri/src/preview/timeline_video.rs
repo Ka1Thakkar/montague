@@ -164,6 +164,8 @@ struct ReadLut {
 
 pub struct TimelineVideo {
     project: Arc<Project>,
+    /// The [`titles::fonts_version`] it is drawn with.
+    fonts: u64,
     rate: Rate,
     aspect: f64,
     sources: Vec<Source>,
@@ -326,7 +328,9 @@ impl TimelineVideo {
         let (mut preparer, mut luts, mut laid, mut scenes) = (None, HashMap::new(), HashMap::new(), HashMap::new());
         let (mut cut_outs, mut trails, mut blends, mut shade, mut arts) = (HashMap::new(), HashMap::new(), Vec::new(), None, Arts::default());
         if let Some(previous) = previous {
-            preparer = Some(previous.preparer);
+            // What was drawn with other fonts is drawn again.
+            let same_fonts = previous.fonts == titles::fonts_version();
+            preparer = same_fonts.then_some(previous.preparer);
             luts = previous.luts;
             // Checked against the frame and the clip when used.
             cut_outs = previous.cut_outs;
@@ -340,7 +344,7 @@ impl TimelineVideo {
             stills.retain(|id, (path, _)| same_file(*id, path));
             // They are drawn for a size of timeline, and checked against
             // the clip's title when used.
-            if frame_size(&previous.project) == frame_size(&project) {
+            if same_fonts && frame_size(&previous.project) == frame_size(&project) {
                 drawn = previous.titles;
                 drawn.retain(|id, _| project.clip(*id).is_some());
                 laid = previous.cards;
@@ -368,6 +372,7 @@ impl TimelineVideo {
         let said = coloured.into_iter().flat_map(|(t, _)| &t.clips).map(|c| (c.id, project.words_said(c))).collect();
         Self {
             project,
+            fonts: titles::fonts_version(),
             rate,
             aspect,
             sources,

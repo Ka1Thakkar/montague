@@ -5,9 +5,11 @@ import App from "./App";
 import { AgentWindow } from "./AgentWindow";
 import { PreviewWindow } from "./PreviewWindow";
 import { isPanel } from "./panels";
+import { followFonts } from "./fonts";
 import { followTheme } from "./theme";
 
 followTheme();
+followFonts();
 if (navigator.userAgent.includes("Mac")) document.documentElement.classList.add("mac");
 
 // Every window loads this page; its label says which view it is.

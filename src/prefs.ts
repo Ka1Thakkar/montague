@@ -3,10 +3,11 @@
 // app's other windows.
 
 import { useCallback, useSyncExternalStore } from "react";
+import { SCRIPT_FONT, UI_FONT } from "./fonts";
 
 const CHANGED = "montague:prefs";
 
-function subscribe(onChange: () => void) {
+export function onPrefs(onChange: () => void) {
   window.addEventListener(CHANGED, onChange);
   window.addEventListener("storage", onChange);
   return () => {
@@ -15,7 +16,7 @@ function subscribe(onChange: () => void) {
   };
 }
 
-function read(key: string): string | null {
+export function readPref(key: string): string | null {
   try {
     return localStorage.getItem(key);
   } catch {
@@ -35,7 +36,7 @@ export function setPref(key: string, value: string | null) {
 
 /// A stored preference, parsed, with a setter that stores it.
 export function usePref<T>(key: string, parse: (raw: string | null) => T, show: (value: T) => string): [T, (value: T) => void] {
-  const raw = useSyncExternalStore(subscribe, () => read(key));
+  const raw = useSyncExternalStore(onPrefs, () => readPref(key));
   const set = useCallback((value: T) => setPref(key, show(value)), [key, show]);
   return [parse(raw), set];
 }
@@ -74,6 +75,12 @@ export const useShowAll = () => usePref("montague.inspector.all", onOff(false), 
 /// Colour and Background as dials, and the names beside the tools.
 export const useDials = () => usePref("montague.controls.dials", onOff(true), showOnOff);
 export const useToolNames = () => usePref("montague.tools.names", onOff(true), showOnOff);
+/// The interface's font, and the script's and subtitles'; "" for the usual.
+const font = (raw: string | null) => raw ?? "";
+export const useUiFont = () => usePref(UI_FONT, font, String);
+export const useScriptFont = () => usePref(SCRIPT_FONT, font, String);
+/// Whether added fonts are saved with the projects that use them.
+export const useKeepFonts = () => usePref("montague.fonts.keep", onOff(true), showOnOff);
 /// The microphone voice-overs are recorded with, null for the system's own,
 /// and whether the timeline is silent meanwhile.
 export const useVoiceInput = () => usePref("montague.voice.input", (raw) => raw || null, (id) => id ?? "");

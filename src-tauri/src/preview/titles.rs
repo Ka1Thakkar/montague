@@ -3,8 +3,10 @@
 //! any other layer. A title is drawn once and kept until it changes.
 
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
+use parley::fontique::Blob;
 use parley::{
     Alignment, AlignmentOptions, Brush, FontContext, FontFamily, FontFamilyName, FontStyle, FontWeight, GenericFamily, GlyphRun, Layout, LayoutContext, LineHeight, OverflowWrap,
     PositionedLayoutItem, StyleProperty,
@@ -82,6 +84,35 @@ pub fn families() -> Vec<String> {
     names.sort_by_key(|n| n.to_lowercase());
     names.dedup();
     names
+}
+
+/// Counts changes to the fonts there are, as what was drawn with others has
+/// to be drawn again.
+static VERSION: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn fonts_version() -> u64 {
+    VERSION.load(Ordering::Acquire)
+}
+
+/// Makes these the fonts there are beside the computer's own.
+pub fn set_added(files: impl IntoIterator<Item = Arc<Vec<u8>>>) {
+    with_fonts(|f| {
+        f.fonts.collection.clear();
+        for file in files {
+            f.fonts.collection.register_fonts(Blob::new(file), None);
+        }
+    });
+    VERSION.fetch_add(1, Ordering::Release);
+}
+
+/// The file of one of the computer's fonts, if it has any.
+#[cfg(test)]
+pub fn any_font() -> Option<Vec<u8>> {
+    with_fonts(|f| {
+        let ids: Vec<_> = f.fonts.collection.family_ids().collect();
+        // Not a collection of several: those are big, and share names.
+        ids.into_iter().filter_map(|id| f.fonts.collection.family(id)?.default_font()?.load(None)).map(|b| b.data().to_vec()).find(|d| !d.starts_with(b"ttcf"))
+    })
 }
 
 /// Where everything goes, in the timeline's pixels.

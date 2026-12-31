@@ -8,6 +8,7 @@ pub mod connections;
 mod conversations;
 pub mod export;
 pub mod follow;
+pub mod fonts;
 pub mod index;
 mod layout;
 pub mod lufs;
@@ -78,6 +79,7 @@ pub fn run() {
             preview::setup(app.handle())?;
             speech::setup(app.handle())?;
             clip_art::setup(app.handle())?;
+            fonts::setup(app.handle())?;
             workspace::setup(app.handle())?;
             recovery::setup(app.handle())?;
             connections::setup(app.handle())?;
@@ -115,6 +117,11 @@ pub fn run() {
             preview::lut::lut_check,
             preview::cutout::cut_out_finds,
             preview::title_fonts,
+            fonts::fonts_added,
+            fonts::fonts_add,
+            fonts::fonts_remove,
+            fonts::fonts_file,
+            fonts::fonts_keep,
             preview::title_size,
             preview::card_place,
             workspace::project_snapshot,

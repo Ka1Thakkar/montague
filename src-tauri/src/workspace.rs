@@ -12,6 +12,7 @@ use tauri::menu::{Menu, MenuItemBuilder, SubmenuBuilder};
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
 use crate::export::{self, ExportError};
+use crate::fonts::Fonts;
 use crate::preview::{Preview, decode};
 use crate::project::{MediaId, Project, ShortId};
 use crate::project::session::{Edit, Probe, Session, Snapshot};
@@ -77,6 +78,13 @@ impl Inner {
         let project = Arc::new(project.clone());
         self.playing = Some(project.clone());
         Some(project)
+    }
+
+    /// Has what is on screen drawn again, as something outside the project
+    /// that it is drawn with has changed.
+    pub(crate) fn redraw(&mut self, app: &AppHandle) -> Result<(), String> {
+        self.playing = None;
+        self.publish(app, true)
     }
 
     /// Tells the UI (and, when the project changed, the player) about the
@@ -342,6 +350,7 @@ pub fn project_snapshot(workspace: State<'_, Workspace>) -> Result<serde_json::V
 pub fn project_new(app: AppHandle, workspace: State<'_, Workspace>) -> Result<(), String> {
     let mut inner = workspace.lock();
     inner.session = Session::default();
+    Fonts::open(&app, None);
     inner.publish(&app, true)
 }
 
@@ -360,6 +369,8 @@ pub async fn project_open(app: AppHandle, workspace: State<'_, Workspace>, path:
     if inner.session.version() != asked {
         return Err("the project changed while opening another; open it again to replace it".into());
     }
+    // Before it is drawn.
+    Fonts::open(&app, opened.path());
     inner.session = opened;
     inner.publish(&app, true)
 }
@@ -376,6 +387,8 @@ pub async fn project_save(
     let mut inner = workspace.lock();
     inner.session.finish_save(&save);
     inner.publish(&app, false)?;
+    drop(inner);
+    save.write_fonts(&app.state::<Fonts>())?;
     Ok(save.dir)
 }
 
