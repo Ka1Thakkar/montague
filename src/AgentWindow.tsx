@@ -30,7 +30,7 @@ export function AgentWindow() {
           {error}
         </div>
       )}
-      <AgentPanel changesets={snapshot?.changesets ?? []} session={snapshot?.session ?? null} shown onError={fail} />
+      <AgentPanel project={snapshot?.project ?? null} changesets={snapshot?.changesets ?? []} session={snapshot?.session ?? null} shown onError={fail} />
     </div>
   );
 }

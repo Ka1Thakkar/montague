@@ -2355,6 +2355,71 @@ input.timecode {
   overflow: hidden;
 }
 
+.new-picture img {
+  display: block;
+  width: 100%;
+}
+
+/* An answer as pictures: up to three across. */
+.answers {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin: 4px 0 8px;
+}
+
+/* One or two have the room to be bigger. */
+.answers:not(:has(> :nth-child(3))) {
+  grid-template-columns: none;
+  grid-auto-columns: minmax(0, 1fr);
+  grid-auto-flow: column;
+}
+
+.answers > button {
+  position: relative;
+  height: auto;
+  aspect-ratio: 16 / 9;
+  padding: 0;
+  overflow: hidden;
+  border: none;
+  border-radius: 5px;
+  background: var(--surround);
+}
+
+.answers img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.answers > .idea[aria-pressed="true"] {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.compared {
+  --at: 50%;
+  cursor: ew-resize;
+}
+
+.compared .old {
+  clip-path: inset(0 calc(100% - var(--at)) 0 0);
+}
+
+/* White, whatever the theme: it has to show over any picture. */
+.compared:has(.old)::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: var(--at);
+  width: 1.5px;
+  background: #fff;
+  pointer-events: none;
+}
+
 .new-short > p {
   margin: 0 0 6px;
 }
