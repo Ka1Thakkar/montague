@@ -4,7 +4,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Icon, type IconName } from "./Icon";
+import { Icon, KindIcon, type IconName, type Kind } from "./Icon";
 import { usePref } from "./prefs";
 import { isDrawn, formatTime, secs, shownAt, sourceOut, FLICKS_PER_SECOND, type Project } from "./project";
 import { parseTimecode } from "./Timecode";
@@ -16,6 +16,8 @@ export type Found = {
   group: "Do" | "On the timeline" | "Files" | "Script" | "Said";
   name: string;
   icon: IconName;
+  /// The kind of clip or file it is.
+  kind?: Kind;
   /// Beside the name: where it is, or what it does.
   note?: string;
   /// Its shortcut.
@@ -32,6 +34,9 @@ const FIRST = ["split", "add_title", "import", "transition-dissolve", "export"];
 const RECENT = 4;
 const recents = (raw: string | null): string[] => (raw ? raw.split(",") : []);
 
+/// `word` to be found as it is by a pattern.
+const plain = (word: string) => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 /// How well `text` matches every word typed: 0 when one is missing.
 function score(typed: string[], name: string, more: string): number {
   const [n, m] = [name.toLowerCase(), more.toLowerCase()];
@@ -43,11 +48,19 @@ function score(typed: string[], name: string, more: string): number {
     if (at === 0) total += 6;
     else if (starts(at)) total += 4;
     else if (at > 0 && w.length > 1) total += 2;
-    else if (w.length > 1 && new RegExp(`(^|[^\\p{L}\\p{N}])${w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "u").test(m)) total += 1;
+    else if (w.length > 1 && new RegExp(`(^|[^\\p{L}\\p{N}])${plain(w)}`, "u").test(m)) total += 1;
     else return 0;
   }
   // Of those as good, the shorter name is nearer to what was typed.
   return total / typed.length + 1 / (1 + n.length);
+}
+
+/// `text` with what was typed in it marked.
+function Marked({ text, words }: { text: string; words: string[] }) {
+  if (!words.length) return text;
+  const any = new RegExp(`(${words.map(plain).join("|")})`, "giu");
+  // Every other part is a match.
+  return text.split(any).map((part, i) => (i % 2 ? <mark key={i}>{part}</mark> : part));
 }
 
 type Said = { media: string; start: number; text: string; context: string };
@@ -135,7 +148,7 @@ export function Palette({
       if (!file) return [];
       const m = s.start * FLICKS_PER_SECOND;
       const times = clips.filter((c) => c.media === file.id && c.sound && m >= c.sourceIn && m < sourceOut(c)).map((c) => secs(shownAt(c, m)));
-      const what = { group: "Said" as const, name: `“${s.context}”`, icon: "speech" as const };
+      const what = { group: "Said" as const, name: s.context, icon: "subtitles" as const, kind: "caption" as const };
       return times.length
         ? times.map((t, j) => ({ ...what, id: `said-${i}-${j}`, note: formatTime(t, fps), run: () => onGo(t) }))
         : [{ ...what, id: `said-${i}`, note: "Not on the timeline", run: () => onFile(file.id) }];
@@ -168,13 +181,14 @@ export function Palette({
     };
   }, []);
 
+  const words = typed.split(/\s+/).filter(Boolean);
   let n = 0;
   const row = (f: Found) => {
     const i = n++;
     return (
       <div key={f.id} id={`found-${i}`} role="option" aria-selected={i === chosen} className="found" onPointerMove={() => i !== chosen && setAt(i)} onClick={() => run(f)}>
-        <Icon name={f.icon} />
-        <span>{f.name}</span>
+        {f.kind ? <KindIcon kind={f.kind} icon={f.icon} /> : <Icon name={f.icon} />}
+        <span>{f.id === "ask" ? f.name : <Marked text={f.name} words={words} />}</span>
         {f.note && <small>{f.note}</small>}
         {f.keys && <kbd>{f.keys}</kbd>}
       </div>

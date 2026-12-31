@@ -157,6 +157,7 @@ pub fn run() {
             workspace::export_cancel,
             clip_art::clip_waveform,
             clip_art::clip_picture,
+            clip_art::timeline_picture,
             workspace::proxy_statuses,
             workspace::proxy_set_enabled,
             scripts::script_parse,

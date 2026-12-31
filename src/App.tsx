@@ -53,7 +53,8 @@ import { shapeOf, sizeIn, useOwnBox, usePlacing } from "./placement";
 import { pickedZoom, setZooms, spaced, useRecordings, withNew, zoomable, zoomedAt, zoomsOf, type PickedZoom } from "./zooms";
 import { ScriptPage, type ScriptPlace } from "./ScriptPage";
 import { editorUndo, flushScript } from "./ScriptEditor";
-import { Icon, Mark } from "./Icon";
+import { Icon, Mark, Vacant } from "./Icon";
+import { kindIcon, kindOf, mediaKind, role } from "./kinds";
 import "./App.css";
 
 type Exported = { path: string; frames: number; width: number; height: number; encoder: string; subtitles: string | null; count: number };
@@ -1659,7 +1660,7 @@ function App({ panel }: { panel?: Panel }) {
             group: "On the timeline",
             name: clipName(project, c),
             note: `${t.name}, ${formatTime(secs(c.start), fps)}`,
-            icon: isDrawn(c) ? "text" : t.kind === "audio" ? "sound" : "picture",
+            ...kindIcon(kindOf(c, role(t, project.tracks))),
             run: () => {
               // What shows the clip, unless it's there already.
               const now = position().time * FLICKS_PER_SECOND;
@@ -1671,9 +1672,9 @@ function App({ panel }: { panel?: Panel }) {
         ),
       ),
       ...project.markers.flatMap((m) =>
-        markerTimes(project, m).map((t, i): Found => ({ id: `marker-${m.id}-${i}`, group: "On the timeline", name: m.label, note: `Marker, ${formatTime(secs(t), fps)}`, icon: "forward", run: () => goTo(secs(t)) })),
+        markerTimes(project, m).map((t, i): Found => ({ id: `marker-${m.id}-${i}`, group: "On the timeline", name: m.label, note: `Marker, ${formatTime(secs(t), fps)}`, icon: "keyframe", run: () => goTo(secs(t)) })),
       ),
-      ...Object.values(project.media).map((m): Found => ({ id: `file-${m.id}`, group: "Files", name: baseName(m.path), note: missing.has(m.id) ? "Missing" : undefined, icon: m.hasVideo ? "picture" : "sound", run: () => goToFile(m.id) })),
+      ...Object.values(project.media).map((m): Found => ({ id: `file-${m.id}`, group: "Files", name: baseName(m.path), note: missing.has(m.id) ? "Missing" : undefined, ...kindIcon(mediaKind(m)), run: () => goToFile(m.id) })),
       ...project.scripts.flatMap((s) => {
         let from = 0;
         // Line ends count one, as in the editor.
@@ -1685,7 +1686,7 @@ function App({ panel }: { panel?: Panel }) {
           const name = plain.replace(/_\{[^}]*\}_|\[[^\]]*\](\([^)]*\))?/g, " ").replace(/\s+/g, " ").trim() || plain.replace(/[_{}]/g, "");
           if (!name) return [];
           const place = { id: s.id, from: start, to: start + line.length };
-          return [{ id: `line-${s.id}-${start}`, group: "Script", name, note: s.name, words: plain, icon: "text", run: () => {
+          return [{ id: `line-${s.id}-${start}`, group: "Script", name, note: s.name, words: plain, icon: "script", run: () => {
             setScriptPlace(place);
             showScript();
           } }];
@@ -2066,15 +2067,26 @@ function App({ panel }: { panel?: Panel }) {
                 )}
                 {snapshot && !playable && (
                   <div className="empty">
-                    <p>{still ? "This thumbnail is empty. Add text or an image to it, or drop files here." : on === null ? "Drop video, audio or images here to start." : "This short is empty. Paste clips from the full video, or drop files here."}</p>
+                    <Vacant />
+                    <p>{still ? "This thumbnail is empty. Add text or an image to it, or drop files here." : on === null ? "Drop video, sound or pictures here" : "This short is empty. Paste clips from the full video, or drop files here."}</p>
+                    <div className="empty-ways">
                       <button className="primary" onClick={importMedia} title="Import media (⌘I)">
-                        Import media
+                        <Icon name="import" /> Import media
                       </button>
-                      {recordable && !still && <button onClick={recordScreen}>Record the screen</button>}
-                    {!still && <p className="hint">
-                      <kbd>Space</kbd> play · <kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd> shuttle · <kbd>S</kbd> split ·{" "}
-                      <kbd>⌫</kbd> delete · <kbd>I</kbd> <kbd>O</kbd> mark · <kbd>⌘L</kbd> loop
-                    </p>}
+                      {recordable && !still && (
+                        <button onClick={recordScreen}>
+                          <Icon name="screen" /> Record the screen
+                        </button>
+                      )}
+                    </div>
+                    {!still && (
+                      <p className="hint">
+                        <span><kbd>Space</kbd> play</span>
+                        <span><kbd>S</kbd> split</span>
+                        <span><kbd>I</kbd> <kbd>O</kbd> mark</span>
+                        <span><kbd>⌘K</kbd> find anything</span>
+                      </p>
+                    )}
                   </div>
                 )}
               </div>
@@ -2330,7 +2342,7 @@ function App({ panel }: { panel?: Panel }) {
       {dialog === "record" && <RecordScreen onBusy={(busy) => (screening.current = busy)} onClose={() => setDialog(null)} onError={fail} />}
       {dialog === "project" && project && <ProjectSettings project={project} onEdit={setFormat} onClose={() => setDialog(null)} />}
       {dialog === "export" && project && (
-        <ExportDialog timeline={project.shorts.length ? (on === null ? "the full video" : `the short “${timelines(project).find((t) => t.open)?.name}”`) : undefined} settings={project.settings} fps={fps} duration={duration} marks={marks} subtitles={subtitled(project)} shorts={timelines(project).filter((t) => t.id !== null && !t.thumbnail && projectDuration(t) > 0).map((t) => ({ settings: t.settings, subtitles: subtitled(t) }))} onExport={exportVideo} onClose={() => setDialog(null)} />
+        <ExportDialog videos={timelines(project).filter((t) => !t.thumbnail && (t.open || projectDuration(t) > 0)).map((t) => ({ id: t.id, name: t.name, open: t.open, settings: t.settings, subtitles: subtitled(t), duration: projectDuration(t) }))} pictures={String(snapshot?.seq)} fps={fps} marks={marks} onExport={exportVideo} onClose={() => setDialog(null)} />
       )}
       {settings && (
         <Settings

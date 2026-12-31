@@ -10,7 +10,8 @@ import { ScriptRead, revealInRead } from "./ScriptRead";
 import { usePaceFromTakes, useScriptView, useVim, useWpm } from "./prefs";
 import { listen } from "@tauri-apps/api/event";
 import { clock, filled, markerTimes, secs, timelines, type Clip, type Cue, type CueEntry, type Pace, type CueKind, type Parsed, type Project, type ScriptDoc } from "./project";
-import { Icon } from "./Icon";
+import { Icon, KindIcon, Lozenge, type IconName, type Kind, type Standing } from "./Icon";
+import { CUES, UNSAID } from "./kinds";
 import { Splitter, type Sized } from "./Splitter";
 
 const SCRIPT_KEY = "montague.script.current";
@@ -26,8 +27,13 @@ const KIND_NAMES: Record<CueKind, string> = {
   asset: "Asset",
 };
 
+/// How a cue stands, and what to call it.
+type Tone = "st-ok" | "st-gen" | "st-need" | "";
+type Status = [Tone, string];
+const STANDING: Record<Tone, Standing> = { "st-ok": "full", "st-gen": "hollow", "st-need": "need", "": "hollow" };
+
 /// What's still to happen for a cue of each kind.
-const STATUS: Record<CueKind, [string, string]> = {
+const STATUS: Record<CueKind, Status> = {
   performance: ["st-ok", "Ready"],
   pacing: ["st-ok", "Ready"],
   text: ["st-gen", "Will generate"],
@@ -36,10 +42,10 @@ const STATUS: Record<CueKind, [string, string]> = {
   screen: ["st-need", "Needs footage"],
   asset: ["st-need", "Needs footage"],
 };
-const MADE: [string, string] = ["st-ok", "Made"];
-const UNKNOWN: [string, string] = ["", "Not classified"];
+const MADE: Status = ["st-ok", "Made"];
+const UNKNOWN: Status = ["", "Not classified"];
 /// Where a shot you supply stands in the cut.
-const SHOT: Record<"placed" | "waiting" | "none", [string, string]> = {
+const SHOT: Record<"placed" | "waiting" | "none", Status> = {
   placed: ["st-ok", "Placed"],
   waiting: ["st-need", "Needs footage"],
   none: ["", "Not in the cut yet"],
@@ -192,9 +198,9 @@ export function ScriptPage({
     if (!parsed) return [];
     return parsed.sections.map((s, i) => {
       const words = s.words.end - s.words.start;
-      const cues = parsed.cues.filter((c) => c.section === i).length;
+      const cues = parsed.cues.flatMap((c, n) => (c.section === i ? [n] : []));
       const name = s.heading?.text ?? (i === 0 ? "Opening" : "Untitled section");
-      return { name, words, cues, seconds: (words / wpm) * 60, span: s.heading?.span ?? s.span };
+      return { name, words, cues, seconds: (words / wpm) * 60, at: (s.words.start / wpm) * 60, span: s.heading?.span ?? s.span };
     });
   }, [parsed, wpm]);
 
@@ -228,10 +234,18 @@ export function ScriptPage({
     const made = tracks?.flatMap((t) => t.clips).filter((c) => c.cue?.script === script?.id && c.cue?.text === all[i].text && c.cue.occurrence === occurrence) ?? [];
     return made.sort((a, b) => a.start - b.start)[0];
   };
+  /// How each cue stands, in order.
+  const stands = (parsed?.cues ?? []).map((cue, i) => {
+    const { entry, pending } = classOf(i);
+    const made = madeFor(i);
+    const anywhere = made ?? (project && timelines(project).some((t) => madeFor(i, t.tracks)));
+    const status = anywhere ? MADE : shotOf(cue.number) === "placed" ? SHOT.placed : entry ? STATUS[entry.kind] : UNKNOWN;
+    const standing: Standing = pending ? "half" : STANDING[status[0]];
+    return { cue, entry, pending, made, status, standing, kind: entry ? CUES[entry.kind] : UNSAID };
+  });
+  const needed = stands.filter((s) => s.status[0] === "st-need").length;
   const [tab, setTab] = useState<"cues" | "shots">("cues");
-  const shots = (parsed?.cues ?? [])
-    .map((c, i) => ({ cue: c, ...classOf(i) }))
-    .filter(({ entry }) => entry && (entry.kind === "screen" || entry.kind === "asset"));
+  const shots = stands.filter(({ entry }) => entry && (entry.kind === "screen" || entry.kind === "asset"));
   const copyShots = () => {
     const lines = shots.map(({ cue, entry }) => {
       const done = shotOf(cue.number) === "placed" ? "x" : " ";
@@ -282,7 +296,7 @@ export function ScriptPage({
     if (at === undefined) return null;
     return (
       <button
-        className="cue-jump mono"
+        className="cue-jump"
         title={made ? `Show its ${made.scene ? "scene" : "card"} on the timeline` : "Show on the timeline"}
         onClick={(e) => {
           e.stopPropagation();
@@ -335,6 +349,7 @@ export function ScriptPage({
                 onDoubleClick={() => setRenaming(doc.id)}
                 title="Double-click to rename"
               >
+                <Icon name="script" />
                 <span className="name">{doc.name}</span>
                 {doc.id === script.id && (
                   <span
@@ -358,23 +373,23 @@ export function ScriptPage({
         <div className="outline">
           <h3>Outline</h3>
           {outline.map((s, i) => (
-            <button key={i} className="outline-item" onClick={() => show(s.span.from, s.span.from)}>
+            <button key={i} className="outline-item" onClick={() => show(s.span.from, s.span.from)} title={`${count(s.words, "word")}${s.cues.length ? `, ${count(s.cues.length, "cue")}` : ""}`}>
               <span className="name">{s.name}</span>
-              <span className="mono faint">{clock(s.seconds)}</span>
-              <span className="cov" aria-hidden>
-                <i style={{ width: `${total > 0 ? Math.max(2, (s.seconds / total) * 100) : 0}%` }} />
-              </span>
-              <span className="faint small">
-                {count(s.words, "word")}
-                {s.cues ? ` · ${count(s.cues, "cue")}` : ""}
-              </span>
+              <span className="faint">{clock(s.seconds)}</span>
+              {s.cues.length > 0 && (
+                <span className="moments">
+                  {s.cues.map((n) => (
+                    <Lozenge key={n} state={stands[n].standing} />
+                  ))}
+                </span>
+              )}
             </button>
           ))}
           {parsed && !outline.length && <p className="faint hint">Start a section with <code>## Heading</code>.</p>}
         </div>
         <div className="script-foot">
           <span title="How long the script takes to say">
-            <b className="mono">{clock(total)}</b>
+            <b>{clock(total)}</b>
             <span className="said"> · {count(words, "word")}</span>
           </span>
           <span className="spacer" />
@@ -402,7 +417,7 @@ export function ScriptPage({
                 onClick={() => setView(v)}
                 title={v === "read" ? "The script as it reads; click a cue to edit it" : "The Markdown as written"}
               >
-                {v === "read" ? "Read" : "Markdown"}
+                <Icon name={v === "read" ? "eye" : "script"} /> {v === "read" ? "Read" : "Markdown"}
               </button>
             ))}
           </div>
@@ -418,7 +433,7 @@ export function ScriptPage({
             Vim
           </button>
           <button className="ghost" onClick={exportScript} title="Save a copy as a Markdown file">
-            Export…
+            <Icon name="export" /> Export…
           </button>
           <button
             className="primary"
@@ -426,13 +441,13 @@ export function ScriptPage({
             onClick={() => onFirstCut(script)}
             title={hasFootage ? "The agent picks the best take of each line and proposes a cut" : "Import your takes first"}
           >
-            Build first cut
+            <Icon name="edit" /> Build first cut
           </button>
           {popOut}
         </div>
         {view === "read" && (
           <div className="scroll read-scroll" ref={readRef}>
-            {parsed ? <ScriptRead source={script.source} parsed={parsed} onPick={edit} /> : null}
+            {parsed ? <ScriptRead source={script.source} parsed={parsed} starts={outline.map((s) => clock(s.at))} kinds={stands.map((s) => s.kind)} onPick={edit} /> : null}
           </div>
         )}
         {/* Kept while reading, so its place, undo history and vim state carry on. */}
@@ -455,7 +470,7 @@ export function ScriptPage({
           <div className="cut" role="tablist" aria-label="Cues">
             {(["cues", "shots"] as const).map((t) => (
               <button key={t} role="tab" aria-selected={tab === t} onClick={() => setTab(t)}>
-                {t === "cues" ? "Cues" : "Shots"}
+                <Icon name={t === "cues" ? "keyframe" : "media"} /> {t === "cues" ? "Cues" : "Shots"}
               </button>
             ))}
           </div>
@@ -469,36 +484,38 @@ export function ScriptPage({
             ))}
           <ol className="cue-list">
             {tab === "shots"
-              ? shots.map(({ cue, entry, pending }) => (
-                  <CueRow key={cue.number} tag={cue.number} text={cue.text} plan={entry!.plan} where={sectionName(cue.section)} onShow={() => show(cue.span.from, cue.span.to)} jump={jump(cue)}>
-                    <Status of={SHOT[shotOf(cue.number) ?? "none"]} pending={pending} />
-                    {entry!.length ? ` · ${entry!.length} s` : ""}
-                  </CueRow>
-                ))
-              : parsed?.cues.map((c, i) => {
-                  const { entry, pending } = classOf(i);
-                  const made = madeFor(i);
-                  const anywhere = made ?? (project && timelines(project).some((t) => madeFor(i, t.tracks)));
-                  const status = anywhere ? MADE : shotOf(c.number) === "placed" ? SHOT.placed : entry ? STATUS[entry.kind] : UNKNOWN;
+              ? shots.map(({ cue, entry, pending, kind }) => {
+                  const status = SHOT[shotOf(cue.number) ?? "none"];
                   return (
                     <CueRow
-                      key={c.number}
-                      tag={c.number}
-                      text={c.text}
-                      plan={entry?.plan}
-                      where={`${sectionName(c.section)}${c.afterWord !== null ? ` · ${leadIn(c.afterWord)}` : ""}`}
-                      onShow={() => show(c.span.from, c.span.to)}
-                      jump={jump(c, made)}
+                      key={cue.number}
+                      cue={{ number: cue.number, kind, standing: pending ? "half" : STANDING[status[0]], name: KIND_NAMES[entry!.kind] }}
+                      text={cue.text}
+                      plan={entry!.plan}
+                      onShow={() => show(cue.span.from, cue.span.to)}
+                      jump={jump(cue)}
                     >
-                      {entry && `${KIND_NAMES[entry.kind]} · `}
-                      <Status of={status} pending={pending} />
+                      <StatusName of={status} pending={pending} />
+                      {entry!.length ? `, ${entry!.length} s` : ""}, {sectionName(cue.section)}
                     </CueRow>
                   );
-                })}
+                })
+              : stands.map(({ cue, entry, pending, made, status, standing, kind }) => (
+                  <CueRow
+                    key={cue.number}
+                    cue={{ number: cue.number, kind, standing, name: entry ? KIND_NAMES[entry.kind] : UNKNOWN[1] }}
+                    text={cue.text}
+                    plan={entry?.plan}
+                    onShow={() => show(cue.span.from, cue.span.to)}
+                    jump={jump(cue, made)}
+                  >
+                    <StatusName of={status} pending={pending} />, {leadIn(cue.afterWord)}
+                  </CueRow>
+                ))}
             {tab === "cues" &&
               parsed?.notes.map((n, i) => (
-                <CueRow key={`n${i}`} note text={n.text} where={sectionName(n.section)} onShow={() => show(n.span.from, n.span.to)}>
-                  Note to yourself
+                <CueRow key={`n${i}`} text={n.text} onShow={() => show(n.span.from, n.span.to)}>
+                  Note to yourself, {sectionName(n.section)}
                 </CueRow>
               ))}
           </ol>
@@ -527,10 +544,15 @@ export function ScriptPage({
               </button>
             </>
           ) : (
-            <span>
-              {count(parsed?.cues.length ?? 0, "cue")} · {count(parsed?.notes.length ?? 0, "note")}
-              {!!parsed?.warnings.length && <span className="st-need"> · {parsed.warnings.length} to fix</span>}
-            </span>
+            <>
+              <span>
+                {count(parsed?.cues.length ?? 0, "cue")}, {count(parsed?.notes.length ?? 0, "note")}
+              </span>
+              <span className="spacer" />
+              <span className="st-need">
+                {[needed && `${needed} need${needed === 1 ? "s" : ""} footage`, parsed?.warnings.length && `${parsed.warnings.length} to fix`].filter(Boolean).join(", ")}
+              </span>
+            </>
           )}
         </div>
       </aside>
@@ -538,47 +560,55 @@ export function ScriptPage({
   );
 }
 
-/// A cue or a note: what it says and where, and its place in the cut.
+/// A cue or a note: what it says, how it stands, and its place in the cut.
 function CueRow({
-  tag,
-  note,
+  cue,
   text,
   plan,
-  where,
   onShow,
   jump,
   children,
 }: {
-  tag?: number;
-  note?: boolean;
+  /// Absent for a note.
+  cue?: { number: number; kind: [Kind, IconName]; name: string; standing: Standing };
   text: string;
   /// What the agent means to do for it.
   plan?: string | null;
-  where: string;
   onShow: () => void;
   /// A link to its moment on the timeline.
   jump?: ReactNode;
   children: ReactNode;
 }) {
   return (
-    <li className={note ? "cue-row note" : "cue-row"}>
+    <li className={cue ? "cue-row" : "cue-row note"}>
       <button className="cue-body" onClick={onShow} title="Show it in the script">
-        <span className="cue-tag">{note ? "✎" : tag}</span>
-        <span className="cue-text">{text}</span>
-        {plan && <span className="cue-plan">{plan}</span>}
-        <small>{where}</small>
-        <small>{children}</small>
+        <span className="cue-lead">
+          {cue ? <Lozenge state={cue.standing} /> : <Icon name="pencil" />}
+          {cue?.number}
+        </span>
+        <span className="cue-says">
+          <b>{text}</b>
+          {plan && <span className="cue-plan">{plan}</span>}
+          <small>{children}</small>
+        </span>
       </button>
-      {jump}
+      <span className="cue-end">
+        {jump}
+        {cue && (
+          <span title={cue.name}>
+            <KindIcon kind={cue.kind[0]} icon={cue.kind[1]} />
+          </span>
+        )}
+      </span>
     </li>
   );
 }
 
-function Status({ of: [tone, name], pending }: { of: [string, string]; pending: boolean }) {
+function StatusName({ of: [tone, name], pending }: { of: Status; pending: boolean }) {
   return (
     <>
       <span className={tone}>{name}</span>
-      {pending && " · proposed"}
+      {pending && ", proposed"}
     </>
   );
 }

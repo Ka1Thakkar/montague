@@ -2,15 +2,16 @@
 //! footage. Asked for by the UI as clips come into view.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tauri::ipc::Response;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Manager, State};
 
 use crate::index::{peaks, stills};
 use crate::preview::decode::{self, Converter, Media, SeekResult};
-use crate::workspace::ProxyState;
+use crate::project::ShortId;
+use crate::workspace::{ProxyState, Workspace};
 
 /// How tall the pictures are, pixels: a track's height on a sharp screen.
 pub const HEIGHT: f64 = 116.0;
@@ -94,6 +95,30 @@ pub async fn clip_waveform(app: AppHandle, media: PathBuf) -> Result<Response, S
         }
         let _one = waveforms.measuring.lock().unwrap_or_else(|e| e.into_inner());
         peaks::cached(&waveforms.dir, &media)
+    })
+    .await
+}
+
+/// The picture at `at` seconds of timeline `on` as it is, or as changeset
+/// `changeset` would leave it, as a JPEG at most `width` pixels wide.
+#[tauri::command]
+pub async fn timeline_picture(workspace: State<'_, Workspace>, on: Option<ShortId>, changeset: Option<u64>, at: f64, width: u32) -> Result<Response, String> {
+    let project = {
+        let inner = workspace.lock();
+        let mut project = match changeset {
+            Some(id) => inner.session.staged(id).map_err(|e| e.to_string())?.clone(),
+            None => inner.session.project().clone(),
+        };
+        project.open(on).map_err(|e| e.to_string())?;
+        project
+    };
+    let end = project.duration().as_secs_f64();
+    if end <= 0.0 || !at.is_finite() {
+        return Err("there is nothing there to show".into());
+    }
+    in_background(move || {
+        let pictures = stills::timeline_pictures(Arc::new(project), &[at.clamp(0.0, end)]).map_err(|e| e.to_string())?;
+        Ok(stills::picture_jpegs(&pictures, width.clamp(16, 1280))?.remove(0))
     })
     .await
 }

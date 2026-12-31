@@ -32,13 +32,19 @@ export function pictureKey(project: Project, short: number) {
 /// A picture of thumbnail `short`, `width` pixels wide, or as `changeset`
 /// would leave it. Drawn again when `key` changes, with the last one there
 /// until then.
-export function useThumbnail(key: string, short: number, changeset: number | null, width: number): string | null {
+export const useThumbnail = (key: string, short: number, changeset: number | null, width: number) => useDrawn("thumbnail_picture", { short, changeset, width }, key);
+
+/// The same of a moment of a timeline: the full video's when `on` is null.
+export const useMoment = (key: string, on: number | null, changeset: number | null, at: number, width: number) => useDrawn("timeline_picture", { on, changeset, at, width }, key);
+
+function useDrawn(command: string, args: Record<string, number | null>, key: string): string | null {
+  const what = JSON.stringify(args);
   const [url, setUrl] = useState<string | null>(null);
   useEffect(() => {
     let current = true;
     // Not for every letter typed, or step of a slider.
     const soon = setTimeout(() => {
-      invoke<ArrayBuffer>("thumbnail_picture", { short, changeset, width })
+      invoke<ArrayBuffer>(command, args)
         .then((bytes) => current && setUrl(URL.createObjectURL(new Blob([bytes], { type: "image/jpeg" }))))
         // The preview says what is wrong.
         .catch(() => current && setUrl(null));
@@ -47,7 +53,7 @@ export function useThumbnail(key: string, short: number, changeset: number | nul
       current = false;
       clearTimeout(soon);
     };
-  }, [key, short, changeset, width]);
+  }, [key, command, what]);
   useEffect(() => () => void (url && URL.revokeObjectURL(url)), [url]);
   return url;
 }

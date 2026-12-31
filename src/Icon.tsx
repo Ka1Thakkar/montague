@@ -174,18 +174,32 @@ const PATHS = {
       <path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M3.4 12.6l1.4-1.4M11.2 4.8l1.4-1.4" />
     </>
   ),
+  pencil: <path d="M3 13l.8-3.2 7.4-7.3 2.3 2.3-7.3 7.4zM9.7 4l2.3 2.3" />,
   link: <path d="M7 9a2.5 2.5 0 0 0 3.5 0l2-2A2.5 2.5 0 0 0 9 3.5l-.5.5M9 7a2.5 2.5 0 0 0-3.5 0l-2 2A2.5 2.5 0 0 0 7 12.5l.5-.5" />,
 } as const;
 
 export type IconName = keyof typeof PATHS;
 
 /// A moment, and where it stands: hollow for nothing there, half for waiting
-/// on you, full for done.
-export function Lozenge({ state }: { state: "hollow" | "half" | "full" }) {
+/// on you, full for done. `need` is nothing there yet, and only you can say or
+/// supply it.
+export type Standing = "hollow" | "half" | "full" | "need";
+
+export function Lozenge({ state }: { state: Standing }) {
   return (
     <svg className={`lz ${state}`} viewBox="0 0 10 16" aria-hidden>
       <path d="M5 1 9 8 5 15 1 8z" />
-      {state !== "hollow" && <path className="in" d={state === "half" ? "M5 1v14L1 8z" : "M5 1 9 8 5 15 1 8z"} />}
+      {(state === "half" || state === "full") && <path className="in" d={state === "half" ? "M5 1v14L1 8z" : "M5 1 9 8 5 15 1 8z"} />}
+    </svg>
+  );
+}
+
+/// Where a video will be: the mark, not yet filled in.
+export function Vacant() {
+  return (
+    <svg className="vacant" viewBox="0 0 220 180" aria-hidden>
+      <path d="M42 5 73 90 42 175 11 90zM178 5l31 85-31 85-31-85z" />
+      <path className="in" d="M110 5l31 85-31 85-31-85zM110 74v32M94 90h32" />
     </svg>
   );
 }
