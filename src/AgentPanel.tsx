@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { canMake, clock, keepShort, makes, type Changeset } from "./project";
+import { BeforeAfter } from "./BeforeAfter";
+import { canMake, clock, keepShort, makes, type Changeset, type Project } from "./project";
 import { useThumbnail } from "./thumbnails";
 import { Icon, Lozenge, type IconName, type Standing } from "./Icon";
 import { toolWords } from "./agentTools";
@@ -100,8 +101,38 @@ function Did({ tool, input, result }: Extract<Entry, { kind: "tool" }>) {
   );
 }
 
+const isIdea = (c: Changeset) => !!c.makes?.thumbnail && canMake(c);
+
+/// Thumbnails the agent proposes, to pick from by their pictures.
+function Ideas({ changesets, onError }: { changesets: Changeset[]; onError: (e: unknown) => void }) {
+  const [picked, setPicked] = useState<number | null>(null);
+  const shown = changesets.find((c) => c.id === picked) ?? changesets[0];
+  return (
+    <NewShort changeset={shown} onError={onError}>
+      <div className="answers">
+        {changesets.map((c) => (
+          <button
+            key={c.id}
+            className="idea"
+            aria-pressed={c === shown}
+            aria-label={c.makes!.name}
+            title="Pick it, and show it in the preview"
+            onClick={() => {
+              setPicked(c.id);
+              showProposal({ changeset: c.id, proposal: null });
+            }}
+          >
+            <Pictured changeset={c} />
+          </button>
+        ))}
+      </div>
+    </NewShort>
+  );
+}
+
 /// A short the agent proposes: what it is and why, to keep or turn down.
-function NewShort({ changeset, onError }: { changeset: Changeset; onError: (e: unknown) => void }) {
+/// With `children`, it is the one picked of them.
+function NewShort({ changeset, onError, children }: { changeset: Changeset; onError: (e: unknown) => void; children?: ReactNode }) {
   const { name, length, firstLine, thumbnail } = changeset.makes!;
   const fits = canMake(changeset);
   const reason = changeset.proposals.find(makes)?.label;
@@ -117,7 +148,7 @@ function NewShort({ changeset, onError }: { changeset: Changeset; onError: (e: u
           {thumbnail ? "thumbnail" : `short, ${clock(length)}`}, {changeset.author}
         </span>
       </div>
-      {thumbnail && fits && <Pictured changeset={changeset} />}
+      {children ?? (thumbnail && fits && <div className="new-picture"><Pictured changeset={changeset} /></div>)}
       {firstLine && <p className="first-line">“{firstLine}”</p>}
       {reason && <p className="meta">{reason}</p>}
       {!fits ? (
@@ -127,9 +158,9 @@ function NewShort({ changeset, onError }: { changeset: Changeset; onError: (e: u
       )}
       <div className="changeset-actions">
         <button className="primary" disabled={!fits} onClick={() => keepShort(changeset).catch(onError)} title="Add it to the project, as one undo step">
-          Keep
+          {children ? "Keep this one" : "Keep"}
         </button>
-        <button onClick={() => invoke("changeset_reject", { id: changeset.id }).catch(onError)}>Reject</button>
+        <button onClick={() => invoke("changeset_reject", { id: changeset.id }).catch(onError)}>{children ? "Reject this one" : "Reject"}</button>
       </div>
     </div>
   );
@@ -138,10 +169,11 @@ function NewShort({ changeset, onError }: { changeset: Changeset; onError: (e: u
 /// The thumbnail a changeset would make.
 function Pictured({ changeset: { id, makes, proposals } }: { changeset: Changeset }) {
   const picture = useThumbnail(JSON.stringify(proposals), makes!.id, id, 480);
-  return <div className="new-picture">{picture && <img src={picture} alt="" draggable={false} />}</div>;
+  return picture && <img src={picture} alt="" draggable={false} />;
 }
 
 export function AgentPanel({
+  project,
   changesets,
   session,
   shown,
@@ -152,6 +184,7 @@ export function AgentPanel({
   grip,
   onSettings,
 }: {
+  project: Project | null;
   changesets: Changeset[];
   /// The open project's session; ticks belong to it.
   session: number | null;
@@ -355,6 +388,9 @@ export function AgentPanel({
         {changesets.length > 0 && (
           <div className="proposed">
             {changesets.map((c) => {
+              // Several thumbnails by one agent go together, where the first is.
+              const ideas = isIdea(c) ? changesets.filter((o) => isIdea(o) && o.author === c.author) : [];
+              if (ideas.length > 1) return c === ideas[0] && <Ideas key={`ideas-${c.author}`} changesets={ideas} onError={onError} />;
               if (c.makes) return <NewShort key={c.id} changeset={c} onError={onError} />;
               const blocked = c.proposals.some((p) => p.conflict && !skipped.has(p.id));
               const chosen = c.proposals.filter((p) => !skipped.has(p.id)).length;
@@ -367,6 +403,7 @@ export function AgentPanel({
                     </button>
                     <span className="meta">{c.author}</span>
                   </div>
+                  {project && <BeforeAfter changeset={c} project={project} />}
                   {c.proposals.map((p) => (
                     <div key={p.id} className={`proposal${p.conflict ? " conflict" : ""}`}>
                       <input type="checkbox" aria-label={`Include “${p.label}”`} checked={!skipped.has(p.id)} onChange={() => toggle(p.id)} />

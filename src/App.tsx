@@ -2020,6 +2020,7 @@ function App({ panel }: { panel?: Panel }) {
   );
   const agentPanel = (
     <AgentPanel
+      project={project ?? null}
       changesets={changesets}
       session={session}
       shown={agentShown}
