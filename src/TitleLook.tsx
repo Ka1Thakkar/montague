@@ -1,7 +1,7 @@
 // How the selected titles read and look, in the inspector.
 
 import { useEffect, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { FontPicker } from "./FontPicker";
 import { Amount, Check, Choices, Row, Slide } from "./controls";
 import type { Align, Placement, Title, TitleChange } from "./project";
 
@@ -78,7 +78,7 @@ export function TitleLook({ title, count, subtitles, onChange }: { title: Title;
           <Check label="Colour each word as it is said" checked={subtitles.colourWords} onChange={subtitles.onColourWords} />
         </>
       )}
-      <Font value={title.font} onChange={(font) => onChange({ font })} />
+      <Font value={title.font} sample={title.text.split("\n")[0].slice(0, 40)} onChange={(font) => onChange({ font })} />
       <Row label="Weight">
         <select aria-label="Weight" value={title.weight} onChange={(e) => onChange({ weight: Number(e.currentTarget.value) })}>
           {!WEIGHTS.some(([w]) => w === title.weight) && <option value={title.weight}>{title.weight}</option>}
@@ -113,48 +113,12 @@ export function TitleLook({ title, count, subtitles, onChange }: { title: Title;
 }
 
 /// `usual` is what no font of its own is called.
-export function Font({ value, usual = "System", onChange }: { value: string; usual?: string; onChange: (font: string) => void }) {
-  const fonts = useFonts();
-  // A font from another computer is still what is asked for.
-  const missing = value !== "" && fonts !== null && !fonts.includes(value);
+export function Font({ value, usual = "System", sample, onChange }: { value: string; usual?: string; sample?: string; onChange: (font: string) => void }) {
   return (
     <Row label="Font">
-      <select aria-label="Font" value={value} onChange={(e) => onChange(e.currentTarget.value)}>
-        <option value="">{usual}</option>
-        {value !== "" && (missing || fonts === null) && (
-          <option value={value}>
-            {value}
-            {missing ? " (not on this computer)" : ""}
-          </option>
-        )}
-        {fonts?.map((f) => (
-          <option key={f} value={f}>
-            {f}
-          </option>
-        ))}
-      </select>
+      <FontPicker label="Font" value={value} usual={usual} sample={sample} onChange={onChange} />
     </Row>
   );
-}
-
-/// The computer's fonts; null until they are listed, once.
-let listed: string[] | null = null;
-function useFonts() {
-  const [fonts, setFonts] = useState(listed);
-  useEffect(() => {
-    let alive = true;
-    if (!listed)
-      invoke<string[]>("title_fonts")
-        .then((f) => {
-          listed = f;
-          if (alive) setFonts(f);
-        })
-        .catch(() => {});
-    return () => {
-      alive = false;
-    };
-  }, []);
-  return fonts;
 }
 
 /// Text sent as it is typed: what the field shows, and how to change it.

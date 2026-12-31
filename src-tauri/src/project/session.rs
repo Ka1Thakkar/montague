@@ -724,6 +724,11 @@ impl PendingSave {
         store::save(&self.project, &self.dir)?;
         Ok(())
     }
+
+    /// Saves the added fonts it uses with it.
+    pub fn write_fonts(&self, fonts: &crate::fonts::Fonts) -> Result<(), String> {
+        fonts.save(&self.project, &self.dir)
+    }
 }
 
 pub struct Session {

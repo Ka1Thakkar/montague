@@ -2,17 +2,22 @@
 // behave, speech models, and connecting agents from other apps. Opened
 // from the header or with ⌘, (Ctrl+, elsewhere).
 
-import { useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { ask } from "@tauri-apps/plugin-dialog";
+import { FontPicker } from "./FontPicker";
+import { addFonts, FontsInUse, stack, useFonts, type Added } from "./fonts";
+import { Icon, type IconName } from "./Icon";
 import { accentNow, ACCENTS, THEMES, loadAccent, loadTheme, saveAccent, saveTheme, type Mode, type Theme } from "./theme";
-import { useDials, useToolNames, usePaceFromTakes, useProxiesPref, useScriptView, useVim, useWpm } from "./prefs";
+import { useDials, useKeepFonts, useScriptFont, useToolNames, useUiFont, usePaceFromTakes, useProxiesPref, useScriptView, useVim, useWpm } from "./prefs";
 import { SpeechSettings, type Speech } from "./Speech";
 import { WpmInput } from "./ScriptPage";
 import { CliMark } from "./CliMark";
 import { CLIS, DEFAULT_MODEL, connectionName, useAgentConnections, type Cli, type Connection as Account } from "./agentConnections";
 
-export const SECTIONS = ["Appearance", "Script editor", "Playback", "Speech", "Agents"] as const;
+export const SECTIONS = ["Appearance", "Fonts", "Script editor", "Playback", "Speech", "Agents"] as const;
 export type Section = (typeof SECTIONS)[number];
+const ICONS: Record<Section, IconName> = { Appearance: "colour", Fonts: "text", "Script editor": "script", Playback: "play", Speech: "speech", Agents: "chat" };
 
 export function Settings({
   section,
@@ -49,12 +54,13 @@ export function Settings({
         <nav aria-label="Settings sections">
           {SECTIONS.map((s) => (
             <button key={s} aria-current={s === section} onClick={() => onSection(s)}>
-              {s}
+              <Icon name={ICONS[s]} /> {s}
             </button>
           ))}
         </nav>
         <section key={section}>
           {section === "Appearance" && <Appearance />}
+          {section === "Fonts" && <FontSettings />}
           {section === "Script editor" && <ScriptEditorSettings />}
           {section === "Playback" && <Playback failures={proxyFailures} />}
           {section === "Speech" && <SpeechSettings speech={speech} />}
@@ -143,6 +149,78 @@ function Appearance() {
           <div className="help">Over the timeline. Without them, a name shows when you point at a tool.</div>
         </span>
         <Switch on={names} onChange={setNames} label="Names beside the tools" />
+      </div>
+    </>
+  );
+}
+
+function FontSettings() {
+  const [ui, setUi] = useUiFont();
+  const [script, setScript] = useScriptFont();
+  const [keep, setKeep] = useKeepFonts();
+  const { added } = useFonts();
+  const inUse = useContext(FontsInUse);
+  const [error, setError] = useState<string | null>(null);
+  const attempt = (doing: Promise<unknown>) => {
+    setError(null);
+    doing.catch((e) => setError(String(e)));
+  };
+  const remove = async ({ name }: Added) => {
+    const used = inUse.get(name);
+    const sure = await ask(`Montague's copy of ${name} is deleted.${used ? " This project uses it, and shows another font in its place unless it is saved with it." : ""}`, { title: `Remove ${name}?`, kind: "warning", okLabel: "Remove", cancelLabel: "Cancel" });
+    if (sure) await invoke("fonts_remove", { name });
+  };
+  return (
+    <>
+      <h2>Fonts</h2>
+      <div className="setrow">
+        <span>
+          Interface
+          <div className="help">Menus, panels and buttons.</div>
+        </span>
+        <FontPicker label="Interface font" value={ui} usual="System" onChange={setUi} />
+      </div>
+      <div className="setrow">
+        <span>
+          Script
+          <div className="help">The words you write and say: the script page, and subtitles on the timeline.</div>
+        </span>
+        <FontPicker label="Script font" value={script} usual="Same as the interface" onChange={setScript} />
+      </div>
+      <div className="setrow">
+        <span>
+          Your fonts
+          <div className="help">For titles, cards, subtitles and thumbnails. Fonts installed on this computer are there already.</div>
+        </span>
+        <button onClick={() => attempt(addFonts())}>
+          <Icon name="plus" /> Add fonts…
+        </button>
+      </div>
+      {error && <p className="warnbox">{error}</p>}
+      {added.length > 0 && (
+        <ul className="your-fonts">
+          {added.map((f) => (
+            <li key={f.name}>
+              <b style={{ fontFamily: stack(f.name) }}>{f.name}</b>
+              <small>{f.styles.length === 1 ? "1 style" : `${f.styles.length} styles`}</small>
+              <small>{!inUse.has(f.name) ? "Not used" : inUse.get(f.name) === 1 ? "Used once" : `Used ${inUse.get(f.name)} times`}</small>
+              {f.own ? (
+                <button className="ghost icon" onClick={() => attempt(remove(f))} aria-label={`Remove ${f.name}`} title="Remove it from Montague">
+                  <Icon name="trash" />
+                </button>
+              ) : (
+                <small>Came with the project</small>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      <div className="setrow">
+        <span>
+          Keep them with the project
+          <div className="help">Saving copies the added fonts a project uses into it, so it looks the same on another computer. Some fonts' licences don't allow that.</div>
+        </span>
+        <Switch on={keep} onChange={setKeep} label="Keep them with the project" />
       </div>
     </>
   );

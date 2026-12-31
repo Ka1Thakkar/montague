@@ -23,7 +23,8 @@ import { AgentPanel } from "./AgentPanel";
 import { SpeechStatus, useSpeech } from "./Speech";
 import { SECTIONS, Settings, type Section } from "./Settings";
 import { loadTheme, saveTheme, THEMES } from "./theme";
-import { SPEEDS, useBinTab, useProxiesPref, useSafeAreas, useSpeed, useWholePicture, useToolNames } from "./prefs";
+import { SPEEDS, useBinTab, useProxiesPref, useSafeAreas, useSpeed, useWholePicture, useToolNames, useKeepFonts } from "./prefs";
+import { FONT_FILE, fontsIn, FontsInUse } from "./fonts";
 import { nextShuttleRate } from "./shuttle";
 import { Guides, GuidesMenu } from "./Guides";
 import { useView } from "./view";
@@ -460,6 +461,11 @@ function App({ panel }: { panel?: Panel }) {
   useEffect(() => {
     if (main) invoke("proxy_set_enabled", { enabled: useProxies }).catch(fail);
   }, [main, useProxies, fail]);
+  const [keepFonts] = useKeepFonts();
+  useEffect(() => {
+    if (main) invoke("fonts_keep", { on: keepFonts }).catch(fail);
+  }, [main, keepFonts, fail]);
+  const fontsInUse = useMemo(() => fontsIn(project), [project]);
 
   useEffect(() => {
     if (main) invoke("preview_set_speed", { speed: voicing ? 1 : speed }).catch(fail);
@@ -1339,7 +1345,9 @@ function App({ panel }: { panel?: Panel }) {
         const paths = e.payload.paths;
         const project = paths.find((p) => /\.montague\/?$/.test(p));
         if (project) latest.current.openProjectAt(project);
-        else if (paths.length) {
+        else if (paths.length && paths.every((p) => FONT_FILE.test(p))) {
+          invoke<string[]>("fonts_add", { paths }).then((names) => setNotice(`Added ${names.join(", ")}`), fail);
+        } else if (paths.length) {
           // Onto the project's files, they only join those.
           const at = e.payload.position.toLogical(window.devicePixelRatio);
           const unplaced = document.elementFromPoint(at.x, at.y)?.closest(".bin") != null;
@@ -2200,6 +2208,7 @@ function App({ panel }: { panel?: Panel }) {
 
   if (panel)
     return (
+      <FontsInUse.Provider value={fontsInUse}>
       <div className="app solo" data-nonames={names ? undefined : ""} ref={root}>
         {panel === "timeline" ? timelinePanel : panel === "inspector" ? inspectorPanel : panel === "script" ? scriptPage : mediaPanel}
         {ghost}
@@ -2207,9 +2216,11 @@ function App({ panel }: { panel?: Panel }) {
         {cover}
         {toast}
       </div>
+      </FontsInUse.Provider>
     );
 
   return (
+    <FontsInUse.Provider value={fontsInUse}>
     <div className="app" data-nonames={names ? undefined : ""} ref={root}>
       {/* The window's title bar: drag it by its empty parts. */}
       <header className="top" data-tauri-drag-region>
@@ -2358,6 +2369,7 @@ function App({ panel }: { panel?: Panel }) {
       {cover}
       {toast}
     </div>
+    </FontsInUse.Provider>
   );
 }
 

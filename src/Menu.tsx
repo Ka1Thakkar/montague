@@ -1,12 +1,13 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 
 /// Closes what is `open` in `root` on a press elsewhere, or Escape.
-export function useDismiss(root: RefObject<HTMLElement | null>, open: boolean, close: () => void) {
+/// `also` is a part of it that is elsewhere in the page.
+export function useDismiss(root: RefObject<HTMLElement | null>, open: boolean, close: () => void, also?: RefObject<HTMLElement | null>) {
   const latest = useRef(close);
   latest.current = close;
   useEffect(() => {
     if (!open) return;
-    const away = (e: PointerEvent) => !root.current?.contains(e.target as Node) && latest.current();
+    const away = (e: PointerEvent) => ![root, also].some((r) => r?.current?.contains(e.target as Node)) && latest.current();
     const key = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       e.stopPropagation();
@@ -18,7 +19,7 @@ export function useDismiss(root: RefObject<HTMLElement | null>, open: boolean, c
       window.removeEventListener("pointerdown", away, true);
       window.removeEventListener("keydown", key, true);
     };
-  }, [root, open]);
+  }, [root, also, open]);
 }
 
 /// A button with a small panel above it, or below, closed by a press elsewhere or

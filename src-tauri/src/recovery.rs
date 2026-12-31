@@ -102,6 +102,7 @@ pub async fn recovery_restore(app: AppHandle, recoveries: State<'_, Recoveries>,
         }
         recovery.write(&project, origin.as_deref()).map_err(|e| format!("couldn't restore the copy: {e}"))?;
     }
+    crate::fonts::Fonts::open(&app, origin.as_deref());
     inner.session = Session::recovered(project, origin);
     inner.publish(&app, true)?;
     drop(inner);

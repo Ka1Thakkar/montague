@@ -3,6 +3,7 @@
 
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { useFonts } from "./fonts";
 import { clock, duration, timelines, type Project } from "./project";
 
 /// The moment that is the picture, seconds. Mirrors thumbnail.rs.
@@ -39,6 +40,7 @@ export const useMoment = (key: string, on: number | null, changeset: number | nu
 
 function useDrawn(command: string, args: Record<string, number | null>, key: string): string | null {
   const what = JSON.stringify(args);
+  const { version } = useFonts();
   const [url, setUrl] = useState<string | null>(null);
   useEffect(() => {
     let current = true;
@@ -53,7 +55,7 @@ function useDrawn(command: string, args: Record<string, number | null>, key: str
       current = false;
       clearTimeout(soon);
     };
-  }, [key, command, what]);
+  }, [key, command, what, version]);
   useEffect(() => () => void (url && URL.revokeObjectURL(url)), [url]);
   return url;
 }
