@@ -17,6 +17,7 @@ pub mod cutout;
 pub mod scenes;
 pub mod decode;
 pub mod frames;
+mod ground;
 pub mod timeline_audio;
 pub mod timeline_video;
 pub mod lut;
@@ -40,7 +41,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use audio::Volume;
 use player::PlayerCmd;
 
-use crate::project::{ClipId, Color, Grade, Placement};
+use crate::project::{ClipId, Color, Grade, Mount, Placement, Zoom, zoom};
 
 pub struct Plane {
     pub data: Vec<u8>,
@@ -82,6 +83,32 @@ pub struct Layer {
     pub own_size: Option<(f64, f64)>,
     pub look: Look,
     pub effect: Effect,
+    /// How its edge is drawn, for one that isn't just a rectangle.
+    pub edge: Option<Edge>,
+}
+
+/// The edge of a layer. Lengths are parts of the layer's own height, before
+/// it is cropped.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Edge {
+    /// How round its corners are.
+    pub corner: f64,
+    /// How far in from its sides it takes to be solid, for a shadow; 0 for a
+    /// sharp edge.
+    pub blur: f64,
+    /// What isn't drawn of it, so it can't be seen through what goes there.
+    pub hole: Option<Hole>,
+}
+
+/// A rectangle with round corners somewhere in a layer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hole {
+    /// Its middle, from the layer's.
+    pub at: (f64, f64),
+    /// Degrees clockwise, on top of the layer's own.
+    pub rotation: f64,
+    pub size: (f64, f64),
+    pub corner: f64,
 }
 
 /// How a layer's colours are changed.
@@ -109,6 +136,8 @@ impl Look {
 pub enum Trying {
     Placement(Placement),
     Grade(Grade),
+    Zooms(Vec<Zoom>),
+    Mount(Mount),
 }
 
 /// What a transition does to a layer, besides moving or fading it.
@@ -139,7 +168,7 @@ impl Picture {
     /// with nothing to blend: then it needs no compositing.
     pub fn plain(&self) -> Option<&Arc<VideoFrame>> {
         match &self.layers[..] {
-            [only] if only.placement == Placement::default() && only.own_size.is_none() && only.effect == Effect::default() && only.look.is_plain() && only.frame.alpha.is_none() => Some(&only.frame),
+            [only] if only.placement == Placement::default() && only.own_size.is_none() && only.edge.is_none() && only.effect == Effect::default() && only.look.is_plain() && only.frame.alpha.is_none() => Some(&only.frame),
             _ => None,
         }
     }
@@ -591,6 +620,24 @@ pub fn preview_try_grade(preview: State<'_, Preview>, clip: ClipId, grade: Optio
         return Err("a change to colour must be made of numbers".into());
     }
     preview.send(PlayerCmd::Try(grade.map(|g| (clip, Trying::Grade(g.clamped())))))
+}
+
+/// As [`preview_try_placement`], for where a clip zooms in.
+#[tauri::command]
+pub fn preview_try_zooms(preview: State<'_, Preview>, clip: ClipId, zooms: Option<Vec<Zoom>>) -> Result<(), String> {
+    if zooms.iter().flatten().any(|z| !z.is_finite()) {
+        return Err("a zoom must be made of numbers".into());
+    }
+    preview.send(PlayerCmd::Try(zooms.map(|z| (clip, Trying::Zooms(zoom::settled(&z))))))
+}
+
+/// As [`preview_try_placement`], for the background a clip is set on.
+#[tauri::command]
+pub fn preview_try_mount(preview: State<'_, Preview>, clip: ClipId, mount: Option<Mount>) -> Result<(), String> {
+    if mount.is_some_and(|m| !m.is_finite()) {
+        return Err("a background must be made of numbers".into());
+    }
+    preview.send(PlayerCmd::Try(mount.map(|m| (clip, Trying::Mount(m.clamped())))))
 }
 
 /// Loops playback over `[start, end]` timeline seconds; `None` stops.

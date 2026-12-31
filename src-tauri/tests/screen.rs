@@ -252,7 +252,7 @@ fn a_recording_goes_at_the_end_with_its_voice() {
     let mut s = Session::default();
     let size = |s: &Session| (s.project().settings.width, s.project().settings.height);
     let before = size(&s);
-    s.add_recording(&file("Screen 1.mp4", 10.0, true), Some(&file("Screen 1 voice.wav", 9.9, false)), 8.51).unwrap();
+    s.add_recording(&file("Screen 1.mp4", 10.0, true), Some(&file("Screen 1 voice.wav", 9.9, false)), 8.51, &[]).unwrap();
     s.project().validate().unwrap();
     // The first one sets the frame rate, and not the size.
     assert_eq!((size(&s), s.project().settings.rate), (before, Rate { num: 60, den: 1 }));
@@ -265,14 +265,14 @@ fn a_recording_goes_at_the_end_with_its_voice() {
 
     // The next follows, and its voice has room beside a longer sound.
     s.add_take(&file("long.wav", 30.0, false), 9.0, 0.0).unwrap();
-    s.add_recording(&file("Screen 2.mp4", 4.0, true), Some(&file("Screen 2 voice.wav", 4.0, false)), 4.0).unwrap();
+    s.add_recording(&file("Screen 2.mp4", 4.0, true), Some(&file("Screen 2 voice.wav", 4.0, false)), 4.0, &[]).unwrap();
     s.project().validate().unwrap();
     near(clips(&s, TrackKind::Video), &[(0.0, 8.5), (8.5, 4.0)]);
     near(clips(&s, TrackKind::Audio), &[(0.0, 8.5), (9.0, 30.0), (8.5, 4.0)]);
     // One step, files and all.
     assert_eq!(s.undo().as_deref(), Some("Record Screen"));
     assert_eq!(s.project().media.len(), 3);
-    assert!(s.add_recording(&file("Screen 3.mp4", 4.0, true), None, 0.001).is_err());
+    assert!(s.add_recording(&file("Screen 3.mp4", 4.0, true), None, 0.001, &[]).is_err());
 }
 
 #[test]

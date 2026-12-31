@@ -10,11 +10,13 @@ import { CARDS } from "./Library";
 import { Thumb } from "./MediaBin";
 import { FILLING, fillScale, LARGEST, samePlacement, shapeOf, sizeIn, SMALLEST, type Tried } from "./placement";
 import { position, usePlayback } from "./playback";
-import { baseName, canCutOut, clipName, DUCK, FINDS_SUBJECTS, isDrawn, FLICKS_PER_SECOND, formatTime, fps as rateFps, MOST_DUCK, secs, speedOf, type CardChange, type CardLookChange, type CardStyle, type Clip, type Edit, type Framing, type Grade, type GradeChange, type Motion, type Placement, type PlacementChange, type Paint, type Project, type SceneChange, type SceneLayer, type Template, type Track, type Transition } from "./project";
+import { baseName, canCutOut, clipName, DUCK, FINDS_SUBJECTS, isDrawn, FLICKS_PER_SECOND, formatTime, fps as rateFps, MOST_DUCK, secs, speedOf, type CardChange, type CardLookChange, type CardStyle, type Clip, type Edit, type Framing, type Grade, type GradeChange, type Motion, type Mount, type Placement, type PlacementChange, type Paint, type Project, type SceneChange, type SceneLayer, type Template, type Track, type Transition, type Zoom } from "./project";
 import { useFolded } from "./prefs";
 import { onThumbnail } from "./thumbnails";
 import { Colour as Swatch, Font, LiveText, TitleLook } from "./TitleLook";
 import { transitionAt } from "./transitions";
+import { Background, ZoomLook, Zooms } from "./ZoomLook";
+import { canMount, pickedZoom, type Clicks, type PickedZoom } from "./zooms";
 
 export type ClipEdge = "start" | "end";
 
@@ -55,6 +57,16 @@ type Props = {
   onPlace: (clips: number[], change: PlacementChange, reset?: boolean) => void;
   onTryGrade: (clip: number, grade: Grade | null) => void;
   onGrade: (clips: number[], change: GradeChange, reset?: boolean) => void;
+  onTryZooms: (clip: number, zooms: Zoom[] | null) => void;
+  onTryMount: (clip: number, mount: Mount | null) => void;
+  /// Makes an edit to what is being tried.
+  onTried: (edit: Edit & { clips: number[] }) => void;
+  /// Where recordings are clicked, and the zoom picked on the timeline.
+  clicks: Clicks;
+  zoom: PickedZoom | null;
+  onZoom: (zoom: PickedZoom | null) => void;
+  /// Has clips zoom in on what is clicked in them.
+  onClicks: (clips: number[]) => void;
   onEdit: (edit: Edit) => void;
   onSeek: (time: number) => void;
   /// Has the parts of a card come on as they are said.
@@ -77,7 +89,7 @@ type Props = {
 
 /// With several clips selected each part starts from the first it's about,
 /// and changes only what is touched, on all of them.
-export function Inspector({ head, project, selection, away, making, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, onSeek, onTime, onColourWords, following, onFollow, finding, onCutOut, asked, onProject }: Props) {
+export function Inspector({ head, project, selection, away, making, tried, onTry, onPlace, onTryGrade, onGrade, onTryZooms, onTryMount, onTried, clicks, zoom, onZoom, onClicks, onEdit, onSeek, onTime, onColourWords, following, onFollow, finding, onCutOut, asked, onProject }: Props) {
   const all = (project?.tracks ?? []).flatMap((track) => track.clips.filter((c) => selection.has(c.id)).map((clip) => ({ clip, track })));
   const picked = all.filter(({ track }) => !track.locked);
   // Once a control has been used with the pointer, the keys go back to the
@@ -100,7 +112,7 @@ export function Inspector({ head, project, selection, away, making, tried, onTry
         {!project ? null : away ? (
           <p className="insp-empty">{making ? "This isn't yours yet. Keep it to change what is on it." : "This is the timeline as the agent would leave it. Switch it to Current to change your clips."}</p>
         ) : picked.length ? (
-          <Clips key={picked.map(({ clip }) => clip.id).join()} {...{ project, picked, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, onSeek, onTime, onColourWords, following, onFollow, finding, onCutOut, asked }} />
+          <Clips key={picked.map(({ clip }) => clip.id).join()} {...{ project, picked, tried, onTry, onPlace, onTryGrade, onGrade, onTryZooms, onTryMount, onTried, clicks, zoom, onZoom, onClicks, onEdit, onSeek, onTime, onColourWords, following, onFollow, finding, onCutOut, asked }} />
         ) : all.length ? (
           <p className="insp-empty">{all.length > 1 ? "These clips are on locked tracks." : `${all[0].track.name} is locked. Unlock it to change this clip.`}</p>
         ) : (
@@ -140,7 +152,7 @@ function About({ project, onProject }: { project: Project; onProject: () => void
 
 type Picked = { clip: Clip; track: Track }[];
 
-function Clips({ project, picked: kept, tried, onTry, onPlace, onTryGrade, onGrade, onEdit, onSeek, onTime, onColourWords, following, onFollow, finding, onCutOut, asked }: Pick<Props, "tried" | "onTry" | "onPlace" | "onTryGrade" | "onGrade" | "onEdit" | "onSeek" | "onTime" | "onColourWords" | "following" | "onFollow" | "finding" | "onCutOut" | "asked"> & { project: Project; picked: Picked }) {
+function Clips({ project, picked: kept, tried, onTry, onPlace, onTryGrade, onGrade, onTryZooms, onTryMount, onTried, clicks, zoom, onZoom, onClicks, onEdit, onSeek, onTime, onColourWords, following, onFollow, finding, onCutOut, asked }: Pick<Props, "tried" | "onTry" | "onPlace" | "onTryGrade" | "onGrade" | "onTryZooms" | "onTryMount" | "onTried" | "clicks" | "zoom" | "onZoom" | "onClicks" | "onEdit" | "onSeek" | "onTime" | "onColourWords" | "following" | "onFollow" | "finding" | "onCutOut" | "asked"> & { project: Project; picked: Picked }) {
   const fps = rateFps(project.settings.rate);
   /// On a thumbnail, where nothing is about time.
   const still = onThumbnail(project);
@@ -167,6 +179,8 @@ function Clips({ project, picked: kept, tried, onTry, onPlace, onTryGrade, onGra
   const heard = clips.filter((c) => c.sound && project.media[String(c.media)]?.hasAudio);
   const held = pictures.filter((c) => canCutOut(project, c));
   const moving = clips.filter((c) => !isDrawn(c) && c.speed !== 0 && !project.media[String(c.media)]?.still);
+  const grounded = footage.filter((c) => canMount(project, c));
+  const zoomed = clips.length === 1 ? pickedZoom(project, zoom) : null;
   const start = Math.min(...clips.map((c) => c.start));
   const end = Math.max(...clips.map((c) => c.start + c.duration));
   return (
@@ -189,6 +203,7 @@ function Clips({ project, picked: kept, tried, onTry, onPlace, onTryGrade, onGra
           )}
         </div>
       </div>
+      {zoomed && <ZoomLook key={zoomed.index} {...{ project, clip: zoomed.clip, index: zoomed.index, zoom: zoomed.zoom }} clicks={clicks.get(zoomed.clip.media)} onTry={onTryZooms} onEdit={onTried} onPick={onZoom} />}
       {first.keys && <Keyframes {...{ clip: first, clips, time, fps, over, onEdit, onSeek }} />}
       {lines.length > 0 && <Lines {...{ project, lines, tried, onTry, onPlace, onEdit, onColourWords }} />}
       {titles.length > 0 && (
@@ -200,6 +215,8 @@ function Clips({ project, picked: kept, tried, onTry, onPlace, onTryGrade, onGra
       {cards.length > 0 && <Look project={project} cards={cards} onEdit={onEdit} />}
       {scene && <Layers project={project} clip={scene} onChange={(change) => onEdit({ kind: "setScene", clip: scene.id, change })} />}
       {pictures.length > 0 && <Picture {...{ project, clips: pictures, note: of(pictures, clips), tried, onTry, onPlace, following, onFollow, onEdit }} />}
+      {!still && !zoomed && clips.length === 1 && grounded.length > 0 && speedOf(first) !== 0 && <Zooms {...{ project, clip: first, fps, onEdit, onClicks }} clicks={clicks.get(first.media)} onPick={onZoom} />}
+      {grounded.length > 0 && <Background {...{ project, clips: grounded, note: of(grounded, clips) }} onTry={onTryMount} onEdit={onTried} />}
       {FINDS_SUBJECTS && held.length > 0 && <CutOut {...{ project, clips: held, note: of(held, clips), finding, onCutOut, onEdit }} />}
       {footage.length > 0 && <Colour clips={footage} note={of(footage, clips)} onTry={onTryGrade} onGrade={onGrade} />}
       {moving.length > 0 && <Speed clips={moving} onEdit={onEdit} />}

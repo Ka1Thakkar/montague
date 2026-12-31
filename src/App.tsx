@@ -5,7 +5,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow, Window } from "@tauri-apps/api/window";
 import { ask, open, save } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
-import { duration as projectDuration, formatTime, isDrawn, FLICKS_PER_SECOND, fps as rateFps, baseName, projectName, secs, Snapshot, type Copied, type Edit, type Media, type Project, type ScriptDoc, type Transition, markerTimes, clipName, timelines, canMake, keepShort, type TitleStyle } from "./project";
+import { duration as projectDuration, formatTime, isDrawn, FLICKS_PER_SECOND, fps as rateFps, baseName, projectName, secs, speedOf, Snapshot, type Copied, type Edit, type Media, type Project, type ScriptDoc, type Transition, markerTimes, clipName, timelines, canMake, keepShort, type TitleStyle } from "./project";
 import { Timeline, type Drop } from "./Timeline";
 import { TimelineTabs } from "./TimelineTabs";
 import { ThumbnailBoard } from "./ThumbnailBoard";
@@ -47,6 +47,7 @@ import { MediaBin } from "./MediaBin";
 import { Subtitles } from "./Subtitles";
 import { Inspector, type ClipEdge } from "./Inspector";
 import { shapeOf, sizeIn, useOwnBox, usePlacing } from "./placement";
+import { pickedZoom, setZooms, spaced, useClicks, withNew, zoomable, zoomedAt, zoomsOf, type PickedZoom } from "./zooms";
 import { ScriptPage, type ScriptPlace } from "./ScriptPage";
 import { editorUndo, flushScript } from "./ScriptEditor";
 import { Icon } from "./Icon";
@@ -81,11 +82,11 @@ const PAGE_KEY = "montague.page";
 type Page = "script" | "edit";
 /// Menu actions that act on the timeline; on the Script page they'd change
 /// something out of sight, so they wait for the Edit page.
-const TIMELINE_ACTIONS = new Set(["import_on_top", "add_title", "voice_over", "make_subtitles", "split", "delete", "ripple_delete", "detach_sound", "freeze", "keyframe", "next_keyframe", "previous_keyframe", "nudge_left", "nudge_right", "slip_left", "slip_right", "add_marker", "next_marker", "previous_marker", "paste_insert", "duplicate", "mark_in", "mark_out", "clear_marks", "go_in", "go_out", "toggle_loop", "toggle_safe_areas", "new_short", "make_short", "delete_short", "new_thumbnail"]);
+const TIMELINE_ACTIONS = new Set(["import_on_top", "add_zoom", "zoom_on_clicks", "add_title", "voice_over", "make_subtitles", "split", "delete", "ripple_delete", "detach_sound", "freeze", "keyframe", "next_keyframe", "previous_keyframe", "nudge_left", "nudge_right", "slip_left", "slip_right", "add_marker", "next_marker", "previous_marker", "paste_insert", "duplicate", "mark_in", "mark_out", "clear_marks", "go_in", "go_out", "toggle_loop", "toggle_safe_areas", "new_short", "make_short", "delete_short", "new_thumbnail"]);
 
 /// Those about time or sound, which a thumbnail has none of, or its size,
 /// which is always the same.
-const NOT_ON_THUMBNAILS = ["voice_over", "make_subtitles", "split", "detach_sound", "freeze", "keyframe", "next_keyframe", "previous_keyframe", "nudge_left", "nudge_right", "slip_left", "slip_right", "add_marker", "next_marker", "previous_marker", "mark_in", "mark_out", "clear_marks", "go_in", "go_out", "toggle_loop", "add_video_track", "add_audio_track", "play", "project_settings"];
+const NOT_ON_THUMBNAILS = ["voice_over", "add_zoom", "zoom_on_clicks", "make_subtitles", "split", "detach_sound", "freeze", "keyframe", "next_keyframe", "previous_keyframe", "nudge_left", "nudge_right", "slip_left", "slip_right", "add_marker", "next_marker", "previous_marker", "mark_in", "mark_out", "clear_marks", "go_in", "go_out", "toggle_loop", "add_video_track", "add_audio_track", "play", "project_settings"];
 
 /// Menu actions that open something over the main window's page.
 const DIALOG_ACTIONS = new Set(["export", "project_settings", "settings", "record_screen"]);
@@ -208,6 +209,9 @@ function App({ panel }: { panel?: Panel }) {
   useEffect(() => void invoke<boolean>("screen_recordable").then(setRecordable, () => {}), []);
   /// The voice-over bar is open, and what is being recorded.
   const [voiceShown, setVoiceShown] = useShared("voice.shown", false);
+  /// The zoom picked on the timeline; only while its clip alone is selected.
+  const [zoomed, setZoomed] = useShared<PickedZoom | null>("zoom", null);
+  const zoom = zoomed && selection.size === 1 && selection.has(zoomed.clip) ? zoomed : null;
   const [voicing, setVoicing] = useVoicing();
   /// Something is over the main window's page: edits wait until it's closed.
   const [covered, setCovered] = useShared("covered", false);
@@ -889,6 +893,14 @@ function App({ panel }: { panel?: Panel }) {
   );
   const selected = () => [...latest.current.selection];
   const split = () => edit({ kind: "split", at: position().time, clips: selected() });
+  const removeZoom = () => {
+    const { zoom, snapshot, proposedShown } = latest.current;
+    const on = proposedShown ? null : pickedZoom(snapshot?.project, zoom);
+    if (!on) return false;
+    edit(setZooms(snapshot!.project, on.clip, zoomsOf(on.clip).filter((_, i) => i !== on.index)));
+    setZoomed(null);
+    return true;
+  };
   const remove = (ripple: boolean) => {
     if (latest.current.selection.size) edit({ kind: "delete", clips: selected(), ripple });
   };
@@ -1117,11 +1129,43 @@ function App({ panel }: { panel?: Panel }) {
     setNaming(added.id);
   }, [snapshot]);
 
+  /// Where the recordings on the timeline are clicked.
+  const clicks = useClicks(project);
   const recordScreen = () => {
     if (!recordable) return;
     // One microphone at a time.
     setVoiceShown(false);
     setDialog("record");
+  };
+  const pickZoom = useCallback((zoom: PickedZoom | null) => {
+    setZoomed(zoom);
+    if (!zoom) return;
+    setSelection(new Set([zoom.clip]));
+    openSide("inspector");
+  }, [openSide, setZoomed, setSelection]);
+  /// Zooms in at the playhead: on the selected clip there, or the top one.
+  const addZoom = () => {
+    if (!project) return;
+    const now = position().time;
+    const here = zoomable(project).filter(({ clip, track }) => !track.locked && speedOf(clip) !== 0 && now >= secs(clip.start) - 1e-3 && now < secs(clip.start + clip.duration) - 1e-3);
+    const clip = (here.find(({ clip }) => selection.has(clip.id)) ?? here[0])?.clip;
+    if (!clip) return setError("Put the playhead over a video clip to zoom in on it.");
+    const made = withNew(project, clip, now, fps, clicks.get(clip.media));
+    if (!made) return setError("It is zoomed in on here already, or there is no room between two zooms.");
+    edit(setZooms(project, clip, made.zooms));
+    pickZoom({ clip: clip.id, index: made.index });
+  };
+  const zoomClicks = (clips: number[]) => {
+    if (showCurrent()) return;
+    setZoomed(null);
+    invoke("zoom_on_clicks", { clips }).catch(fail);
+  };
+  /// The recordings that are selected, or all of them.
+  const zoomOnClicks = () => {
+    if (!project) return;
+    const all = zoomable(project).filter(({ clip, track }) => !track.locked && clicks.has(clip.media)).map(({ clip }) => clip.id);
+    const some = all.filter((id) => selection.has(id));
+    if (all.length) zoomClicks(some.length ? some : all);
   };
   // Handlers read the latest state through a ref, so listeners are attached
   // once instead of on every position update.
@@ -1146,7 +1190,10 @@ function App({ panel }: { panel?: Panel }) {
     undo,
     redo,
     split,
-    delete: () => remove(false),
+    add_zoom: addZoom,
+    zoom_on_clicks: zoomOnClicks,
+    // The zoom that is picked, before the clip it is on.
+    delete: () => removeZoom() || remove(false),
     ripple_delete: () => remove(true),
     detach_sound: detachSound,
     freeze,
@@ -1236,8 +1283,8 @@ function App({ panel }: { panel?: Panel }) {
       .then((w) => w?.setFocus())
       .catch(fail);
   };
-  const latest = useRef({ voicing, shown, nudge, snapshot, selection, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, writing, useProxies, safeAreas, settings, dialog, covered, proposedShown, reviewKey, playable, shownDuration, left, opening, openTimeline, marked, making, cameFrom, still });
-  latest.current = { voicing, shown, nudge, snapshot, selection, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, writing, useProxies, safeAreas, settings, dialog, covered, proposedShown, reviewKey, playable, shownDuration, left, opening, openTimeline, marked, making, cameFrom, still };
+  const latest = useRef({ zoom, voicing, shown, nudge, snapshot, selection, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, writing, useProxies, safeAreas, settings, dialog, covered, proposedShown, reviewKey, playable, shownDuration, left, opening, openTimeline, marked, making, cameFrom, still });
+  latest.current = { zoom, voicing, shown, nudge, snapshot, selection, hasClips, fps, name, actions, togglePlay, shuttle, seekTo, toggleMute, openProjectAt, importPaths, exporting, marks, writing, useProxies, safeAreas, settings, dialog, covered, proposedShown, reviewKey, playable, shownDuration, left, opening, openTimeline, marked, making, cameFrom, still };
 
   useEffect(() => {
     const changes = listen<Snapshot>("project://changed", (e) => applySnapshot(e.payload));
@@ -1501,7 +1548,7 @@ function App({ panel }: { panel?: Panel }) {
       (project?.tracks ?? []).flatMap((t) => (t.kind !== "video" || t.locked ? [] : t.clips.filter((c) => selection.has(c.id)))),
     [project, selection],
   );
-  const { tried, attempt, place, attemptGrade, grade } = usePlacing(project, fail);
+  const { tried, attempt, place, attemptGrade, grade, attemptZooms, attemptMount, finish } = usePlacing(project, fail);
   /// The transition last pressed, for the inspector to bring into view.
   const [asked, setAsked] = useShared<{ clip: number; edge: ClipEdge } | null>("transition", null);
   const showTransition = useCallback((clip: number, at: ClipEdge) => {
@@ -1522,6 +1569,9 @@ function App({ panel }: { panel?: Panel }) {
   const placedAt = usePlayback((p) => (onScreen && only?.keys ? p.time : 0));
   const placing = onScreen && only ? posed(only, placedAt, fps) : null;
 
+  // Zoomed in on, what shows isn't where it is placed.
+  const closeUp = usePlayback((p) => !!placing && zoomedAt(placing, p.time, fps));
+  const room = placing ? spaced((tried?.clip === placing.id && tried.mount) || placing.mount) : 1;
   const [wholePicture] = useWholePicture();
   const ownBox = useOwnBox(placing, project?.settings, project?.look);
 
@@ -1563,7 +1613,7 @@ function App({ panel }: { panel?: Panel }) {
     if (!project) return [];
     const theme = loadTheme();
     const timeline = !writing;
-    const usable: Record<string, boolean> = { select_all: timeline, undo: !!snapshot?.undo, redo: !!snapshot?.redo, export: hasClips && exporting === null, play: playable, record_screen: recordable, split: hasClips, freeze: hasClips, make_subtitles: hasClips, delete: selection.size > 0, ripple_delete: selection.size > 0, nudge_left: selection.size > 0, nudge_right: selection.size > 0, slip_left: selection.size > 0, slip_right: selection.size > 0, add_marker: hasClips, next_marker: !!project.markers.length, previous_marker: !!project.markers.length, copy: timeline && selection.size > 0, cut: timeline && selection.size > 0, duplicate: selection.size > 0, paste: timeline && clipboard !== null, paste_insert: clipboard !== null, detach_sound: selectedVideoWithSound, delete_short: on !== null, make_short: marked, find_shorts: sayable, suggest_thumbnails: sayable, new_thumbnail: !proposedShown, ...(still && Object.fromEntries([...NOT_ON_THUMBNAILS, "ripple_delete", "paste_insert"].map((id) => [id, false]))) };
+    const usable: Record<string, boolean> = { select_all: timeline, undo: !!snapshot?.undo, redo: !!snapshot?.redo, export: hasClips && exporting === null, play: playable, record_screen: recordable, add_zoom: hasClips, zoom_on_clicks: clicks.size > 0, split: hasClips, freeze: hasClips, make_subtitles: hasClips, delete: selection.size > 0, ripple_delete: selection.size > 0, nudge_left: selection.size > 0, nudge_right: selection.size > 0, slip_left: selection.size > 0, slip_right: selection.size > 0, add_marker: hasClips, next_marker: !!project.markers.length, previous_marker: !!project.markers.length, copy: timeline && selection.size > 0, cut: timeline && selection.size > 0, duplicate: selection.size > 0, paste: timeline && clipboard !== null, paste_insert: clipboard !== null, detach_sound: selectedVideoWithSound, delete_short: on !== null, make_short: marked, find_shorts: sayable, suggest_thumbnails: sayable, new_thumbnail: !proposedShown, ...(still && Object.fromEntries([...NOT_ON_THUMBNAILS, "ripple_delete", "paste_insert"].map((id) => [id, false]))) };
     const act = (id: string) => () => {
       if (!main && DIALOG_ACTIONS.has(id)) return inMain(id);
       if (page === "script" && TIMELINE_ACTIONS.has(id)) setPage("edit");
@@ -1709,6 +1759,13 @@ function App({ panel }: { panel?: Panel }) {
               onPlace={place}
               onTryGrade={attemptGrade}
               onGrade={grade}
+              onTryZooms={attemptZooms}
+              onTryMount={attemptMount}
+              onTried={(edit) => void (showCurrent() || finish(edit))}
+              clicks={clicks}
+              zoom={zoom}
+              onZoom={pickZoom}
+              onClicks={zoomClicks}
               onEdit={edit}
               onSeek={seekTo}
               onTime={(clip) => invoke("card_time", { clip }).catch(fail)}
@@ -1773,6 +1830,9 @@ function App({ panel }: { panel?: Panel }) {
                 onSeek={seekTo}
                 onEdit={edit}
                 onTransition={showTransition}
+                clicks={clicks}
+                zoom={zoom}
+                onZoom={pickZoom}
                 marks={marks}
                 fitKey={`${snapshot.path ?? ""} ${shown.on ?? null}`}
                 cuts={snapshot.cuts}
@@ -1796,7 +1856,7 @@ function App({ panel }: { panel?: Panel }) {
                     <button className="ghost icon" onClick={split} disabled={!hasClips || proposedShown} aria-label="Split" title="Split at the playhead (S)">
                       <Icon name="split" />
                     </button>
-                    <button className="ghost icon" onClick={() => remove(false)} disabled={!selection.size || proposedShown} aria-label="Delete" title="Delete, leaving a gap (⌫)">
+                    <button className="ghost icon" onClick={() => removeZoom() || remove(false)} disabled={!selection.size || proposedShown} aria-label="Delete" title="Delete, leaving a gap (⌫)">
                       <Icon name="trash" />
                     </button>
                     <button className="ghost icon" onClick={() => remove(true)} disabled={!selection.size || proposedShown} aria-label="Ripple delete" title="Delete and close the gap on every track (Shift+⌫)">
@@ -2053,12 +2113,12 @@ function App({ panel }: { panel?: Panel }) {
                 {playable && previewHost === "main" && project && (
                   <Guides width={project.settings.width} height={project.settings.height} view={view} length={still ? videoLength(project) : undefined} />
                 )}
-                {placing && previewHost === "main" && project && (!isDrawn(placing) || ownBox) && (
+                {placing && !closeUp && previewHost === "main" && project && (!isDrawn(placing) || ownBox) && (
                   <Placer
                     key={placing.id}
                     frame={project.settings}
                     home={ownBox ?? undefined}
-                    size={ownBox ?? sizeIn(1, shapeOf(project, placing), project.settings.width / project.settings.height)}
+                    size={ownBox ?? sizeIn(room, shapeOf(project, placing), project.settings.width / project.settings.height)}
                     view={view}
                     placement={(tried?.clip === placing.id && tried.placement) || placing.placement}
                     turns={!!placing.keys?.rotation}

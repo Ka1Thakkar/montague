@@ -28,6 +28,16 @@ struct Params {
     lut_from: vec4<f32>,
     // Those at its last, and in w, its size.
     lut_to: vec4<f32>,
+    // Its edge, in parts of the layer's height: half its width and height,
+    // how round its corners are, or -1 for a plain rectangle, and how far in
+    // a shadow's edge goes.
+    edge: vec4<f32>,
+    // Where the hole in it has its middle, and the cosine and sine of how
+    // that is turned.
+    hole_at: vec4<f32>,
+    // Half the hole's width and height, how round its corners are, and in w,
+    // whether there is one.
+    hole: vec4<f32>,
 };
 
 @group(0) @binding(0) var tex_y: texture_2d<f32>;
@@ -106,6 +116,37 @@ fn grade(rgb: vec3<f32>) -> vec3<f32> {
     return clamp(c, vec3(0.0), vec3(1.0));
 }
 
+// How far `p` is outside a rectangle with round corners around the origin;
+// negative inside it.
+fn outside(p: vec2<f32>, half_size: vec2<f32>, corner: f32) -> f32 {
+    let r = min(corner, min(half_size.x, half_size.y));
+    let q = abs(p) - half_size + r;
+    return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+// How much of the layer there is at `across`.
+fn edge_at(across: vec2<f32>) -> f32 {
+    let p = (across - 0.5) * 2.0 * params.edge.xy;
+    // The size of a pixel.
+    let px = max(fwidth(p.y) + fwidth(p.x), 1e-6) * 0.5;
+    let blur = params.edge.w;
+    var much: f32;
+    if (blur > 0.0) {
+        // The shadow of a shape half as far in as it fades over.
+        let d = outside(p, params.edge.xy - blur * 0.5, params.edge.z);
+        let t = clamp(0.5 - d / blur, 0.0, 1.0);
+        much = t * t * (3.0 - 2.0 * t);
+    } else {
+        much = clamp(0.5 - outside(p, params.edge.xy, params.edge.z) / px, 0.0, 1.0);
+    }
+    if (params.hole.w > 0.0) {
+        let off = p - params.hole_at.xy;
+        let turned = vec2(off.x * params.hole_at.z + off.y * params.hole_at.w, off.y * params.hole_at.z - off.x * params.hole_at.w);
+        much *= clamp(0.5 + outside(turned, params.hole.xy, params.hole.z) / px, 0.0, 1.0);
+    }
+    return much;
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // How far apart neighbouring pixels are in the picture. When it is drawn
@@ -125,7 +166,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
     // The outermost pixel fades, so turned edges aren't jagged.
     let inside = clamp(min(in.across, 1.0 - in.across) / max(fwidth(in.across), vec2(1e-6)) + 0.5, vec2(0.0), vec2(1.0));
-    let edge = select(1.0, inside.x * inside.y, params.soften == 1u);
+    let shaped = edge_at(in.across);
+    let edge = select(select(1.0, inside.x * inside.y, params.soften == 1u), shaped, params.edge.z >= 0.0);
     let drawn = sum / f32(n * n);
     var rgb = drawn.rgb;
     if ((params.gain.w != 0.0 || params.lut_from.w > 0.0) && drawn.a > 0.0) {

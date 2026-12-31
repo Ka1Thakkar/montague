@@ -44,7 +44,7 @@ fn draw_view(frame: Option<VideoFrame>, width: u32, height: u32, view: View) -> 
     renderer.resize(width, height);
     renderer.set_view(view);
     if let Some(frame) = frame {
-        let layers = vec![Layer { frame: Arc::new(frame), placement: Placement::default(), own_size: None, look: Default::default(), effect: Default::default() }];
+        let layers = vec![Layer { frame: Arc::new(frame), placement: Placement::default(), own_size: None, look: Default::default(), effect: Default::default(), edge: None }];
         renderer.show(Arc::new(Picture { layers, aspect: 16.0 / 9.0 })).unwrap();
     }
     assert!(renderer.draw(), "the draw handed nothing over");
@@ -116,7 +116,7 @@ fn flat(w: u32, h: u32, luma: u8) -> VideoFrame {
 
 /// Draws layers, bottom to top, in a 16:9 frame 160 wide.
 fn compose(layers: Vec<(VideoFrame, Placement)>) -> Image {
-    let layers = layers.into_iter().map(|(frame, placement)| Layer { frame: Arc::new(frame), placement, own_size: None, look: Default::default(), effect: Default::default() }).collect();
+    let layers = layers.into_iter().map(|(frame, placement)| Layer { frame: Arc::new(frame), placement, own_size: None, look: Default::default(), effect: Default::default(), edge: None }).collect();
     let mut compositor = Compositor::new(160, 90).expect("a GPU adapter, or a software one");
     compositor.draw(Arc::new(Picture { layers, aspect: 16.0 / 9.0 })).unwrap()
 }
@@ -187,7 +187,7 @@ fn see_through_parts_show_what_is_below() {
 fn pictures_are_cut_off_at_the_frame() {
     // A 16:9 frame in a square target has bars above and below; a picture
     // bigger than the frame doesn't spill into them.
-    let layers = vec![Layer { frame: Arc::new(flat(64, 36, 235)), placement: Placement { scale: 3.0, ..Default::default() }, own_size: None, look: Default::default(), effect: Default::default() }];
+    let layers = vec![Layer { frame: Arc::new(flat(64, 36, 235)), placement: Placement { scale: 3.0, ..Default::default() }, own_size: None, look: Default::default(), effect: Default::default(), edge: None }];
     let mut compositor = Compositor::new(160, 160).unwrap();
     let image = compositor.draw(Arc::new(Picture { layers, aspect: 16.0 / 9.0 })).unwrap();
     near(rgb(&image, 80, 80), WHITE, "in the frame");
@@ -210,7 +210,7 @@ fn a_picture_drawn_very_small_is_averaged() {
 #[test]
 fn a_frame_a_hair_off_its_target_has_no_dark_edges() {
     // An odd-sized project drawn at the even size nearest it.
-    let layers = vec![Layer { frame: Arc::new(flat(64, 36, 235)), placement: Placement::default(), own_size: None, look: Default::default(), effect: Default::default() }];
+    let layers = vec![Layer { frame: Arc::new(flat(64, 36, 235)), placement: Placement::default(), own_size: None, look: Default::default(), effect: Default::default(), edge: None }];
     let mut compositor = Compositor::new(160, 90).unwrap();
     let image = compositor.draw(Arc::new(Picture { layers, aspect: 161.0 / 90.9 })).unwrap();
     for (x, y) in [(0, 45), (159, 45), (80, 0), (80, 89)] {
@@ -222,7 +222,7 @@ fn a_frame_a_hair_off_its_target_has_no_dark_edges() {
 fn graded(compositor: &mut Compositor, luma: u8, grade: Grade, lut: Option<&str>) -> (u8, u8, u8) {
     let lut = lut.map(|text| Arc::new(Cube::parse(text.as_bytes()).unwrap()));
     let look = Look { grade, lut };
-    let layers = vec![Layer { frame: Arc::new(flat(64, 36, luma)), placement: Placement::default(), own_size: None, look, effect: Effect::default() }];
+    let layers = vec![Layer { frame: Arc::new(flat(64, 36, luma)), placement: Placement::default(), own_size: None, look, effect: Effect::default(), edge: None }];
     let image = compositor.draw(Arc::new(Picture { layers, aspect: 16.0 / 9.0 })).unwrap();
     rgb(&image, 80, 45)
 }
@@ -271,7 +271,7 @@ fn a_lut_turns_colours_into_others() {
     // Of red, only the red goes, so the axes are the right way round.
     let lut = Arc::new(Cube::parse(NEGATIVE.as_bytes()).unwrap());
     let look = Look { grade: with(1.0), lut: Some(lut) };
-    let layer = Layer { frame: Arc::new(red_and_white()), placement: Placement::default(), own_size: None, look, effect: Effect { tint: None, window: None } };
+    let layer = Layer { frame: Arc::new(red_and_white()), placement: Placement::default(), own_size: None, look, effect: Effect { tint: None, window: None }, edge: None };
     let mut draw = |layer: Layer| compositor.draw(Arc::new(Picture { layers: vec![layer], aspect: 16.0 / 9.0 })).unwrap();
     near(rgb(&draw(layer.clone()), 30, 45), (0, 255, 255), "red");
     // A fade to a colour is to that colour, whatever the LUT makes of it.
@@ -306,7 +306,7 @@ fn pictures_of_every_colour() {
         ("saturation-100", Grade { saturation: -1.0, ..g() }),
     ];
     for (i, (name, grade)) in grades.into_iter().enumerate() {
-        let layer = Layer { frame: frame.clone(), placement: Placement::default(), own_size: None, look: Look { grade, lut: None }, effect: Effect::default() };
+        let layer = Layer { frame: frame.clone(), placement: Placement::default(), own_size: None, look: Look { grade, lut: None }, effect: Effect::default(), edge: None };
         let image = compositor.draw(Arc::new(Picture { layers: vec![layer], aspect: 16.0 / 9.0 })).unwrap();
         let mut ppm = format!("P6 {} {} 255\n", image.width, image.height).into_bytes();
         ppm.extend(image.data.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0]]));

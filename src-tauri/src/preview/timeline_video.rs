@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use super::backdrop;
+use super::ground;
 use super::cutout::{self, Cut as CutOutOf};
 use super::decode::{self, Error};
 use super::frames::{FrameSource, Prepared, ready_bytes};
@@ -22,8 +23,9 @@ use super::scenes::{self, LaidScene, ScenePose};
 use super::titles::{self, Drawn, Lit};
 use super::lut::Cube;
 use crate::index::subject;
-use super::{Effect, Layer, Look, Picture, Trying, VideoFrame};
-use crate::project::{Card, CardLook, Clip, ClipId, CutOut, Direction, MediaId, OnScreen, Passage, Placement, Project, Rate, Scene, Speed, Time, Title, TrackKind, TransitionKind};
+use super::{Edge, Effect, Hole, Layer, Look, Picture, Trying, VideoFrame};
+use crate::project::{Card, CardLook, Clip, ClipId, Color, Crop, CutOut, Direction, Ground, MediaId, OnScreen, Passage, Placement, Project, Rate, Scene, Speed, Time, Title, TrackKind, TransitionKind, zoom};
+use crate::screen::pointer::{self, Trail};
 
 /// Media files kept open at once, unless more are on screen together. Each
 /// holds a decoder and a frame cache.
@@ -40,6 +42,14 @@ const TITLE_BYTES: usize = 256 << 20;
 /// How far ahead playback looks for the next cut, to open and position the
 /// incoming clips' media before it is needed, seconds.
 const PREPARE_AHEAD_SECS: f64 = 1.0;
+
+/// Blends of two colours kept.
+const MAX_BLENDS: usize = 8;
+
+/// How far a shadow takes to fade, and how far below its picture it is, as
+/// parts of the picture's height.
+const SHADOW_BLUR: f64 = 0.1;
+const SHADOW_DROP: f64 = 0.02;
 
 /// Picks the file to decode for a media file, such as its proxy. `None`
 /// decodes the file itself.
@@ -161,6 +171,13 @@ pub struct TimelineVideo {
     /// The clips whose subjects are cut out, as last made: the frame and how,
     /// and what came of it, `None` with nothing in it to cut out.
     cut_outs: HashMap<ClipId, (Arc<VideoFrame>, CutOut, Option<CutOutOf>)>,
+    /// Where the pointer went in the recordings zoomed in on so far; `None`
+    /// for a file that doesn't say.
+    trails: HashMap<MediaId, Option<Trail>>,
+    /// The blends last set behind clips, by their colours.
+    blends: Vec<((Color, Color), Arc<VideoFrame>)>,
+    /// What shadows are drawn with.
+    shade: Arc<VideoFrame>,
     shapes: HashMap<MediaId, Shape>,
     paths: Option<MediaPaths>,
     tick: u64,
@@ -293,7 +310,7 @@ impl TimelineVideo {
         let aspect = f64::from(project.settings.width) / f64::from(project.settings.height);
         let (mut sources, mut stills, mut drawn, mut shapes) = (Vec::new(), HashMap::new(), HashMap::new(), HashMap::new());
         let (mut preparer, mut luts, mut laid, mut scenes) = (None, HashMap::new(), HashMap::new(), HashMap::new());
-        let mut cut_outs = HashMap::new();
+        let (mut cut_outs, mut trails, mut blends, mut shade) = (HashMap::new(), HashMap::new(), Vec::new(), None);
         if let Some(previous) = previous {
             preparer = Some(previous.preparer);
             luts = previous.luts;
@@ -319,10 +336,16 @@ impl TimelineVideo {
                 scenes = previous.scenes;
                 scenes.retain(|_, kept: &mut KeptScene| kept.scene.pictures().all(same));
             }
+            blends = previous.blends;
+            shade = Some(previous.shade);
             // A proxy has the shape of the file it stands for.
             shapes = previous.shapes;
             let path = |p: &Project, id: &MediaId| p.media.get(id).map(|m| m.path.clone());
-            shapes.retain(|id, _| path(&project, id).is_some_and(|now| path(&previous.project, id) == Some(now)));
+            let same = |id: &MediaId| path(&project, id).is_some_and(|now| path(&previous.project, id) == Some(now));
+            shapes.retain(|id, _| same(id));
+            // One that wasn't there may be now.
+            trails = previous.trails;
+            trails.retain(|id, trail: &mut Option<Trail>| trail.is_some() && same(id));
         }
         let timed = |c: &&Clip| c.card.as_ref().is_some_and(|card| !card.beats.is_empty());
         let beats = project.tracks.iter().flat_map(|t| t.clips.iter().filter(timed).map(|c| (c.id, project.beat_times(t, c)))).collect();
@@ -341,6 +364,9 @@ impl TimelineVideo {
             said,
             backdrops: HashMap::new(),
             cut_outs,
+            trails,
+            blends,
+            shade: shade.unwrap_or_else(|| Arc::new(VideoFrame::black(1.0))),
             shapes,
             paths,
             tick: 0,
@@ -403,6 +429,8 @@ impl TimelineVideo {
                         let clip = match &self.tried {
                             Some((id, Trying::Placement(p))) if *id == c.id => Clip { placement: *p, ..c.clone() },
                             Some((id, Trying::Grade(g))) if *id == c.id => Clip { grade: g.clone(), ..c.clone() },
+                            Some((id, Trying::Zooms(z))) if *id == c.id => Clip { zooms: z.clone(), ..c.clone() },
+                            Some((id, Trying::Mount(m))) if *id == c.id => Clip { mount: Some(*m), ..c.clone() },
                             _ => c.clone(),
                         };
                         (Shot { placement: clip.placement, on: tr.on_screen(&clip, middle), clip, effect: Effect::default() }, passage)
@@ -453,7 +481,7 @@ impl TimelineVideo {
     /// Whether nothing of `below` can be seen past `above`.
     fn hides(&self, above: &Shot, below: &Shot) -> bool {
         let (a, b) = (self.shape(&above.clip), self.shape(&below.clip));
-        let alike = a.solid && above.placement.opacity >= 1.0 && above.placement == below.placement && (a.aspect - b.aspect).abs() < 0.01;
+        let alike = a.solid && above.placement.opacity >= 1.0 && above.placement == below.placement && above.clip.mount == below.clip.mount && above.clip.zooms.is_empty() && below.clip.zooms.is_empty() && (a.aspect - b.aspect).abs() < 0.01;
         alike || self.likely_covers(above)
     }
 
@@ -462,8 +490,15 @@ impl TimelineVideo {
         let shape = self.shape(&shot.clip);
         // With a copy behind it, unless a transition is pushing it across.
         let still = (shot.placement.x, shot.placement.y) == (shot.clip.placement.x, shot.clip.placement.y);
-        let backed = shot.placement.backdrop && still && shot.placement.opacity >= 1.0;
-        shape.solid && shot.effect.window.is_none() && (backed || shot.placement.covers(shape.aspect, self.aspect))
+        let whole = still && shot.placement.opacity >= 1.0;
+        let ground = match shot.clip.mount.map(|m| m.ground) {
+            None | Some(Ground::None) => false,
+            Some(Ground::Blend { .. }) => true,
+            Some(Ground::Picture { media }) => self.shapes.get(&media).is_none_or(|s| s.solid),
+        };
+        // One that fills the frame still does when it is zoomed in on.
+        let covers = shot.clip.mount.is_none() && shot.placement.covers(shape.aspect, self.aspect);
+        shot.effect.window.is_none() && ((ground && whole) || (shape.solid && ((shot.placement.backdrop && whole) || covers)))
     }
 
     /// The clips at `t` likely to be seen, top to bottom.
@@ -670,19 +705,29 @@ impl TimelineVideo {
                 self.shapes.insert(clip.media, Shape { aspect: frame.display_aspect, solid: frame.alpha.is_none() });
             }
             let look = self.look(clip);
-            if let Some(how) = self.project.cut_out(clip).copied() {
+            let how = self.project.cut_out(clip).copied();
+            let (mut edge, mut ground) = (None, Vec::new());
+            if own_size.is_none() {
+                (placement, edge, ground) = self.staged(shot, &frame, t, how.is_some(), &clips)?;
+            }
+            if let Some(how) = how {
                 if let Some(cut) = self.cut_out(clip.id, &frame, how) {
-                    layers.push(Layer { frame: cut.frame, placement, own_size, look, effect: shot.effect });
-                    layers.extend(cut.line.map(|frame| Layer { frame, placement, own_size, look: Look::default(), effect: shot.effect }));
+                    layers.push(Layer { frame: cut.frame, placement, own_size, look, effect: shot.effect, edge });
+                    layers.extend(cut.line.map(|frame| Layer { frame, placement, own_size, look: Look::default(), effect: shot.effect, edge }));
+                }
+                layers.extend(ground);
+                if self.likely_covers(shot) {
+                    break;
                 }
                 continue;
             }
-            let behind = if own_size.is_none() { self.behind(shot, &frame, &look) } else { Vec::new() };
-            layers.push(Layer { frame, placement, own_size, look, effect: shot.effect });
+            let behind = if own_size.is_none() && !clip.mount.is_some_and(|m| m.ground != Ground::None) { self.behind(shot, placement, &frame, &look) } else { Vec::new() };
+            layers.push(Layer { frame, placement, own_size, look, effect: shot.effect, edge });
+            layers.extend(ground);
             layers.extend(behind);
             // Below what its card says.
             if let Some((placement, frame)) = photo {
-                layers.push(Layer { frame, placement, own_size: None, look: Look::default(), effect: shot.effect });
+                layers.push(Layer { frame, placement, own_size: None, look: Look::default(), effect: shot.effect, edge: None });
             }
             // Now known for sure.
             if self.likely_covers(shot) {
@@ -713,11 +758,105 @@ impl TimelineVideo {
         made
     }
 
-    /// What is drawn behind `shot`'s own picture, `frame`, where it has a
-    /// blurred copy to fill what it leaves of the frame.
-    fn behind(&mut self, shot: &Shot, frame: &Arc<VideoFrame>, look: &Look) -> Vec<Layer> {
-        let (p, own) = (shot.placement, shot.clip.placement);
-        if !p.backdrop || frame.alpha.is_some() || own.covers(frame.display_aspect, self.aspect) {
+    /// Where the pointer was in `media` at second `at` of it, with every small
+    /// move smoothed away, if it says.
+    fn pointer_at(&mut self, media: MediaId, at: f64) -> Option<(f64, f64)> {
+        let path = &self.project.media.get(&media)?.path;
+        let trail = self.trails.entry(media).or_insert_with(|| pointer::read(&pointer::beside(path)).ok().map(|m| Trail::of(&m)));
+        trail.as_ref()?.at(at)
+    }
+
+    /// Where `shot`'s picture, `frame`, is drawn at `t` once it is zoomed in
+    /// on and set on its background, how its edge is, and what is drawn
+    /// behind it, top first. One that is `cut` out has no edge of its own.
+    fn staged(&mut self, shot: &Shot, frame: &Arc<VideoFrame>, t: Time, cut: bool, on_screen: &[Clip]) -> Result<(Placement, Option<Edge>, Vec<Layer>), Error> {
+        let (clip, p, own) = (&shot.clip, shot.placement, shot.clip.placement);
+        if clip.mount.is_none() && clip.zooms.is_empty() {
+            return Ok((p, None, Vec::new()));
+        }
+        let space = clip.mount.map_or(0.0, |m| m.space);
+        let rest = Placement { scale: own.scale * (1.0 - 2.0 * space), ..own };
+        let zoomed = zoom::zoomed_at(clip, clip.media_at(t).as_secs_f64(), |at| self.pointer_at(clip.media, at));
+        let drawn = zoomed.map_or(rest, |z| zoom::moved_in(rest, frame.display_aspect, self.aspect, z));
+        // A transition moves and fades all of it together.
+        let push = (p.x - own.x, p.y - own.y);
+        let drawn = Placement { x: drawn.x + push.0, y: drawn.y + push.1, opacity: p.opacity, ..drawn };
+        let Some(mount) = clip.mount else { return Ok((drawn, None, Vec::new())) };
+        let mut behind = Vec::new();
+
+        // Lengths in parts of the picture's height.
+        let (w, h) = drawn.size(frame.display_aspect, self.aspect);
+        let (wide, crop) = (w * self.aspect / h, drawn.crop);
+        let size = (wide * (1.0 - crop.left - crop.right), 1.0 - crop.top - crop.bottom);
+        let middle = (wide * (crop.left - crop.right) / 2.0, (crop.top - crop.bottom) / 2.0);
+        let corner = mount.corners;
+        let (sin, cos) = drawn.rotation.to_radians().sin_cos();
+        // Fading, what is behind would show through the picture, so only
+        // around it.
+        let around = |at: (f64, f64), rotation: f64, by: f64| {
+            (p.opacity < 1.0 && !cut).then_some(Hole { at, rotation, size: (size.0 * by, size.1 * by), corner: corner * by })
+        };
+        if mount.shadow > 0.0 && !cut {
+            let out = SHADOW_BLUR / 2.0;
+            let crop = Crop { left: crop.left - out / wide, right: crop.right - out / wide, top: crop.top - out, bottom: crop.bottom - out };
+            let hole = around((middle.0 - SHADOW_DROP * sin, middle.1 - SHADOW_DROP * cos), 0.0, 1.0);
+            behind.push(Layer {
+                frame: self.shade.clone(),
+                placement: Placement { y: drawn.y + SHADOW_DROP * h, opacity: p.opacity * mount.shadow, crop, ..drawn },
+                own_size: Some((w / drawn.scale, h / drawn.scale)),
+                look: Look::default(),
+                effect: shot.effect,
+                edge: Some(Edge { corner: corner.max(SHADOW_BLUR / 4.0), blur: SHADOW_BLUR, hole }),
+            });
+        }
+        let ground = match mount.ground {
+            Ground::None => None,
+            Ground::Blend { from, to } => Some(self.blend(from, to)),
+            Ground::Picture { media } => {
+                let frame = self.still(media, None, on_screen)?;
+                self.shapes.insert(media, Shape { aspect: frame.display_aspect, solid: frame.alpha.is_none() });
+                Some(frame)
+            }
+        };
+        if let Some(frame) = ground {
+            // Large enough to fill the frame, less what is outside it. A blend
+            // is stretched to it.
+            let shape = if matches!(mount.ground, Ground::Picture { .. }) { frame.display_aspect } else { self.aspect };
+            let (across, down) = ((shape / self.aspect).max(1.0), (self.aspect / shape).max(1.0));
+            let (side, top) = ((1.0 - 1.0 / across) / 2.0, (1.0 - 1.0 / down) / 2.0);
+            // In parts of this layer's height.
+            let by = h / down;
+            let at = ((drawn.x - push.0) * self.aspect / down + (middle.0 * cos - middle.1 * sin) * by, (drawn.y - push.1) / down + (middle.0 * sin + middle.1 * cos) * by);
+            behind.push(Layer {
+                frame,
+                placement: Placement { x: push.0, y: push.1, opacity: p.opacity, crop: Crop { left: side, right: side, top, bottom: top }, ..Placement::default() },
+                own_size: Some((across, down)),
+                look: Look::default(),
+                effect: shot.effect,
+                edge: around(at, drawn.rotation, by).map(|hole| Edge { hole: Some(hole), ..Edge::default() }),
+            });
+        }
+        Ok((drawn, (!cut).then_some(Edge { corner, ..Edge::default() }), behind))
+    }
+
+    fn blend(&mut self, from: Color, to: Color) -> Arc<VideoFrame> {
+        if let Some((_, frame)) = self.blends.iter().find(|(of, _)| *of == (from, to)) {
+            return frame.clone();
+        }
+        let frame = Arc::new(ground::blend(from, to));
+        // Picking a colour goes through many.
+        if self.blends.len() >= MAX_BLENDS {
+            self.blends.remove(0);
+        }
+        self.blends.push(((from, to), frame.clone()));
+        frame
+    }
+
+    /// What is drawn behind `shot`'s own picture, `frame`, drawn at `p`, where
+    /// it has a blurred copy to fill what it leaves of the frame.
+    fn behind(&mut self, shot: &Shot, p: Placement, frame: &Arc<VideoFrame>, look: &Look) -> Vec<Layer> {
+        let (pushed, own) = (shot.placement, shot.clip.placement);
+        if !p.backdrop || frame.alpha.is_some() || (shot.clip.mount.is_none() && own.covers(frame.display_aspect, self.aspect)) {
             return Vec::new();
         }
         let made = match self.backdrops.get(&shot.clip.id) {
@@ -726,8 +865,8 @@ impl TimelineVideo {
         };
         self.backdrops.insert(shot.clip.id, (frame.clone(), made.clone()));
         // As large as the frame, and pushed along with the picture.
-        let placement = Placement { x: p.x - own.x, y: p.y - own.y, opacity: p.opacity, ..Placement::default() };
-        let layer = |effect| Layer { frame: made.clone(), placement, own_size: Some((1.0, 1.0)), look: look.clone(), effect };
+        let placement = Placement { x: pushed.x - own.x, y: pushed.y - own.y, opacity: p.opacity, ..Placement::default() };
+        let layer = |effect| Layer { frame: made.clone(), placement, own_size: Some((1.0, 1.0)), look: look.clone(), effect, edge: None };
         if p.opacity >= 1.0 || p.rotation != 0.0 {
             return vec![layer(shot.effect)];
         }

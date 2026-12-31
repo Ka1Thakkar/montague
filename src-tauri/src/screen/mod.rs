@@ -5,6 +5,7 @@
 //!
 //! Only on a Mac so far.
 
+pub mod clicks;
 pub mod movie;
 pub mod pointer;
 

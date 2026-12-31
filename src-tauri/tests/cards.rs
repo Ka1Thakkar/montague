@@ -532,7 +532,7 @@ fn pictures_of_cards() {
                 let black = VideoFrame::black(f64::from(frame.0) / f64::from(frame.1));
                 let grey = VideoFrame { planes: black.planes.map(|mut p| { p.data.fill(130); p }), ..VideoFrame::black(f64::from(frame.0) / f64::from(frame.1)) };
                 let mut layers = shown.picture.layers.clone();
-                layers.insert(0, montague_lib::preview::Layer { frame: Arc::new(grey), placement: Default::default(), own_size: None, look: Default::default(), effect: Default::default() });
+                layers.insert(0, montague_lib::preview::Layer { frame: Arc::new(grey), placement: Default::default(), own_size: None, look: Default::default(), effect: Default::default(), edge: None });
                 let image = Compositor::new(frame.0, frame.1).unwrap().draw(Arc::new(montague_lib::preview::Picture { layers, aspect: f64::from(frame.0) / f64::from(frame.1) })).unwrap();
                 let mut ppm = format!("P6 {} {} 255\n", image.width, image.height).into_bytes();
                 ppm.extend(image.data.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0]]));

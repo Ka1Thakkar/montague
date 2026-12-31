@@ -1283,6 +1283,79 @@ input.timecode {
   flex: none;
 }
 
+/* Where the picture is zoomed in on, and the clicks of a recording. */
+.tl-row.zooms {
+  height: 26px;
+}
+
+.timeline.picture .tl-row.zooms .tl-lane {
+  pointer-events: none;
+}
+
+.tl-click {
+  position: absolute;
+  bottom: 2px;
+  width: 3px;
+  height: 3px;
+  margin-left: -1.5px;
+  border-radius: 50%;
+  background: var(--text-faint);
+  pointer-events: none;
+}
+
+.tl-zoomed {
+  position: absolute;
+  top: 3px;
+  bottom: 6px;
+  display: block;
+  height: auto;
+  min-width: 0;
+  overflow: hidden;
+  padding: 0 7px;
+  border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--accent) 22%, var(--panel));
+  color: var(--text);
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 15px;
+  text-align: left;
+  white-space: nowrap;
+  cursor: grab;
+}
+
+.tl-zoomed:hover {
+  background: color-mix(in srgb, var(--accent) 32%, var(--panel));
+}
+
+.tl-zoomed[aria-pressed="true"] {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.tl-zoomed.locked {
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+.tl-zoomed i {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 6px;
+  max-width: 30%;
+  cursor: ew-resize;
+}
+
+.tl-zoomed .start {
+  left: 0;
+}
+
+.tl-zoomed .end {
+  right: 0;
+}
+
 /* A placeholder for a shot the user is to supply. It never renders. */
 .tl-slot {
   position: absolute;
@@ -4793,6 +4866,44 @@ div.insp-value {
 
 .insp-do {
   justify-self: start;
+}
+
+.insp-pair {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* What a picture can be set on. */
+.grounds {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.grounds button {
+  display: grid;
+  justify-items: stretch;
+  gap: 4px;
+  height: auto;
+  padding: 4px;
+  color: var(--text-dim);
+  font-size: 11px;
+  text-align: center;
+}
+
+.grounds button[aria-pressed="true"] {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.grounds i {
+  height: 24px;
+  border-radius: 3px;
+}
+
+.grounds .none {
+  border: 1px dashed var(--line-strong);
 }
 
 .insp-help {

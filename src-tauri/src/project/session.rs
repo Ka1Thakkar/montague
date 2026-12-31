@@ -27,6 +27,7 @@ use super::look::CardLookChange;
 use super::scene::{Scene, SceneChange};
 use super::time::{Rate, Time};
 use super::title::{Color, Title, TitleChange, TitleStyle};
+use super::zoom::{self, Ground, Mount, MountChange, Zoom};
 use super::transition::{Direction, Transition, TransitionKind};
 
 pub const PROJECT_EXTENSION: &str = "montague";
@@ -172,6 +173,18 @@ pub enum Edit {
         outline: Option<f64>,
         #[serde(default)]
         color: Option<Color>,
+    },
+    /// Replaces all the zooms of clips. None stays over another: one starts
+    /// where the one before it ends.
+    SetZooms { clips: Vec<ClipId>, zooms: Vec<Zoom> },
+    /// Sets the pictures of clips on a background, or with `on` false, takes
+    /// them off it. What is left out stays as it is.
+    Mount {
+        clips: Vec<ClipId>,
+        #[serde(default = "yes")]
+        on: bool,
+        #[serde(default)]
+        change: MountChange,
     },
     /// Puts the subject of a layer of a thumbnail in front of everything on
     /// it, cut out of a copy, so words can be behind it.
@@ -738,6 +751,8 @@ enum Typed {
     Cards(Vec<ClipId>, CardChange),
     /// How these cards look, or all of them when there are none.
     Look(Vec<ClipId>, CardLookChange),
+    /// The background of these clips, in these ways.
+    Mount(Vec<ClipId>, MountChange),
     /// This scene, in these ways.
     Scene(ClipId, SceneChange),
     /// Where these clips are, or with true, what they show.
@@ -753,6 +768,7 @@ impl Typed {
             (Typed::Titles(a, was), Typed::Titles(b, is)) => a == b && was.same_fields(is),
             (Typed::Cards(a, was), Typed::Cards(b, is)) => a == b && was.same_fields(is),
             (Typed::Look(a, was), Typed::Look(b, is)) => a == b && was.same_fields(is),
+            (Typed::Mount(a, was), Typed::Mount(b, is)) => a == b && was.same_fields(is),
             (Typed::Scene(a, was), Typed::Scene(b, is)) => a == b && was.same_fields(is),
             _ => false,
         }
@@ -986,8 +1002,9 @@ impl Session {
     /// Adds a recording of the screen at the end of the timeline, and the
     /// `voice` recorded with it on an audio track beneath. The clips stop at
     /// second `until` of it; the files may go on. A screen's shape isn't
-    /// often a video's, so unlike an import it leaves the project's size.
-    pub fn add_recording(&mut self, screen: &Probe, voice: Option<&Probe>, until: f64) -> Result<(), SessionError> {
+    /// often a video's, so unlike an import it leaves the project's size, and
+    /// it is set on a background. `zooms` are those it starts with.
+    pub fn add_recording(&mut self, screen: &Probe, voice: Option<&Probe>, until: f64, zooms: &[Zoom]) -> Result<(), SessionError> {
         if !until.is_finite() {
             return Err(SessionError::Nothing("times must be seconds on a timeline"));
         }
@@ -1011,7 +1028,7 @@ impl Session {
         if duration <= Time::ZERO {
             return Err(SessionError::Nothing("the recording is too short to use"));
         }
-        draft.apply([Op::AddClip { track, clip: Clip { start, duration, ..clip } }])?;
+        draft.apply([Op::AddClip { track, clip: Clip { start, duration, zooms: zoom::settled(zooms), mount: Some(Mount::default()), ..clip } }])?;
         if let Some(voice) = voice {
             let media = draft.add_file(voice)?;
             let length = cut(voice, duration);
@@ -1120,9 +1137,10 @@ impl Session {
     pub fn edit(&mut self, edit: &Edit) -> Result<(), SessionError> {
         let (label, ops) = edit_ops(&self.project, edit)?;
         match edit {
-            Edit::SetTitle { .. } | Edit::SetCard { .. } | Edit::SetLook { .. } | Edit::SetScene { .. } if ops.is_empty() => Ok(()),
+            Edit::SetTitle { .. } | Edit::SetCard { .. } | Edit::SetLook { .. } | Edit::SetScene { .. } | Edit::Mount { .. } | Edit::SetZooms { .. } if ops.is_empty() => Ok(()),
             Edit::SetTitle { clips, change } => self.type_into(Typed::Titles(clips.clone(), (**change).clone()), label, ops),
             Edit::SetCard { clips, change } => self.type_into(Typed::Cards(clips.clone(), change.clone()), label, ops),
+            Edit::Mount { clips, on: true, change } if *change != MountChange::default() => self.type_into(Typed::Mount(clips.clone(), *change), label, ops),
             Edit::Nudge { clips, slip, .. } => self.type_into(Typed::Nudged(clips.clone(), *slip), label, ops),
             Edit::SetScene { clip, change } => self.type_into(Typed::Scene(*clip, (**change).clone()), label, ops),
             Edit::SetLook { clips, change, shared: false } if change.style.is_none() && *change != CardLookChange::default() => {
@@ -1358,6 +1376,8 @@ pub(super) fn edit_ops(project: &Project, edit: &Edit) -> Result<(&'static str, 
         Edit::Place { clips, change, reset, at } => ("Change Picture", place(project, clips, change, *reset, *at)?),
         Edit::Grade { clips, change, reset, at } => ("Change Colour", grade(project, clips, change, *reset, *at)?),
         Edit::CutOut { clips, on, outline, color } => (if *on { "Cut Out" } else { "Undo Cut-out" }, cut_out(project, clips, *on, *outline, *color)?),
+        Edit::SetZooms { clips, zooms } => ("Zoom", set_zooms(project, clips, zooms)?),
+        Edit::Mount { clips, on, change } => (if *on { "Background" } else { "Remove Background" }, mount(project, clips, *on, change)?),
         Edit::InFront { clip } => ("Put in Front", thumbnail::in_front(project, *clip)?),
         Edit::Key { clips, props, at, on } => key(project, clips, props, *at, *on)?,
         Edit::Unkey { clips, props, at } => ("Remove Keyframes", with_keys(project, clips, props, *at, |c, props, at, near| c.unkeyed(props, at, near, true))?),
@@ -1637,6 +1657,40 @@ fn cut_out(project: &Project, clips: &[ClipId], on: bool, outline: Option<f64>, 
     Ok(changed.collect())
 }
 
+/// The clips whose picture can be zoomed in on and set on a background.
+fn mountable<'a>(project: &'a Project, clips: &[ClipId]) -> Result<Vec<(TrackId, &'a Clip)>, SessionError> {
+    let mut ids = clips.to_vec();
+    ids.sort();
+    ids.dedup();
+    let seen: Vec<_> = ids.iter().filter_map(|&id| project.clip(id)).filter(|(t, c)| t.kind == TrackKind::Video && project.can_mount(c)).map(|(t, c)| (t.id, c)).collect();
+    if seen.is_empty() { Err(SessionError::Nothing("no selected clip is footage or an image")) } else { Ok(seen) }
+}
+
+fn set_zooms(project: &Project, clips: &[ClipId], zooms: &[Zoom]) -> Result<Vec<Op>, SessionError> {
+    if zooms.iter().any(|z| !z.is_finite()) {
+        return Err(SessionError::Nothing("a zoom must be made of numbers"));
+    }
+    let zooms = zoom::settled(zooms);
+    let changed = mountable(project, clips)?.into_iter().filter(|(_, c)| c.zooms != zooms);
+    Ok(changed.map(|(track, c)| Op::SetClip { track, clip: Clip { zooms: zooms.clone(), ..c.clone() } }).collect())
+}
+
+fn mount(project: &Project, clips: &[ClipId], on: bool, change: &MountChange) -> Result<Vec<Op>, SessionError> {
+    if let Some(Ground::Picture { media }) = change.ground
+        && !project.media.get(&media).ok_or(EditError::UnknownMedia(media))?.still
+    {
+        return Err(SessionError::Nothing("only a still image can be a background"));
+    }
+    let new = mountable(project, clips)?.into_iter().map(|(track, c)| (track, c, on.then(|| change.of(c.mount.unwrap_or_default()))));
+    let new: Vec<_> = new.collect();
+    if new.iter().any(|(_, _, m)| m.is_some_and(|m| !m.is_finite())) {
+        return Err(SessionError::Nothing("changes to a background must be numbers"));
+    }
+    // All of them, even those it leaves alone: see `type_into`.
+    let ops = new.iter().map(|&(track, c, m)| Op::SetClip { track, clip: Clip { mount: m.map(Mount::clamped), ..c.clone() } });
+    Ok(if new.iter().all(|(_, c, m)| m.map(Mount::clamped) == c.mount) { Vec::new() } else { ops.collect() })
+}
+
 fn finite(at: Option<f64>) -> Result<(), SessionError> {
     if at.is_some_and(|t| !t.is_finite()) { Err(SessionError::Nothing("times must be seconds on a timeline")) } else { Ok(()) }
 }
@@ -1769,6 +1823,8 @@ fn overlay(project: &Project, media: MediaId, at: f64, from: Option<f64>, length
         placement: Default::default(),
         grade: Default::default(),
         cut_out: None,
+        zooms: Vec::new(),
+        mount: None,
         title: None,
         card: None,
         scene: None,
@@ -1920,6 +1976,8 @@ fn drawn_clip(project: &Project, at: f64, length: Option<f64>) -> Result<Clip, S
         placement: Default::default(),
         grade: Default::default(),
         cut_out: None,
+        zooms: Vec::new(),
+        mount: None,
         title: None,
         card: None,
         scene: None,
@@ -2260,6 +2318,8 @@ fn set_subtitles(project: &Project, add: &[NewLine], remove: &[ClipId], ends: &[
             placement: look.placement,
             grade: Default::default(),
             cut_out: None,
+            zooms: Vec::new(),
+            mount: None,
             title: Some(Title { text: line.text.clone(), ..look.title.clone() }.clamped()),
             card: None,
             scene: None,

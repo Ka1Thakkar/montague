@@ -31,6 +31,9 @@ struct Params {
     tone: [f32; 4],
     lut_from: [f32; 4],
     lut_to: [f32; 4],
+    edge: [f32; 4],
+    hole_at: [f32; 4],
+    hole: [f32; 4],
 }
 
 /// A drawn picture: BGRA, 8 bits a channel, rows `width * 4` bytes apart.
@@ -486,7 +489,7 @@ impl Renderer {
 
     /// Where `layer` goes in a frame of this shape.
     fn params(&self, layer: &Layer, aspect: f64) -> Params {
-        let Layer { frame, placement: p, own_size, look, effect } = layer;
+        let Layer { frame, placement: p, own_size, look, effect, edge } = layer;
         let (gain, tone) = grading(look);
         let (lut_from, lut_to) = look.lut.as_ref().map_or(([0.0; 4], [0.0; 4]), |lut| {
             let ([r, g, b], [r2, g2, b2]) = (lut.from, lut.to);
@@ -502,6 +505,16 @@ impl Renderer {
         // alike, then stretched to the frame.
         let (half_w, half_h) = (w * aspect, h);
         let (x, y) = (fit_w / aspect, fit_h);
+        // In parts of the layer's height.
+        let half = [(1.0 - p.crop.left - p.crop.right) * half_w / half_h / 2.0, (1.0 - p.crop.top - p.crop.bottom) / 2.0];
+        let hole = edge.and_then(|e| e.hole);
+        let (hole_at, hole) = hole.map_or(([0.0; 4], [0.0; 4]), |h| {
+            // From the middle of what is drawn, not of the whole layer.
+            let off = ((p.crop.left - p.crop.right) / 2.0 * half_w / half_h, (p.crop.top - p.crop.bottom) / 2.0);
+            let (sin, cos) = h.rotation.to_radians().sin_cos();
+            ([h.at.0 - off.0, h.at.1 - off.1, cos, sin], [h.size.0 / 2.0, h.size.1 / 2.0, h.corner, 1.0])
+        });
+        let edge = edge.map_or([0.0, 0.0, -1.0, 0.0], |e| [half[0], half[1], e.corner, e.blur]);
         // Clip space is two wide and points up.
         let offset = [p.x * 2.0 * fit_w + f64::from(self.view.x) * 2.0, -p.y * 2.0 * fit_h - f64::from(self.view.y) * 2.0];
         Params {
@@ -518,6 +531,9 @@ impl Renderer {
             tone,
             lut_from,
             lut_to,
+            edge: edge.map(|v| v as f32),
+            hole_at: hole_at.map(|v| v as f32),
+            hole: hole.map(|v| v as f32),
         }
     }
 
