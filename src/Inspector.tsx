@@ -2,16 +2,18 @@
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { changed, decibels, SILENT, type Changeable } from "./changes";
 import { Colour } from "./Colour";
-import { Amount, Check, Choices, Keying, Row, Section, Several, Slide } from "./controls";
-import { Icon } from "./Icon";
+import { Amount, Check, Choices, Keying, Row, Says, Section, Several, Slide } from "./controls";
+import { Icon, KindIcon, type IconName } from "./Icon";
 import { animated, easeAt, EASES, into, keyed, keyTimes, PICTURE_PROPS, posed, slack, type Ease, type Prop } from "./keys";
+import { kindOf, role } from "./kinds";
 import { CARDS } from "./Library";
 import { Thumb } from "./MediaBin";
 import { FILLING, fillScale, LARGEST, samePlacement, shapeOf, sizeIn, SMALLEST, type Tried } from "./placement";
 import { position, usePlayback } from "./playback";
 import { baseName, canCutOut, clipName, DUCK, FINDS_SUBJECTS, isDrawn, FLICKS_PER_SECOND, formatTime, fps as rateFps, MOST_DUCK, secs, speedOf, type CardChange, type CardLookChange, type CardStyle, type Clip, type Cursor, type Edit, type Framing, type Grade, type GradeChange, type Motion, type Mount, type Placement, type PlacementChange, type Paint, type Project, type SceneChange, type SceneLayer, type Template, type Track, type Transition, type Zoom } from "./project";
-import { useFolded } from "./prefs";
+import { useFolded, useShowAll } from "./prefs";
 import { onThumbnail } from "./thumbnails";
 import { Colour as Swatch, Font, LiveText, TitleLook } from "./TitleLook";
 import { transitionAt } from "./transitions";
@@ -20,10 +22,7 @@ import { canMount, pickedZoom, type Clicks, type PickedZoom, type Pointed } from
 
 export type ClipEdge = "start" | "end";
 
-/// Decibels: silence, and as loud as it goes (see `Level` in the backend).
-const SILENT = -60;
 const LOUDEST = 24;
-const decibels = (gain: number) => (gain <= SILENT ? "Silent" : `${gain > 0 ? "+" : gain < 0 ? "−" : ""}${Math.abs(Number(gain.toFixed(1)))} dB`);
 const SPEEDS = [0.5, 1, 1.5, 2, 4].map((s) => [s, `${s}×`] as const);
 const SIDES = [
   ["left", "Left"],
@@ -87,12 +86,14 @@ type Props = {
   onCutOut: (clip: number, edit: Edit) => void;
   /// The transition last pressed on the timeline, to bring into view.
   asked: { clip: number; edge: ClipEdge } | null;
+  /// The section last asked for elsewhere, to bring into view.
+  wanted: { section: string; at: number } | null;
   onProject: () => void;
 };
 
 /// With several clips selected each part starts from the first it's about,
 /// and changes only what is touched, on all of them.
-export function Inspector({ head, project, selection, away, making, tried, onTry, onPlace, onTryGrade, onGrade, onTryZooms, onTryMount, onTryCursor, onTried, clicks, pointed, zoom, onZoom, onClicks, onEdit, onSeek, onTime, onColourWords, following, onFollow, finding, onCutOut, asked, onProject }: Props) {
+export function Inspector({ head, project, selection, away, making, tried, onTry, onPlace, onTryGrade, onGrade, onTryZooms, onTryMount, onTryCursor, onTried, clicks, pointed, zoom, onZoom, onClicks, onEdit, onSeek, onTime, onColourWords, following, onFollow, finding, onCutOut, asked, wanted, onProject }: Props) {
   const all = (project?.tracks ?? []).flatMap((track) => track.clips.filter((c) => selection.has(c.id)).map((clip) => ({ clip, track })));
   const picked = all.filter(({ track }) => !track.locked);
   // Once a control has been used with the pointer, the keys go back to the
@@ -115,7 +116,7 @@ export function Inspector({ head, project, selection, away, making, tried, onTry
         {!project ? null : away ? (
           <p className="insp-empty">{making ? "This isn't yours yet. Keep it to change what is on it." : "This is the timeline as the agent would leave it. Switch it to Current to change your clips."}</p>
         ) : picked.length ? (
-          <Clips key={picked.map(({ clip }) => clip.id).join()} {...{ project, picked, tried, onTry, onPlace, onTryGrade, onGrade, onTryZooms, onTryMount, onTryCursor, onTried, clicks, pointed, zoom, onZoom, onClicks, onEdit, onSeek, onTime, onColourWords, following, onFollow, finding, onCutOut, asked }} />
+          <Clips key={picked.map(({ clip }) => clip.id).join()} {...{ project, picked, tried, onTry, onPlace, onTryGrade, onGrade, onTryZooms, onTryMount, onTryCursor, onTried, clicks, pointed, zoom, onZoom, onClicks, onEdit, onSeek, onTime, onColourWords, following, onFollow, finding, onCutOut, asked, wanted }} />
         ) : all.length ? (
           <p className="insp-empty">{all.length > 1 ? "These clips are on locked tracks." : `${all[0].track.name} is locked. Unlock it to change this clip.`}</p>
         ) : (
@@ -155,7 +156,7 @@ function About({ project, onProject }: { project: Project; onProject: () => void
 
 type Picked = { clip: Clip; track: Track }[];
 
-function Clips({ project, picked: kept, tried, onTry, onPlace, onTryGrade, onGrade, onTryZooms, onTryMount, onTryCursor, onTried, clicks, pointed, zoom, onZoom, onClicks, onEdit, onSeek, onTime, onColourWords, following, onFollow, finding, onCutOut, asked }: Pick<Props, "tried" | "onTry" | "onPlace" | "onTryGrade" | "onGrade" | "onTryZooms" | "onTryMount" | "onTryCursor" | "onTried" | "clicks" | "pointed" | "zoom" | "onZoom" | "onClicks" | "onEdit" | "onSeek" | "onTime" | "onColourWords" | "following" | "onFollow" | "finding" | "onCutOut" | "asked"> & { project: Project; picked: Picked }) {
+function Clips({ project, picked: kept, tried, onTry, onPlace, onTryGrade, onGrade, onTryZooms, onTryMount, onTryCursor, onTried, clicks, pointed, zoom, onZoom, onClicks, onEdit, onSeek, onTime, onColourWords, following, onFollow, finding, onCutOut, asked, wanted }: Pick<Props, "tried" | "onTry" | "onPlace" | "onTryGrade" | "onGrade" | "onTryZooms" | "onTryMount" | "onTryCursor" | "onTried" | "clicks" | "pointed" | "zoom" | "onZoom" | "onClicks" | "onEdit" | "onSeek" | "onTime" | "onColourWords" | "following" | "onFollow" | "finding" | "onCutOut" | "asked" | "wanted"> & { project: Project; picked: Picked }) {
   const fps = rateFps(project.settings.rate);
   /// On a thumbnail, where nothing is about time.
   const still = onThumbnail(project);
@@ -187,46 +188,113 @@ function Clips({ project, picked: kept, tried, onTry, onPlace, onTryGrade, onGra
   const zoomed = clips.length === 1 ? pickedZoom(project, zoom) : null;
   const start = Math.min(...clips.map((c) => c.start));
   const end = Math.max(...clips.map((c) => c.start + c.duration));
+
+  // What can be changed about them, and what has been: the rest is a press
+  // away, unless all of it is asked for.
+  const [all, setAll] = useShowAll();
+  const says = (what: Changeable, some: Clip[]) => {
+    const those = picked.filter(({ clip }) => some.includes(clip)).map(({ clip, track }) => changed(what, clip, track));
+    return those.find((words) => words.length) ?? [];
+  };
+  const parts: { name: Changeable; icon: IconName; says: string[]; always?: boolean; body: ReactNode }[] = [];
+  const add = (name: Changeable, icon: IconName, some: Clip[], body: ReactNode, always = false) => some.length > 0 && parts.push({ name, icon, says: says(name, some), always, body });
+  if (!still && !zoomed && clips.length === 1 && speedOf(first) !== 0) add("Zooms", "zoom", grounded, <Zooms {...{ project, clip: first, fps, onEdit, onClicks }} clicks={clicks.get(first.media)} onPick={onZoom} />);
+  // How it fits a frame of another shape is the first thing to choose.
+  add("Picture", "picture", pictures, <Picture {...{ project, clips: pictures, note: of(pictures, clips), tried, onTry, onPlace, following, onFollow, onEdit }} />, still || footage.some((c) => fillScale(shapeOf(project, c), project.settings.width / project.settings.height) > 1.001));
+  add("Background", "ground", grounded, <Background {...{ project, clips: grounded, note: of(grounded, clips) }} onTry={onTryMount} onEdit={onTried} />);
+  add("Cursor", "pointer", recorded, <Pointer clips={recorded} note={of(recorded, clips)} onTry={onTryCursor} onEdit={onTried} />);
+  add("Colour", "colour", footage, <Colour clips={footage} note={of(footage, clips)} onTry={onTryGrade} onGrade={onGrade} />);
+  add("Speed", "speed", moving, <Speed clips={moving} onEdit={onEdit} />);
+  add("Sound", "sound", heard, <Sound clips={heard} tracks={project.tracks.filter((t) => t.clips.some((c) => heard.some((h) => h.id === c.id)))} onEdit={onEdit} />);
+  if (FINDS_SUBJECTS) add("Cut-out", "person", held, <CutOut {...{ project, clips: held, note: of(held, clips), finding, onCutOut, onEdit }} />);
+  if (!still) add("Transitions", "transition", others.map(({ clip }) => clip), <Transitions {...{ picked: others, onEdit, asked }} />);
+  const count = parts.reduce((n, p) => n + p.says.length, 0);
+
+  // One that was opened stays while these are selected, even put back.
+  const root = useRef<HTMLDivElement>(null);
+  const [opened, setOpened] = useState<string[]>([]);
+  const [folded, setFolded] = useFolded();
+  const [more, setMore] = useState(false);
+  const now = parts.filter((p) => p.says.length || p.always).map((p) => p.name);
+  // Left for its clip, even by deleting it, a zoom has the rest of them there.
+  if (zoomed) now.push("Zooms");
+  useEffect(() => setOpened((o) => (now.every((n) => o.includes(n)) ? o : [...new Set([...o, ...now])])), [now.join()]);
+  const open = (name: string) => {
+    setOpened((o) => (o.includes(name) ? o : [...o, name]));
+    if (folded.includes(name)) setFolded(folded.filter((n) => n !== name));
+    setMore(false);
+    requestAnimationFrame(() => root.current?.parentElement?.querySelector(`[data-section="${name}"]`)?.scrollIntoView({ block: "nearest", inline: "nearest" }));
+  };
+  const last = useRef(wanted?.at);
+  useEffect(() => {
+    // Asked for just now, or just before this was here to hear it.
+    if (wanted && (wanted.at !== last.current || Date.now() - wanted.at < 500)) open(wanted.section);
+    last.current = wanted?.at;
+  }, [wanted]);
+  useEffect(() => {
+    if (asked?.clip === first.id) setOpened((o) => (o.includes("Transitions") ? o : [...o, "Transitions"]));
+  }, [asked, first.id]);
+  const shown = parts.filter((p) => all || p.says.length || p.always || opened.includes(p.name));
+  const rest = parts.filter((p) => !shown.includes(p));
+  const own = lines.length + titles.length + cards.length > 0 || scene || zoomed;
+  const [kind, icon] = kindOf(first, role(picked[0].track, project.tracks));
   return (
     <Keying.Provider value={still ? null : keying}>
     <Several.Provider value={clips.length > 1}>
-      <div className="insp-who">
-        {media ? (
-          <Thumb media={media} at={still ? first.sourceIn : undefined} />
-        ) : (
-          <span className="bin-thumb">
-            <Icon name="text" />
-          </span>
-        )}
-        <div>
+      <div className="insp-who" ref={root}>
+        <span className="thumbed">
+          {media ? <Thumb media={media} at={still ? first.sourceIn : undefined} /> : <span className="bin-thumb" />}
+          <KindIcon kind={kind} icon={icon} />
+        </span>
+        <div title={still ? undefined : `${formatTime(secs(start), fps)} to ${formatTime(secs(end), fps)}`}>
           <b>{clips.length > 1 ? `${clips.length} ${still ? "layers" : "clips"}` : clipName(project, first)}</b>
-          {!still && (
-            <span>
-              {formatTime(secs(start), fps)} to {formatTime(secs(end), fps)}
-            </span>
-          )}
+          <span>{count ? `${count} ${count === 1 ? "change" : "changes"}` : own ? "" : "Nothing changed yet"}</span>
         </div>
+        <Choices
+          label="Settings shown"
+          options={[
+            [0, "Changed", "Only what has been changed"],
+            [1, "All", "Everything there is to change"],
+          ]}
+          value={all ? 1 : 0}
+          onPick={(to) => setAll(to === 1)}
+        />
       </div>
       {zoomed && <ZoomLook key={zoomed.index} {...{ project, clip: zoomed.clip, index: zoomed.index, zoom: zoomed.zoom }} clicks={clicks.get(zoomed.clip.media)} onTry={onTryZooms} onEdit={onTried} onPick={onZoom} />}
       {first.keys && <Keyframes {...{ clip: first, clips, time, fps, over, onEdit, onSeek }} />}
       {lines.length > 0 && <Lines {...{ project, lines, tried, onTry, onPlace, onEdit, onColourWords }} />}
       {titles.length > 0 && (
-        <Section name="Title" note={of(titles, clips)}>
+        <Section name="Title" icon="text" note={of(titles, clips)}>
           <TitleLook title={titles[0].title!} count={titles.length} onChange={(change) => onEdit({ kind: "setTitle", clips: ids(titles), change })} />
         </Section>
       )}
       {cards.length > 0 && <CardWords project={project} cards={cards} note={of(cards, clips)} onChange={(change) => onEdit({ kind: "setCard", clips: ids(cards), change })} onTime={onTime} />}
       {cards.length > 0 && <Look project={project} cards={cards} onEdit={onEdit} />}
       {scene && <Layers project={project} clip={scene} onChange={(change) => onEdit({ kind: "setScene", clip: scene.id, change })} />}
-      {pictures.length > 0 && <Picture {...{ project, clips: pictures, note: of(pictures, clips), tried, onTry, onPlace, following, onFollow, onEdit }} />}
-      {!still && !zoomed && clips.length === 1 && grounded.length > 0 && speedOf(first) !== 0 && <Zooms {...{ project, clip: first, fps, onEdit, onClicks }} clicks={clicks.get(first.media)} onPick={onZoom} />}
-      {recorded.length > 0 && <Pointer clips={recorded} note={of(recorded, clips)} onTry={onTryCursor} onEdit={onTried} />}
-      {grounded.length > 0 && <Background {...{ project, clips: grounded, note: of(grounded, clips) }} onTry={onTryMount} onEdit={onTried} />}
-      {FINDS_SUBJECTS && held.length > 0 && <CutOut {...{ project, clips: held, note: of(held, clips), finding, onCutOut, onEdit }} />}
-      {footage.length > 0 && <Colour clips={footage} note={of(footage, clips)} onTry={onTryGrade} onGrade={onGrade} />}
-      {moving.length > 0 && <Speed clips={moving} onEdit={onEdit} />}
-      {heard.length > 0 && <Sound clips={heard} tracks={project.tracks.filter((t) => t.clips.some((c) => heard.some((h) => h.id === c.id)))} onEdit={onEdit} />}
-      {others.length > 0 && !still && <Transitions {...{ picked: others, onEdit, asked }} />}
+      {shown.map((p) => (
+        <Says.Provider key={p.name} value={p.says}>
+          {p.body}
+        </Says.Provider>
+      ))}
+      {rest.length > 0 && (
+        <div className="insp-more">
+          {/* With nothing changed and nothing else to see, they are all there is. */}
+          {(shown.length > 0 || own) && (
+            <button aria-expanded={more} onClick={() => setMore(!more)}>
+              <Icon name="plus" /> Change something else
+            </button>
+          )}
+          {(more || !(shown.length || own)) && (
+            <div className="insp-rest">
+              {rest.map((p) => (
+                <button key={p.name} onClick={() => open(p.name)}>
+                  <Icon name={p.icon} /> {p.name}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
     </Several.Provider>
     </Keying.Provider>
   );
@@ -262,7 +330,7 @@ function CardWords({ project, cards, note, onChange, onTime }: { project: Projec
   const words = <LiveText key="text" label={text} rows={rows} longest={300} value={card.text} onChange={(text) => onChange({ text })} />;
   const smaller = detail && <LiveText key="detail" label={detail} rows={1} longest={300} value={card.detail} onChange={(detail) => onChange({ detail })} />;
   return (
-    <Section name={CARDS.find(([kind]) => kind === `${card.template}Card`)![1]} note={note}>
+    <Section name={CARDS.find(([kind]) => kind === `${card.template}Card`)![1]} icon="graphics" note={note}>
       {/* A list's heading comes first, as it does on the card. */}
       {cards.length === 1 && (card.template === "list" ? [smaller, words] : [words, smaller])}
       {cards.length === 1 && card.template === "photo" && (
@@ -316,7 +384,7 @@ function Look({ project, cards, onEdit }: { project: Project; cards: Clip[] } & 
   const change = (change: CardLookChange) => onEdit({ kind: "setLook", clips, change });
   const these = cards.length > 1 ? "These cards" : "This card";
   return (
-    <Section name="Look" note={mine ? these.toLowerCase() : "all cards"}>
+    <Section name="Look" icon="colour" note={mine ? these.toLowerCase() : "all cards"}>
       <Row label="Applies to">
         <Choices
           label="Applies to"
@@ -361,7 +429,7 @@ function Layers({ project, clip, onChange }: { project: Project; clip: Clip; onC
       .reverse()
       .flatMap((l) => (l.kind === "group" ? [l, ...under(l.name)] : [l]));
   return (
-    <Section name="Scene" note={`${layers.length} ${layers.length === 1 ? "layer" : "layers"}`}>
+    <Section name="Scene" icon="graphics" note={`${layers.length} ${layers.length === 1 ? "layer" : "layers"}`}>
       {!onThumbnail(project) && (
         <Row label="Motion">
           <Choices label="Motion" options={SCENE_MOTIONS} value={motion} onPick={(motion) => onChange({ motion })} />
@@ -420,7 +488,7 @@ function Lines({ project, lines, tried, onTry, onPlace, onEdit, onColourWords }:
     return project.tracks.find((t) => t.subtitles)?.clips.find((c) => at >= c.start - 1 && at < c.start + c.duration - 1)?.id ?? line.id;
   });
   return (
-    <Section name="Subtitles look" note="all lines">
+    <Section name="Subtitles look" icon="subtitles" note="all lines">
       <TitleLook
         title={line.title!}
         count={lines.length}
@@ -566,7 +634,7 @@ function Picture({ project, clips, note, tried, onTry, onPlace, following, onFol
   const most = clip.keys?.rotation ? 720 : 180;
   const far = { x: frame.width * 4, y: frame.height * 4 };
   return (
-    <Section name="Picture" note={note} onReset={clips.every((c) => samePlacement(c.placement, FILLING) && !animated(c, PICTURE_PROPS)) ? undefined : () => onPlace(ids(clips), {}, true)}>
+    <Section name="Picture" icon="picture" note={note} onReset={clips.every((c) => samePlacement(c.placement, FILLING) && !animated(c, PICTURE_PROPS)) ? undefined : () => onPlace(ids(clips), {}, true)}>
       {unlike.length > 0 && <Frame project={project} clips={unlike} now={unlike[0] === clip ? now : unlike[0].placement} following={following} onFollow={onFollow} onEdit={onEdit} />}
       <Row label="Position" keys={["x", "y"]}>
         <Amount label="X" prefix="X" home={0} min={-far.x} max={far.x} step={1} {...part((p) => p.x * frame.width, (v) => ({ x: v / frame.width }))} />
@@ -628,7 +696,7 @@ function CutOut({ project, clips, note, finding, onCutOut, onEdit }: { project: 
   }, [clip.id, clip.media, clip.sourceIn, !cut]);
   const set = (change: { outline?: number; color?: string }) => onEdit({ kind: "cutOut", clips: ids(clips), on: true, ...change });
   return (
-    <Section name="Cut-out" note={note}>
+    <Section name="Cut-out" icon="person" note={note} onReset={clips.some((c) => c.cutOut) ? () => onEdit({ kind: "cutOut", clips: ids(clips), on: false }) : undefined}>
       <Check label="Cut out the subject" checked={!!cut} onChange={(on) => (on ? onCutOut(clip.id, { kind: "cutOut", clips: ids(clips), on }) : onEdit({ kind: "cutOut", clips: ids(clips), on }))} />
       {finding && (
         <p className="insp-help" role="status">
@@ -651,7 +719,7 @@ function Speed({ clips, onEdit }: { clips: Clip[]; onEdit: (edit: Edit) => void 
   const now = speedOf(clips[0]);
   const set = (change: { speed?: number; reverse?: boolean }) => onEdit({ kind: "setSpeed", clips: ids(clips), ripple, ...change });
   return (
-    <Section name="Speed" note={now === 1 ? null : `${Number((now * 100).toFixed(1))}%`.replace("-", "−")}>
+    <Section name="Speed" icon="speed" onReset={now === 1 ? undefined : () => set({ speed: 1, reverse: false })}>
       <Choices label="Speed" options={SPEEDS} value={Math.abs(now)} onPick={(speed) => set({ speed })} />
       <Slide
         label="Speed"
@@ -679,7 +747,7 @@ function Sound({ clips, tracks, onEdit }: { clips: Clip[]; tracks: Track[]; onEd
   const longest = Math.max(0.1, secs(duration));
   const changed = clips.some((c) => c.level.gain || c.keys?.gain || c.level.fadeIn || c.level.fadeOut);
   return (
-    <Section name="Sound" onReset={changed ? () => onEdit({ kind: "setLevel", clips: ids(clips), gain: 0, fadeIn: 0, fadeOut: 0 }) : undefined}>
+    <Section name="Sound" icon="sound" onReset={changed ? () => onEdit({ kind: "setLevel", clips: ids(clips), gain: 0, fadeIn: 0, fadeOut: 0 }) : undefined}>
       <Slide label="Volume" keys={["gain"]} digits={1} home={0} min={SILENT} max={LOUDEST} step={0.1} say={decibels} value={level.gain} onSet={(gain) => set({ gain })} />
       <Slide label="Fade in" unit=" s" digits={2} home={0} min={0} max={longest} step={0.02} value={secs(level.fadeIn)} onSet={(fadeIn) => set({ fadeIn })} />
       <Slide label="Fade out" unit=" s" digits={2} home={0} min={0} max={longest} step={0.02} value={secs(level.fadeOut)} onSet={(fadeOut) => set({ fadeOut })} />
@@ -707,7 +775,7 @@ function Transitions({ picked, onEdit, asked }: { picked: Picked } & Pick<Props,
   }, [asked, clip.id, folded]);
   const clips = picked.map((p) => p.clip);
   return (
-    <Section name="Transitions">
+    <Section name="Transitions" icon="transition">
       <div ref={root}>
         {(["start", "end"] as const).map((edge) => (
           <Edge key={edge} {...{ track, clip, clips, edge, onEdit }} asked={asked?.clip === clip.id && asked.edge === edge} />

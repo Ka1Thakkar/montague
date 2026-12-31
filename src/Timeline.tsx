@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Filmstrip, NARROW, Waveform } from "./ClipArt";
-import { Icon } from "./Icon";
+import { Icon, KindIcon, type IconName } from "./Icon";
+import { kindOf, KINDS, role, type Role } from "./kinds";
 import { keyTimes, type Prop } from "./keys";
 import { onTime, position, usePlayback } from "./playback";
 import { Markers } from "./Markers";
@@ -13,7 +14,7 @@ import { joins, passages, suits, type Join } from "./transitions";
 import { DUCK, isDrawn, baseName, Clip, clipName, sourceOut, speedName, speedOf, type Cut, type Edit, filled, FLICKS_PER_SECOND, markerTimes, type Media, Project, secs, Track } from "./project";
 
 /// Width of the track name column, px.
-const HEAD = 128;
+const HEAD = 146;
 /// Heights, px: the footage has the most room, titles need little.
 const ROW = { main: 78, video: 50, titles: 30, subtitles: 30, sound: 46, music: 38 } as const;
 /// Clips are drawn in steps of this while scrolling, px, and only those in
@@ -95,6 +96,8 @@ type Props = {
   tabs: ReactNode;
   /// Buttons for the bar above it, and what goes under that bar.
   tools: ReactNode;
+  /// Those for the selected clips, which stay near them.
+  clipTools: ReactNode;
   /// In a window of its own, with the tools for its title bar.
   solo: boolean;
   onDetach?: () => void;
@@ -104,16 +107,6 @@ type Props = {
   /// Where on the timeline a voice-over is being recorded from, seconds.
   recording?: number;
 };
-
-/// What a track is for, as it's drawn: the footage (the lowest video track),
-/// pictures over it, titles, subtitles, the first audio track, and those under it.
-function role(track: Track, tracks: Track[]): keyof typeof ROW {
-  const last = <T,>(all: T[]) => all[all.length - 1];
-  if (track.kind === "audio") return track === tracks.find((t) => t.kind === "audio") ? "sound" : "music";
-  if (track.subtitles) return "subtitles";
-  if (track === last(tracks.filter((t) => t.kind === "video"))) return "main";
-  return track.clips.length && track.clips.every(isDrawn) ? "titles" : "video";
-}
 
 const slippable = (project: Project, clip: Clip) => !isDrawn(clip) && speedOf(clip) !== 0 && !!project.media[String(clip.media)] && !project.media[String(clip.media)].still;
 
@@ -221,6 +214,7 @@ const ClipBlock = memo(function ClipBlock({
   length,
   name,
   kind,
+  icon,
   pps,
   selected,
   dragging,
@@ -244,6 +238,7 @@ const ClipBlock = memo(function ClipBlock({
   length: number;
   name: string;
   kind: Track["kind"];
+  icon: IconName;
   pps: number;
   selected: boolean;
   dragging: boolean;
@@ -283,10 +278,10 @@ const ClipBlock = memo(function ClipBlock({
       {media && to - from >= NARROW && audible && <Waveform {...{ clip, media, pps, from, to, trimmed, width, trimming }} />}
       {!narrow && (
         <span className="tl-clip-name">
-          {isTitle && !clip.spoken && <Icon name="text" />}
+          {!clip.spoken && <Icon name={icon} />}
           {slipped !== null && <b className="tl-clip-speed">{`${slipped < 0 ? "−" : "+"}${Math.abs(slipped).toFixed(2)} s`}</b>}
           {speedName(clip) && <b className="tl-clip-speed">{speedName(clip)}</b>}
-          {name}
+          <span>{name}</span>
         </span>
       )}
       {audible && clip.level.gain !== 0 && !clip.keys?.gain && <span className="tl-clip-gain">{clip.level.gain <= -60 ? "silent" : `${clip.level.gain > 0 ? "+" : "−"}${Math.abs(clip.level.gain)} dB`}</span>}
@@ -304,7 +299,7 @@ const ClipBlock = memo(function ClipBlock({
 });
 
 /// A track's name and switches. Double-click the name to change it.
-const TrackHead = memo(function TrackHead({ track, onEdit }: { track: Track; onEdit: (edit: Edit) => void }) {
+const TrackHead = memo(function TrackHead({ track, role, onEdit }: { track: Track; role: Role; onEdit: (edit: Edit) => void }) {
   const [name, setName] = useState<string | null>(null);
   /// The change was given up with Escape.
   const left = useRef(false);
@@ -317,6 +312,7 @@ const TrackHead = memo(function TrackHead({ track, onEdit }: { track: Track; onE
   };
   return (
     <div className="tl-head">
+      <KindIcon kind={KINDS[role][0]} icon={KINDS[role][1]} />
       {name === null ? (
         <span className="tl-head-name" onDoubleClick={() => {
           left.current = false;
@@ -370,7 +366,7 @@ const TrackHead = memo(function TrackHead({ track, onEdit }: { track: Track; onE
   );
 });
 
-export function Timeline({ project, duration, fps, selection, onSelect, onSeek, onEdit, onTransition, clicks, zoom, onZoom, marks, naming, onNaming, fitKey, cuts, changes, picture, dropAt, dropping, tabs, tools, solo, onDetach, grip, notice, recording }: Props) {
+export function Timeline({ project, duration, fps, selection, onSelect, onSeek, onEdit, onTransition, clicks, zoom, onZoom, marks, naming, onNaming, fitKey, cuts, changes, picture, dropAt, dropping, tabs, tools, clipTools, solo, onDetach, grip, notice, recording }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const [pps, setPps] = useState(50);
@@ -775,7 +771,7 @@ export function Timeline({ project, duration, fps, selection, onSelect, onSeek, 
       const kind = role(track, project.tracks);
       return (
         <div className={`tl-row ${track.kind} ${kind}${track.locked ? " locked" : ""}${(track.kind === "video" ? track.hidden : track.muted) ? " off" : ""}`} key={track.id} data-track={track.id} style={{ height: ROW[kind] }}>
-          <TrackHead track={track} onEdit={onEdit} />
+          <TrackHead track={track} role={kind} onEdit={onEdit} />
           <div className="tl-lane" style={{ width }} onPointerDown={(e) => startScrub(e, true)}>
             {track.id === slotTrack &&
               slots.filter((s) => inView(s.start, s.start + s.length)).map(({ key, start, length, marker }) => (
@@ -819,6 +815,7 @@ export function Timeline({ project, duration, fps, selection, onSelect, onSeek, 
                   length={length}
                   name={clipName(project, clip)}
                   kind={track.kind}
+                  icon={kindOf(clip, kind)[1]}
                   pps={pps}
                   selected={selection.has(clip.id)}
                   dragging={dragging}
@@ -893,12 +890,31 @@ export function Timeline({ project, duration, fps, selection, onSelect, onSeek, 
     // startScrub reads pps, fps, duration, onSeek, onSelect and onZoom.
   }, [project, pps, selection, width, grab, drag, fps, duration, onSeek, onSelect, onZoom, onEdit, onTransition, cuts, changes, picture, near, far, dropping]);
 
+  // The selected clips' tools stand over them, as far as there is room.
+  const held = useMemo(() => {
+    const clips = project.tracks.flatMap((t) => t.clips.filter((c) => selection.has(c.id)));
+    if (!clips.length) return null;
+    return { from: secs(Math.min(...clips.map((c) => c.start))), to: secs(Math.max(...clips.map((c) => c.start + c.duration))) };
+  }, [project, selection]);
+  const over = held && !picture ? { left: Math.max(0, HEAD + held.from * pps - view.left - 6), at: HEAD + ((Math.max(held.from, view.left / pps) + Math.min(held.to, (view.left + room) / pps)) / 2) * pps - view.left - 6 } : null;
+  const bar = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const el = bar.current;
+    if (el && over) el.style.setProperty("--at", `${Math.min(el.offsetWidth - 14, Math.max(14, over.at - el.offsetLeft + el.parentElement!.offsetLeft))}px`);
+  });
+
   return (
     <div className="tl-main">
       {tabs}
       <div className="tl-tools" data-tauri-drag-region={solo || undefined}>
-        {tools}
-        <span className="spacer" />
+        {solo && tools}
+        <div className="tl-over" data-tauri-drag-region={solo || undefined}>
+          <i style={{ flexBasis: over?.left ?? 0 }} />
+          <div className={`tl-clip-tools${over ? " on" : ""}`} ref={bar}>
+            {clipTools}
+          </div>
+        </div>
+        {!solo && tools}
         <Zoom pps={pps} least={duration > 0 ? fitted(view.width) : pps} most={maxPps} onZoom={(to) => zoomAround(to / pps)} />
         <button className="ghost" onClick={fit} disabled={duration <= 0} title="Fit the whole timeline (⇧Z)">
           Fit
@@ -925,6 +941,7 @@ export function Timeline({ project, duration, fps, selection, onSelect, onSeek, 
                   {major && <span>{rulerLabel(t, ticks.step)}</span>}
                 </div>
               ))}
+              {held && !picture && <i className="tl-held" style={{ left: held.from * pps, width: (held.to - held.from) * pps }} />}
               <Markers {...{ project, pps, fps, duration, picture, naming, onNaming, onSeek, onEdit }} />
               <div className="tl-playhead-handle" ref={handleRef} />
             </div>

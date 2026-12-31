@@ -70,7 +70,7 @@ export function ExportDialog({
       {shorts.length > 0 && (
         <div className="setrow">
           <span>What</span>
-          <span className="segments" role="group" aria-label="What">
+          <span className="segments cut" role="group" aria-label="What">
             <button type="button" aria-pressed={!all} onClick={() => setAll(false)}>
               This timeline
             </button>
@@ -117,7 +117,7 @@ export function ExportDialog({
           </div>
           <div className="setrow">
             <span>Quality</span>
-            <span className="segments" role="group" aria-label="Quality">
+            <span className="segments cut" role="group" aria-label="Quality">
               {QUALITIES.map((q) => (
                 <button key={q.id} type="button" aria-pressed={prefs.quality === q.id} onClick={() => setPrefs({ ...prefs, quality: q.id })}>
                   {q.name}
@@ -131,7 +131,7 @@ export function ExportDialog({
                 Subtitles
                 <div className="help">{SUBTITLES[prefs.subtitles].about}</div>
               </span>
-              <span className="segments" role="group" aria-label="Subtitles">
+              <span className="segments cut" role="group" aria-label="Subtitles">
                 {(Object.keys(SUBTITLES) as ExportSubtitles[]).map((s) => (
                   <button key={s} type="button" aria-pressed={prefs.subtitles === s} onClick={() => setPrefs({ ...prefs, subtitles: s })}>
                     {SUBTITLES[s].name}
@@ -147,7 +147,7 @@ export function ExportDialog({
           Loudness
           <div className="help">{EXPORT_LOUDNESS[prefs.loudness].about}</div>
         </span>
-        <span className="segments" role="group" aria-label="Loudness">
+        <span className="segments cut" role="group" aria-label="Loudness">
           {(Object.keys(EXPORT_LOUDNESS) as ExportLoudness[]).map((l) => (
             <button key={l} type="button" aria-pressed={prefs.loudness === l} onClick={() => setPrefs({ ...prefs, loudness: l })}>
               {EXPORT_LOUDNESS[l].name}
@@ -160,7 +160,7 @@ export function ExportDialog({
           Range
           <div className="help">{marked ? `${formatTime(ranged ? from : 0, fps)} to ${formatTime(ranged ? to : duration, fps)}` : "Mark a part with I and O to export only that."}</div>
         </span>
-        <span className="segments" role="group" aria-label="Range">
+        <span className="segments cut" role="group" aria-label="Range">
           <button type="button" aria-pressed={!ranged} onClick={() => setRange(false)}>
             Everything
           </button>

@@ -5,7 +5,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { accentNow, ACCENTS, THEMES, loadAccent, loadTheme, saveAccent, saveTheme, type Mode, type Theme } from "./theme";
-import { usePaceFromTakes, useProxiesPref, useScriptView, useVim, useWpm } from "./prefs";
+import { useDials, useToolNames, usePaceFromTakes, useProxiesPref, useScriptView, useVim, useWpm } from "./prefs";
 import { SpeechSettings, type Speech } from "./Speech";
 import { WpmInput } from "./ScriptPage";
 import { CliMark } from "./CliMark";
@@ -78,13 +78,15 @@ function Appearance() {
     setAccent(next);
     saveAccent(next);
   };
+  const [dials, setDials] = useDials();
+  const [names, setNames] = useToolNames();
   const light = mode === "light" || (mode === "system" && prefersLight());
   return (
     <>
       <h2>Appearance</h2>
       <p className="dim">Themes change the app around the picture. The picture and the viewer's surround stay neutral in every theme.</p>
       <h3>Mode</h3>
-      <div className="seg" role="radiogroup" aria-label="Mode">
+      <div className="seg cut" role="radiogroup" aria-label="Mode">
         {(["dark", "light", "system"] as const).map((m) => (
           <button key={m} role="radio" aria-checked={mode === m} onClick={() => choose({ id, mode: m })}>
             {m === "dark" ? "Dark" : m === "light" ? "Light" : "System"}
@@ -121,6 +123,27 @@ function Appearance() {
         </label>
       </div>
       <p className="help">Where a colour would be hard to read on a theme, it's made a little lighter or darker there.</p>
+      <h3>Controls</h3>
+      <div className="setrow">
+        <span>
+          Colour and background with
+          <div className="help">Dials take less room. Sliders are easier to compare at a glance.</div>
+        </span>
+        <div className="seg cut" role="radiogroup" aria-label="Colour and background with">
+          {([true, false] as const).map((d) => (
+            <button key={String(d)} role="radio" aria-checked={dials === d} onClick={() => setDials(d)}>
+              {d ? "Dials" : "Sliders"}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="setrow">
+        <span>
+          Names beside the tools
+          <div className="help">Over the timeline. Without them, a name shows when you point at a tool.</div>
+        </span>
+        <Switch on={names} onChange={setNames} label="Names beside the tools" />
+      </div>
     </>
   );
 }
@@ -194,7 +217,7 @@ function ScriptEditorSettings() {
       </div>
       <div className="setrow">
         <span>Open scripts in</span>
-        <div className="seg" role="radiogroup" aria-label="Open scripts in">
+        <div className="seg cut" role="radiogroup" aria-label="Open scripts in">
           {(["read", "markdown"] as const).map((v) => (
             <button key={v} role="radio" aria-checked={view === v} onClick={() => setView(v)}>
               {v === "read" ? "Read" : "Markdown"}

@@ -79,7 +79,7 @@ export function ProjectSettings({ project, onEdit, onClose }: { project: Project
       </div>
       <div className="setrow">
         <span>Resolution</span>
-        <span className="segments" role="group" aria-label="Resolution">
+        <span className="segments cut" role="group" aria-label="Resolution">
           {SIDES.map((s) => (
             <button key={s.side} type="button" aria-pressed={side === s.side} disabled={!valid} onClick={() => set(sized(shape ?? { w, h }, s.side))}>
               {s.name}

@@ -59,7 +59,7 @@ export function ReviewBar({
         </span>
       </span>
       <span className="spacer" />
-      <div className="seg" role="radiogroup" aria-label="Timeline shown">
+      <div className="seg cut" role="radiogroup" aria-label="Timeline shown">
         <button role="radio" aria-checked={!proposed} onClick={() => onProposed(false)} title="The timeline as it is, with what would go marked">
           Current
         </button>

@@ -393,7 +393,7 @@ export function ScriptPage({
 
       <section className="script-main">
         <div className="modebar" data-tauri-drag-region={drag}>
-          <div className="seg" role="tablist" aria-label="View">
+          <div className="seg cut" role="tablist" aria-label="View">
             {(["read", "markdown"] as const).map((v) => (
               <button
                 key={v}
@@ -452,7 +452,7 @@ export function ScriptPage({
       <Splitter name="cues" side="after" label="Resize the cues" now={layout.cues} onResize={onResize} />
       <aside className="cue-sheet">
         <div className="head" data-tauri-drag-region={drag}>
-          <div className="side-tabs" role="tablist" aria-label="Cues">
+          <div className="cut" role="tablist" aria-label="Cues">
             {(["cues", "shots"] as const).map((t) => (
               <button key={t} role="tab" aria-selected={tab === t} onClick={() => setTab(t)}>
                 {t === "cues" ? "Cues" : "Shots"}

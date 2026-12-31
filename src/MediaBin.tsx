@@ -1,17 +1,18 @@
 import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type ReactNode } from "react";
 import { onMedia, picture, want, wantNothing } from "./clipMedia";
-import { Icon } from "./Icon";
+import { Icon, KindIcon, type IconName } from "./Icon";
+import { mediaKind } from "./kinds";
 import type { Carried } from "./carry";
 import { CARDS, Library, TITLES, TRANSITIONS, type WordsKind } from "./Library";
 import { useBinTab, type BinTab } from "./prefs";
 import { baseName, type CardLook, type Edit, type Media, type Project, secs, isDrawn, timelines, type Transition } from "./project";
 import { useShared } from "./shared";
 
-const TABS: [BinTab, string][] = [
-  ["media", "Media"],
-  ["graphics", "Graphics"],
-  ["transitions", "Transitions"],
-  ["subtitles", "Subtitles"],
+const TABS: [BinTab, string, IconName][] = [
+  ["media", "Media", "media"],
+  ["graphics", "Graphics", "graphics"],
+  ["transitions", "Transitions", "transition"],
+  ["subtitles", "Subtitles", "subtitles"],
 ];
 
 /// The project's look, for the pictures of its cards (see cards.rs).
@@ -56,9 +57,7 @@ export function Thumb({ media, at }: { media: Media; at?: number }) {
   return media.hasVideo ? (
     <canvas className="bin-thumb" ref={canvas} width={128} height={72} aria-hidden />
   ) : (
-    <span className="bin-thumb" aria-hidden>
-      <Icon name="sound" />
-    </span>
+    <span className="bin-thumb heard" aria-hidden />
   );
 }
 
@@ -139,14 +138,14 @@ export function MediaBin({
     <section className="bin" aria-label="Media">
       {head && <div className="agent-head">{head}</div>}
       <div className="bin-head" data-tauri-drag-region={onClose ? undefined : true}>
-        <div className="side-tabs" role="tablist" aria-label="Things to add">
-          {TABS.map(([t, name]) => (
+        <div className="stack" role="tablist" aria-label="Things to add">
+          {TABS.map(([t, name, icon]) => (
             <button key={t} role="tab" aria-selected={t === tab} onClick={() => setTab(t)}>
+              <Icon name={icon} />
               {name}
             </button>
           ))}
         </div>
-        <span className="spacer" />
         {onDetach && (
           <button className="ghost icon" onClick={onDetach} aria-label="Pop out" title="Open the media in a window of its own, for another screen (⇧⌥⌘1). Closing it puts it back.">
             <Icon name="pop" />
@@ -235,7 +234,10 @@ export function MediaBin({
                 if (!e.repeat && !n) onEdit({ kind: "removeMedia", media: [m.id] });
               }}
             >
-              <Thumb media={m} />
+              <span className="thumbed">
+                <Thumb media={m} />
+                <KindIcon kind={mediaKind(m)[0]} icon={mediaKind(m)[1]} />
+              </span>
               <span className="bin-name">
                 {baseName(m.path)}
                 <small className={missing.has(m.id) ? "warn" : ""}>

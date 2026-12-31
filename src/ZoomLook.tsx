@@ -1,6 +1,6 @@
 // The inspector's parts for zooms, backgrounds and the cursor.
 
-import { Check, Choices, Row, Section, Slide } from "./controls";
+import { Check, Choices, Dials, Row, Section, Slide } from "./controls";
 import { position } from "./playback";
 import { baseName, clock, FLICKS_PER_SECOND, secs, type Clip, type Cursor, type Edit, type Ground, type Mount, type MountChange, type Project, type Zoom } from "./project";
 import { CURSOR, GROUNDS, LEAST, MOST, MOUNT, sameGround, setZooms, swapped, USUAL, withNew, zoomsOf, type Click, type PickedZoom } from "./zooms";
@@ -27,15 +27,15 @@ export function ZoomLook({ project, clip, index, zoom, clicks, onTry, onEdit, on
     onSet: (v: number) => set({ [name]: v / times }),
   });
   return (
-    <Section name="Zoom" note={`${clock(secs(zoom.from))} to ${clock(secs(zoom.to))}`}>
+    <Section name="Zoom" icon="zoom" note={`${clock(secs(zoom.from))} to ${clock(secs(zoom.to))}`}>
       <Slide label="Amount" unit="×" digits={1} min={LEAST} max={MOST} home={USUAL} step={0.1} {...part("by", 1)} />
       {clicks && (
         <Row label="Looks at">
           <Choices
             label="Looks at"
             options={[
-              ["follow", "The pointer", "Moves along with the pointer"],
-              ["stay", "One place", "Stays on one part of the picture"],
+              ["follow", "The pointer", "Moves along with the pointer", "pointer"],
+              ["stay", "One place", "Stays on one part of the picture", "place"],
             ]}
             value={zoom.follow ? "follow" : "stay"}
             onPick={(to) => set({ follow: to === "follow" })}
@@ -75,7 +75,7 @@ export function Zooms({ project, clip, clicks, fps, onEdit, onPick, onClicks }: 
     onPick({ clip: clip.id, index: made.index });
   };
   return (
-    <Section name="Zooms" note={zooms.length ? String(zooms.length) : null}>
+    <Section name="Zooms" icon="zoom">
       <div className="insp-pair">
         {clicks && (
           <button onClick={() => onClicks(setZooms(project, clip, []).clips)} title="Zooms in on what is clicked, in place of the zooms there are">
@@ -110,7 +110,7 @@ export function Background({ project, clips, note, onTry, onEdit }: { project: P
   });
   const ground = now?.ground;
   return (
-    <Section name="Background" note={note}>
+    <Section name="Background" icon="ground" note={note} onReset={clips.some((c) => c.mount) ? () => onEdit({ kind: "mount", clips: ids, on: false }) : undefined}>
       <div className="grounds" role="group" aria-label="Background">
         <button aria-pressed={same && !now} onClick={() => onEdit({ kind: "mount", clips: ids, on: false })}>
           <i className="none" />
@@ -152,9 +152,11 @@ export function Background({ project, clips, note, onTry, onEdit }: { project: P
               <input type="color" aria-label="Bottom right colour" value={ground.to} onChange={(e) => set({ ground: { ...ground, to: e.currentTarget.value } })} />
             </Row>
           )}
-          <Slide label="Space" unit="%" digits={1} min={0} max={15} step={0.5} {...part("space")} />
-          <Slide label="Corners" unit="%" digits={1} min={0} max={10} step={0.1} {...part("corners")} />
-          <Slide label="Shadow" unit="%" min={0} max={100} step={1} {...part("shadow")} />
+          <Dials>
+            <Slide label="Space" unit="%" digits={1} min={0} max={15} step={0.5} {...part("space")} />
+            <Slide label="Corners" unit="%" digits={1} min={0} max={10} step={0.1} {...part("corners")} />
+            <Slide label="Shadow" unit="%" min={0} max={100} step={1} {...part("shadow")} />
+          </Dials>
         </>
       )}
     </Section>
@@ -175,7 +177,7 @@ export function Pointer({ clips, note, onTry, onEdit }: { clips: Clip[]; note: s
     onSet: (v: number) => set({ [name]: v / times }),
   });
   return (
-    <Section name="Cursor" note={note} onReset={clips.some((c) => c.cursor) ? () => set(CURSOR) : undefined}>
+    <Section name="Cursor" icon="pointer" note={note} onReset={clips.some((c) => c.cursor) ? () => set(CURSOR) : undefined}>
       <Check label="Show the cursor" checked={now.shown} onChange={(shown) => set({ shown })} />
       {now.shown && (
         <>
